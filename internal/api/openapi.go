@@ -56,6 +56,7 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"POST", "/api/v1/llm/suggest-links/{doc}", "llm", "Suggest typed SMASH links for a Layer-D memory"},
 		{"GET", "/api/v1/llm/magpie", "llm", "Auto-detect local Magpie gateway (~/.config/magpie/gateway.json) and list models"},
 		{"POST", "/api/v1/llm/magpie/connect", "llm", "One-click connect Hybrid LLM to local Magpie gateway and save ~/.smashmem/config.json"},
+		{"POST", "/api/v1/llm/test", "llm", "Verify live connectivity and latency to the configured LLM endpoint"},
 
 		{"POST", "/mcp", "mcp", "Streamable HTTP MCP JSON-RPC 2.0 endpoint"},
 	}

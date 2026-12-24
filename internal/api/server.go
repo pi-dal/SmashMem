@@ -193,6 +193,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/llm/suggest-links/{doc}", s.handleSuggestLinks)
 	s.mux.HandleFunc("GET /api/v1/llm/magpie", s.handleMagpieStatus)
 	s.mux.HandleFunc("POST /api/v1/llm/magpie/connect", s.handleMagpieConnect)
+	s.mux.HandleFunc("POST /api/v1/llm/test", s.handleLLMTest)
 
 	// Streamable HTTP MCP
 	s.mux.HandleFunc("POST /mcp", s.mcp.HandleHTTP)
@@ -620,6 +621,35 @@ func (s *Server) handleMagpieConnect(w http.ResponseWriter, r *http.Request) {
 		"magpie": st,
 		"saved":  s.cfg.ConfigPath(),
 	})
+}
+
+func (s *Server) handleLLMTest(w http.ResponseWriter, r *http.Request) {
+	base := strings.TrimRight(s.cfg.LLM.BaseURL, "/")
+	if base == "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "base_url is empty"})
+		return
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, base+"/models", nil)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	key := strings.TrimSpace(s.cfg.LLM.APIKey)
+	if key == "" && (s.cfg.LLM.Provider == "magpie" || strings.Contains(base, ":3425")) {
+		key = "magpie"
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	start := time.Now()
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	dt := float64(time.Since(start).Microseconds()) / 1000.0
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "latency_ms": dt, "error": err.Error()})
+		return
+	}
+	resp.Body.Close()
+	writeJSON(w, 200, map[string]any{"ok": resp.StatusCode < 300, "status": resp.StatusCode, "latency_ms": dt})
 }
 
 func decodeJSON(r *http.Request, dst any) error {

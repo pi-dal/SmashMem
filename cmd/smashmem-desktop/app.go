@@ -161,6 +161,10 @@ type application struct {
 	cfgView        config.Config
 	magpieStatus   llm.MagpieStatus
 	connectorQuery string
+	aiModelTab     string // "Magpie" | "OpenAI-Compatible" | "Offline"
+	modelSearch    string
+	modelGroup     string // "Recommended" | "Auto" | "Claude" | "GPT" | "Gemini" | "Kimi" | "All"
+	llmTestMsg     string
 	llmProvider    string
 	llmBaseInput   string
 	llmModelInput  string
@@ -181,6 +185,8 @@ func newApplication(apiURL string) *application {
 		historyIndex:    0,
 		settingsTab:     settingsConnectors,
 		connectorTab:    "AI Tools",
+		aiModelTab:      "Magpie",
+		modelGroup:      "Recommended",
 		graphMode:       "layered",
 		showD:           true,
 		showE:           true,

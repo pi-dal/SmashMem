@@ -13,6 +13,7 @@ import (
 	"github.com/oneo-me/onevra/source/components"
 	"github.com/oneo-me/onevra/source/icons/lucide"
 	"github.com/pi-dal/smashmem/internal/config"
+	"github.com/pi-dal/smashmem/internal/llm"
 	"github.com/pi-dal/smashmem/internal/store"
 )
 
@@ -825,107 +826,302 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p nmemColors) {
 }
 
 func (a *application) renderSettingsAIModels(c *ui.Context, p nmemColors) {
-	serifPageTitle(c, p, "AI Models")
-	ui.Text(c, "Connect local Magpie gateway with zero API key setup, or configure any OpenAI-compatible provider.").FontSize(13.5).TextColor(p.Muted)
-
-	// One-click Magpie local gateway card
-	nmemCard(c, p).Padding(20, 22).Gap(12).Children(func() {
-		ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Column(c).Gap(4).MinWidth(0).Grow(1).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, "Magpie Local Gateway").FontSize(14).FontWeight(600).TextColor(p.Ink)
-					if a.magpieStatus.Reachable {
-						softTag(c, p, "ok", fmt.Sprintf("v%s · %d models", a.magpieStatus.Version, a.magpieStatus.ModelCount))
-					} else if a.magpieStatus.Detected {
-						softTag(c, p, "warn", "Gateway offline")
-					} else {
-						softTag(c, p, "neutral", "Not detected")
-					}
-					if a.llmEnabled && (a.llmProvider == "magpie" || strings.Contains(a.llmBaseInput, ":3425")) {
-						softTag(c, p, "type", "Active")
-					}
-				})
-				ui.Text(c, a.magpieStatus.BaseURL+" (zero external API key required)").FontSize(12).TextColor(p.Muted)
-			})
-			primaryPillBtn(c, p, "Use Magpie", func() {
-				model := strings.TrimSpace(a.llmModelInput)
-				if model == "" || !strings.Contains(model, "/") {
-					model = a.magpieStatus.DefaultModel
-				}
-				go func() {
-					if err := a.postJSON("/api/v1/llm/magpie/connect", map[string]any{"model": model}, nil); err == nil {
-						a.post(func() {
-							a.llmEnabled = true
-							a.llmProvider = "magpie"
-							a.llmBaseInput = a.magpieStatus.BaseURL
-							if model != "" {
-								a.llmModelInput = model
-							}
-							a.noticeMsg = "Connected to Magpie gateway and saved ~/.smashmem/config.json"
-						})
-						a.refreshAll()
-					}
-				}()
-			})
+	ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Gap(12).Children(func() {
+		ui.Column(c).Gap(6).Children(func() {
+			serifPageTitle(c, p, "AI Models")
+			ui.Text(c, "Choose the model for Working Memory briefings, session distillation, and link suggestions.").FontSize(13.5).TextColor(p.Muted)
 		})
-
-		if len(a.magpieStatus.FeaturedModels) > 0 {
-			ui.Text(c, "Quick pick model from Magpie:").FontSize(12).TextColor(p.Muted)
-			for i := 0; i < len(a.magpieStatus.FeaturedModels) && i < 8; i += 4 {
-				end := min(i+4, min(8, len(a.magpieStatus.FeaturedModels)))
-				ui.Row(c.Key(fmt.Sprintf("mp-row-%d", i))).FillWidth().Gap(6).Children(func() {
-					for _, mm := range a.magpieStatus.FeaturedModels[i:end] {
-						mm := mm
-						pillTab(c, p, mm.ID, a.llmModelInput == mm.ID, func() {
-							a.llmModelInput = mm.ID
-							go func() {
-								_ = a.postJSON("/api/v1/llm/magpie/connect", map[string]any{"model": mm.ID}, nil)
-								a.post(func() {
-									a.llmEnabled = true
-									a.llmProvider = "magpie"
-									a.llmBaseInput = a.magpieStatus.BaseURL
-									a.noticeMsg = "Magpie model set to " + mm.ID
-								})
-								a.refreshAll()
-							}()
-						})
-					}
-				})
-			}
+		if a.llmTestMsg != "" {
+			softTag(c, p, "ok", a.llmTestMsg)
 		}
 	})
 
-	// Manual OpenAI-compatible provider card
-	nmemCard(c, p).Padding(20, 22).Gap(12).Children(func() {
-		ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-			lbl := "Deterministic Only (Offline)"
-			if a.llmEnabled {
-				lbl = "Hybrid LLM Enabled"
-			}
-			ui.Text(c, lbl).FontSize(14).FontWeight(600).TextColor(p.Ink)
-			quietPillBtn(c, p, nil, "Toggle", func() { a.llmEnabled = !a.llmEnabled })
-		})
-		components.TextBox(c, &a.llmBaseInput, components.TextBoxOptions{}).Placeholder("Base URL (e.g. http://127.0.0.1:3425/v1 or https://openrouter.ai/api/v1)").FillWidth()
-		components.TextBox(c, &a.llmModelInput, components.TextBoxOptions{}).Placeholder("Model (e.g. auto/gpt-5.4-mini or qwen2.5:14b)").FillWidth()
-		components.TextBox(c, &a.llmKeyInput, components.TextBoxOptions{}).Placeholder("API Key (leave 'magpie' for local Magpie)").FillWidth()
-		ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
-			primaryPillBtn(c, p, "Save to ~/.smashmem/config.json", func() {
-				in := config.LLMConfig{
-					Enabled:  a.llmEnabled,
-					Provider: a.llmProvider,
-					BaseURL:  strings.TrimSpace(a.llmBaseInput),
-					Model:    strings.TrimSpace(a.llmModelInput),
-					APIKey:   strings.TrimSpace(a.llmKeyInput),
+	// Clean provider mode pill tabs (matching Connectors' AI Tools | MCP | API Explorer)
+	ui.Row(c).Gap(6).Children(func() {
+		for _, tab := range []string{"Magpie", "OpenAI-Compatible", "Offline"} {
+			tab := tab
+			pillTab(c, p, tab, a.aiModelTab == tab, func() { a.aiModelTab = tab })
+		}
+	})
+
+	switch a.aiModelTab {
+	case "Offline":
+		nmemCard(c, p).Padding(22, 24).Gap(12).Children(func() {
+			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+				ui.Column(c).Gap(4).MinWidth(0).Grow(1).Children(func() {
+					ui.Text(c, "Deterministic Offline Mode").FontSize(14).FontWeight(600).TextColor(p.Ink)
+					ui.Text(c, "Zero external network calls and zero token cost. SearchFTS, Cl_T closures, Backtrace, W↑ gate, and write guard all run deterministically.").FontSize(12.5).TextColor(p.Muted)
+				})
+				if !a.llmEnabled {
+					softTag(c, p, "ok", "Active")
 				}
-				go func() {
-					if err := a.putJSON("/api/v1/config/llm", in, nil); err == nil {
-						a.post(func() { a.noticeMsg = "Saved AI Model settings to ~/.smashmem/config.json" })
-						a.refreshAll()
+			})
+			ui.Row(c).Justify(ui.End).Children(func() {
+				primaryPillBtn(c, p, "Use Offline Mode", func() {
+					go func() {
+						in := config.LLMConfig{
+							Enabled:  false,
+							Provider: "magpie",
+							BaseURL:  a.llmBaseInput,
+							Model:    a.llmModelInput,
+							APIKey:   a.llmKeyInput,
+						}
+						if err := a.putJSON("/api/v1/config/llm", in, nil); err == nil {
+							a.post(func() { a.llmEnabled = false; a.noticeMsg = "Switched to Offline Deterministic mode" })
+							a.refreshAll()
+						}
+					}()
+				})
+			})
+		})
+		return
+
+	case "OpenAI-Compatible":
+		nmemCard(c, p).Padding(22, 24).Gap(14).Children(func() {
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				ui.Text(c, "Base URL").FontSize(12).FontWeight(500).TextColor(p.Muted)
+				components.TextBox(c, &a.llmBaseInput, components.TextBoxOptions{}).Placeholder("https://openrouter.ai/api/v1 or http://127.0.0.1:11434/v1").FillWidth()
+			})
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				ui.Text(c, "Model ID").FontSize(12).FontWeight(500).TextColor(p.Muted)
+				components.TextBox(c, &a.llmModelInput, components.TextBoxOptions{}).Placeholder("openai/gpt-4o-mini or qwen2.5:14b").FillWidth()
+			})
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				ui.Text(c, "API Key").FontSize(12).FontWeight(500).TextColor(p.Muted)
+				components.TextBox(c, &a.llmKeyInput, components.TextBoxOptions{}).Placeholder("sk-... (optional for localhost)").FillWidth()
+			})
+			ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Padding(4, 0, 0, 0).Children(func() {
+				quietPillBtn(c, p, lucide.RefreshCw(), "Test Connection", a.testLLMConnection)
+				primaryPillBtn(c, p, "Save Provider", func() {
+					in := config.LLMConfig{
+						Enabled:  true,
+						Provider: "openai",
+						BaseURL:  strings.TrimSpace(a.llmBaseInput),
+						Model:    strings.TrimSpace(a.llmModelInput),
+						APIKey:   strings.TrimSpace(a.llmKeyInput),
 					}
-				}()
+					go func() {
+						if err := a.putJSON("/api/v1/config/llm", in, nil); err == nil {
+							a.post(func() { a.llmEnabled = true; a.llmProvider = "openai"; a.noticeMsg = "Saved to ~/.smashmem/config.json" })
+							a.refreshAll()
+						}
+					}()
+				})
+			})
+		})
+		return
+	}
+
+	// Default Tab: First-Class Magpie Local Gateway & Searchable Model Picker
+	activeMagpie := a.llmEnabled && (a.llmProvider == "magpie" || strings.Contains(a.llmBaseInput, ":3425"))
+	curModelID := strings.TrimSpace(a.llmModelInput)
+	if curModelID == "" {
+		curModelID = a.magpieStatus.DefaultModel
+	}
+	curDisplay, curCtx := curModelID, 0
+	for _, mm := range a.magpieStatus.Models {
+		if mm.ID == curModelID {
+			curDisplay = mm.DisplayName
+			curCtx = mm.ContextLength
+			break
+		}
+	}
+
+	// 1. Active Gateway Summary Card (exact Nowledge Mem 2-row grouped card)
+	ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+		ui.Row(c).FillWidth().Padding(16, 18).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(12).MinWidth(0).Grow(1).Children(func() {
+				ui.Row(c).Size(32, 32).Radius(8).Background(p.PillSelected).Border(0.5, p.Border).
+					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+					components.Icon(c, iconMagpie).Size(17, 17).TextColor(p.Ink)
+				})
+				ui.Column(c).Gap(3).MinWidth(0).Children(func() {
+					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, "Magpie Gateway").FontSize(14).FontWeight(500).TextColor(p.Ink)
+						if a.magpieStatus.Reachable {
+							softTag(c, p, "ok", fmt.Sprintf("v%s · %d models", a.magpieStatus.Version, a.magpieStatus.ModelCount))
+						} else {
+							softTag(c, p, "warn", "Offline")
+						}
+						if activeMagpie {
+							softTag(c, p, "type", "Active")
+						}
+					})
+					ui.Text(c, a.magpieStatus.BaseURL+" · No API key required").FontSize(12).TextColor(p.Muted)
+				})
+			})
+			ui.Row(c).Gap(8).Shrink(0).Children(func() {
+				quietPillBtn(c, p, lucide.RefreshCw(), "Test", a.testLLMConnection)
+				if !activeMagpie {
+					primaryPillBtn(c, p, "Enable Magpie", func() { a.selectMagpieModel(curModelID) })
+				}
+			})
+		})
+
+		// Bottom row: Active model details
+		ui.Row(c).FillWidth().Padding(12, 18).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).
+			AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(8).MinWidth(0).Grow(1).Children(func() {
+				ui.Text(c, "Default model").FontSize(12.5).TextColor(p.Muted).Shrink(0)
+				ui.Text(c, curDisplay).FontSize(13).FontWeight(600).TextColor(p.Ink).SingleLine().Ellipsis("…")
+				ui.Text(c, curModelID).FontSize(12).TextColor(p.Tertiary).SingleLine().Ellipsis("…")
+			})
+			if curCtx > 0 {
+				softTag(c, p, "neutral", formatContextTokens(curCtx))
+			}
+		})
+	})
+
+	// 2. Searchable Grouped Model Picker (clean list rows with 0.5px dividers & checkmarks)
+	ui.Column(c).FillWidth().Gap(10).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
+				for _, grp := range []string{"Recommended", "Auto", "Claude", "GPT", "Gemini", "Kimi", "All"} {
+					grp := grp
+					pillTab(c, p, grp, a.modelGroup == grp, func() { a.modelGroup = grp })
+				}
+			})
+			ui.Row(c).Width(210).Children(func() {
+				components.TextBox(c, &a.modelSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
+					Placeholder(fmt.Sprintf("Search %d models", a.magpieStatus.ModelCount)).Radius(999)
+			})
+		})
+
+		filtered := a.filterMagpieModels()
+		ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+			if len(filtered) == 0 {
+				ui.Text(c, "No matching models in Magpie catalog.").FontSize(13).TextColor(p.Muted).Padding(16, 18)
+				return
+			}
+			components.ScrollView(c, components.ScrollViewOptions{}).MaxHeight(310).FillWidth().Children(func() {
+				ui.Column(c).FillWidth().Children(func() {
+					limit := min(len(filtered), 40)
+					for idx := 0; idx < limit; idx++ {
+						mm := filtered[idx]
+						selected := mm.ID == curModelID
+						topB := float32(0)
+						if idx > 0 {
+							topB = 0.5
+						}
+						rowBG := ui.RGBA(0, 0, 0, 0)
+						if selected {
+							rowBG = p.PillSelected
+						}
+						ui.Row(c.Key("mp-m-"+mm.ID)).FillWidth().Padding(11, 16).Background(rowBG).
+							BorderWidth(topB, 0, 0, 0).BorderColor(p.Border).
+							AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(12).
+							Cursor(ui.CursorPointer).OnClick(func() { a.selectMagpieModel(mm.ID) }).Children(func() {
+							ui.Column(c).Gap(2).MinWidth(0).Grow(1).Children(func() {
+								ui.Text(c, mm.DisplayName).FontSize(13.5).FontWeight(weightIf(selected, 600, 400)).TextColor(p.Ink).SingleLine().Ellipsis("…")
+								ui.Text(c, mm.ID).FontSize(11.5).TextColor(p.Tertiary).SingleLine().Ellipsis("…")
+							})
+							ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
+								if mm.ContextLength > 0 {
+									softTag(c, p, "neutral", formatContextTokens(mm.ContextLength))
+								}
+								if mm.OwnedBy != "" {
+									softTag(c, p, "source", mm.OwnedBy)
+								}
+								if selected {
+									components.Icon(c, lucide.Check()).Size(15, 15).TextColor(p.Ok)
+								}
+							})
+						})
+					}
+				})
 			})
 		})
 	})
+}
+
+func (a *application) selectMagpieModel(modelID string) {
+	if modelID == "" {
+		return
+	}
+	a.llmModelInput = modelID
+	go func() {
+		if err := a.postJSON("/api/v1/llm/magpie/connect", map[string]any{"model": modelID}, nil); err == nil {
+			a.post(func() {
+				a.llmEnabled = true
+				a.llmProvider = "magpie"
+				a.llmBaseInput = a.magpieStatus.BaseURL
+				a.noticeMsg = "Model saved to ~/.smashmem/config.json: " + modelID
+			})
+			a.refreshAll()
+		}
+	}()
+}
+
+func (a *application) testLLMConnection() {
+	go func() {
+		var res struct {
+			OK        bool    `json:"ok"`
+			LatencyMs float64 `json:"latency_ms"`
+			Error     string  `json:"error"`
+		}
+		if err := a.postJSON("/api/v1/llm/test", map[string]any{}, &res); err == nil {
+			a.post(func() {
+				if res.OK {
+					a.llmTestMsg = fmt.Sprintf("Connected · %.0f ms", res.LatencyMs)
+				} else {
+					a.llmTestMsg = "Failed: " + res.Error
+				}
+			})
+		}
+	}()
+}
+
+func (a *application) filterMagpieModels() []llm.MagpieModel {
+	q := strings.ToLower(strings.TrimSpace(a.modelSearch))
+	source := a.magpieStatus.Models
+	if a.modelGroup == "Recommended" && q == "" && len(a.magpieStatus.FeaturedModels) > 0 {
+		return a.magpieStatus.FeaturedModels
+	}
+	if len(source) == 0 {
+		source = a.magpieStatus.FeaturedModels
+	}
+	var out []llm.MagpieModel
+	for _, mm := range source {
+		lowID := strings.ToLower(mm.ID)
+		lowName := strings.ToLower(mm.DisplayName)
+		if q != "" && !strings.Contains(lowID+" "+lowName+" "+strings.ToLower(mm.OwnedBy), q) {
+			continue
+		}
+		switch a.modelGroup {
+		case "Auto":
+			if !strings.HasPrefix(lowID, "auto/") {
+				continue
+			}
+		case "Claude":
+			if !strings.Contains(lowID, "claude") {
+				continue
+			}
+		case "GPT":
+			if !strings.Contains(lowID, "gpt") {
+				continue
+			}
+		case "Gemini":
+			if !strings.Contains(lowID, "gemini") {
+				continue
+			}
+		case "Kimi":
+			if !strings.Contains(lowID, "kimi") {
+				continue
+			}
+		}
+		out = append(out, mm)
+	}
+	return out
+}
+
+func formatContextTokens(n int) string {
+	if n >= 1000000 {
+		return fmt.Sprintf("%.1fM ctx", float64(n)/1000000.0)
+	}
+	if n >= 1000 {
+		return fmt.Sprintf("%dK ctx", n/1000)
+	}
+	return fmt.Sprintf("%d", n)
 }
 
 func (a *application) renderSettingsExtensions(c *ui.Context, p nmemColors) {

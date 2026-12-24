@@ -13,9 +13,10 @@ import (
 
 // MagpieModel summarizes one model exposed by a local Magpie gateway.
 type MagpieModel struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name,omitempty"`
-	OwnedBy     string `json:"owned_by,omitempty"`
+	ID            string `json:"id"`
+	DisplayName   string `json:"display_name,omitempty"`
+	OwnedBy       string `json:"owned_by,omitempty"`
+	ContextLength int    `json:"context_length,omitempty"`
 }
 
 // MagpieStatus describes the local Magpie gateway (~/.config/magpie/gateway.json) and live /v1/models catalog.
@@ -27,6 +28,7 @@ type MagpieStatus struct {
 	DefaultModel   string        `json:"default_model,omitempty"`
 	ModelCount     int           `json:"model_count"`
 	FeaturedModels []MagpieModel `json:"featured_models,omitempty"`
+	Models         []MagpieModel `json:"models,omitempty"`
 }
 
 type magpieGatewayFile struct {
@@ -77,9 +79,11 @@ func DiscoverMagpie(ctx context.Context) MagpieStatus {
 
 	var payload struct {
 		Data []struct {
-			ID          string `json:"id"`
-			DisplayName string `json:"display_name"`
-			OwnedBy     string `json:"owned_by"`
+			ID            string `json:"id"`
+			DisplayName   string `json:"display_name"`
+			OwnedBy       string `json:"owned_by"`
+			ContextLength int    `json:"context_length"`
+			ContextWindow int    `json:"context_window"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
@@ -98,17 +102,23 @@ func DiscoverMagpie(ctx context.Context) MagpieStatus {
 		"auto/gpt-6.1-sol",
 		"auto/kimi-k3",
 		"auto/gpt-5.4",
+		"auto/claude-opus-4-8",
 	}
 	byID := map[string]MagpieModel{}
 	all := make([]MagpieModel, 0, len(payload.Data))
 	for _, m := range payload.Data {
-		mm := MagpieModel{ID: m.ID, DisplayName: m.DisplayName, OwnedBy: m.OwnedBy}
+		ctxLen := m.ContextLength
+		if ctxLen == 0 {
+			ctxLen = m.ContextWindow
+		}
+		mm := MagpieModel{ID: m.ID, DisplayName: m.DisplayName, OwnedBy: m.OwnedBy, ContextLength: ctxLen}
 		if mm.DisplayName == "" {
 			mm.DisplayName = mm.ID
 		}
 		byID[mm.ID] = mm
 		all = append(all, mm)
 	}
+	st.Models = all
 
 	seen := map[string]bool{}
 	for _, id := range preferred {
