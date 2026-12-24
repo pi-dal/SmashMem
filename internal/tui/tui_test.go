@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/buildsense-ai/pledge-mem/pgstore/pgtest"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/pi-dal/smashmem/internal/api"
@@ -60,6 +61,23 @@ func TestTUIAllSixTabsBacktraceClosureAndGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Seed a multi-turn thread so TUI Threads rich conversation preview is verified.
+	l1 := "[user step=1] Explain SMASH closure reproof\n"
+	l2 := "[tool_call step=2] bash go test ./pgstore\n"
+	l3 := "[assistant step=3] Closure reproof executes inside one REPEATABLE READ snapshot.\n"
+	raw := []byte(l1 + l2 + l3)
+	_ = s.PG().PutSource(ctx, s.Scope(), "src-tui-th", raw)
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "p-tui-1", Source: "src-tui-th", Start: 0, End: len(l1), Body: l1})
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "p-tui-2", Source: "src-tui-th", Start: len(l1), End: len(l1) + len(l2), Body: l2})
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "p-tui-3", Source: "src-tui-th", Start: len(l1) + len(l2), End: len(raw), Body: l3})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-tui-th", pgstore.HGArtifact{ID: "a-1", Kind: pgstore.HGMessage, Step: 1, Body: "Explain SMASH closure reproof", ProjectionID: "p-tui-1"})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-tui-th", pgstore.HGArtifact{ID: "a-2", Kind: pgstore.HGToolCall, Step: 2, Body: "bash go test ./pgstore", ProjectionID: "p-tui-2"})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-tui-th", pgstore.HGArtifact{ID: "a-3", Kind: pgstore.HGMessage, Step: 3, Body: "Closure reproof executes inside one REPEATABLE READ snapshot.", ProjectionID: "p-tui-3"})
+	_ = s.UpsertThread(ctx, store.Thread{
+		ThreadID: "pi:tui-1", SourceKind: "pi", SourceID: "src-tui-th", SessionID: "sess-tui-th",
+		Title: "Explain SMASH closure reproof", Workspace: "/Users/pi-dal/Developer/SMASH", TurnCount: 3, ArtifactCount: 3,
+	})
+
 	cfg := config.Default()
 	imp := importers.NewManager(s, cfg.Sources)
 	llmSvc := llm.New(s, cfg.LLM)
@@ -94,7 +112,7 @@ func TestTUIAllSixTabsBacktraceClosureAndGuard(t *testing.T) {
 	}{
 		{'1', "Working Memory"},
 		{'3', "Memories · Layer D"},
-		{'4', "Threads · M0+E"},
+		{'4', "● YOU"},
 		{'5', "Write Guard"},
 		{'6', "OpenAPI 3.1 Routes"},
 	}
@@ -104,6 +122,18 @@ func TestTUIAllSixTabsBacktraceClosureAndGuard(t *testing.T) {
 		if !strings.Contains(m.View(), ck.want) {
 			t.Fatalf("tab %q missing %q:\n%s", string(ck.key), ck.want, m.View())
 		}
+	}
+
+	// Verify TUI Threads tab renders Assistant + Tool call + supports hiding tools ('t') and focusing transcript ('l')
+	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'4'}})
+	m = execCmd(m, cmd)
+	vTh := m.View()
+	if !strings.Contains(vTh, "◆ ASSISTANT") || !strings.Contains(vTh, "⚙ bash") {
+		t.Fatalf("expected rich You/Assistant/Tool preview in TUI Threads, got:\n%s", vTh)
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	if strings.Contains(m.View(), "⚙ bash") {
+		t.Fatalf("expected 't' to hide tool steps in TUI Threads")
 	}
 
 	// Evaluate Write Guard on tab 5

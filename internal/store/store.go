@@ -668,6 +668,111 @@ func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgsto
 	return t, arts, rows.Err()
 }
 
+// ThreadStep is an enriched Layer-E / M0 conversation turn for rich GUI & TUI session previews.
+type ThreadStep struct {
+	ID           string `json:"id"`
+	Step         int    `json:"step"`
+	Role         string `json:"role"` // user | assistant | tool_call | tool_return | system
+	Kind         string `json:"kind"` // message | tool_call | tool_return | checkpoint
+	ToolName     string `json:"tool_name,omitempty"`
+	Body         string `json:"body"`
+	ProjectionID string `json:"projection_id,omitempty"`
+	ByteStart    int    `json:"byte_start"`
+	ByteEnd      int    `json:"byte_end"`
+	Digest       string `json:"digest,omitempty"`
+}
+
+// GetThreadSteps returns ordered, role-enriched conversation turns joined with M0 byte anchors.
+func (s *Store) GetThreadSteps(ctx context.Context, threadID string) (Thread, []ThreadStep, error) {
+	t, arts, err := s.GetThread(ctx, threadID)
+	if err != nil {
+		return Thread{}, nil, err
+	}
+	// Load M0 projection byte bounds, SHA-256 digests, and canonical prefixed bodies in one query.
+	type projMeta struct {
+		start  int
+		end    int
+		digest string
+		body   string
+	}
+	projs := map[string]projMeta{}
+	prows, err := s.db.Query(ctx, `
+		SELECT projection_id, byte_start, byte_end, encode(digest, 'hex'), body
+		FROM pm_projections
+		WHERE scope=$1 AND source_id=$2`, s.scope, t.SourceID)
+	if err == nil {
+		defer prows.Close()
+		for prows.Next() {
+			var pid, dig, pbody string
+			var bs, be int
+			if prows.Scan(&pid, &bs, &be, &dig, &pbody) == nil {
+				projs[pid] = projMeta{start: bs, end: be, digest: dig, body: pbody}
+			}
+		}
+	}
+
+	steps := make([]ThreadStep, 0, len(arts))
+	for _, a := range arts {
+		pm := projs[a.ProjectionID]
+		role := inferStepRole(string(a.Kind), pm.body, a.Step)
+		body := strings.TrimSpace(a.Body)
+		toolName := ""
+		if role == "tool_call" {
+			if sp := strings.IndexByte(body, ' '); sp > 0 {
+				toolName = body[:sp]
+			} else {
+				toolName = body
+			}
+		}
+		shortDig := pm.digest
+		if len(shortDig) > 8 {
+			shortDig = shortDig[:8]
+		}
+		steps = append(steps, ThreadStep{
+			ID:           a.ID,
+			Step:         a.Step,
+			Role:         role,
+			Kind:         string(a.Kind),
+			ToolName:     toolName,
+			Body:         body,
+			ProjectionID: a.ProjectionID,
+			ByteStart:    pm.start,
+			ByteEnd:      pm.end,
+			Digest:       shortDig,
+		})
+	}
+	return t, steps, nil
+}
+
+func inferStepRole(kind, projBody string, step int) string {
+	// Importers write canonical M0 lines prefixed with "[<role> step=<n>] ..."
+	if strings.HasPrefix(projBody, "[") {
+		if end := strings.IndexByte(projBody, ']'); end > 1 && end < 48 {
+			tag := projBody[1:end]
+			if sp := strings.IndexByte(tag, ' '); sp > 0 {
+				tag = tag[:sp]
+			}
+			switch tag {
+			case "user", "assistant", "tool_call", "tool_return", "system":
+				return tag
+			}
+		}
+	}
+	switch kind {
+	case string(pgstore.HGToolCall):
+		return "tool_call"
+	case string(pgstore.HGToolReturn):
+		return "tool_return"
+	case string(pgstore.HGCheckpoint):
+		return "system"
+	default:
+		if step%2 == 1 {
+			return "user"
+		}
+		return "assistant"
+	}
+}
+
 // SyncCursor tracks incremental file import progress.
 type SyncCursor struct {
 	SourceKind  string

@@ -357,7 +357,8 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"thread": t, "artifacts": arts})
+	_, steps, _ := s.store.GetThreadSteps(r.Context(), id)
+	writeJSON(w, 200, map[string]any{"thread": t, "artifacts": arts, "steps": steps})
 }
 
 func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {

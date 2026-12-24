@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"net/url"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/oneo-me/onevra/source/components"
@@ -277,16 +279,23 @@ func (a *application) viewMemories(c *ui.Context, p nmemColors) {
 	})
 }
 
-// Threads — 1:1 Nowledge Mem session list + serene Layer-E execution reader.
+// Threads — 1:1 Nowledge Mem session list + rich User/Assistant/Tool conversation reader.
 func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 	ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-		ui.Column(c).Width(410).FillHeight().MinHeight(0).Padding(28, 22, 16, 26).Gap(14).BorderWidth(0, 0.5, 0, 0).BorderColor(p.Border).Children(func() {
+		// Left Thread Directory (360px)
+		ui.Column(c).Width(360).FillHeight().MinHeight(0).Padding(24, 18, 16, 22).Gap(12).
+			Background(p.Sidebar.Alpha(0.5)).BorderWidth(0, 0.5, 0, 0).BorderColor(p.Border).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Children(func() {
 				serifPageTitle(c, p, "Threads")
 				quietPillBtn(c, p, lucide.Download(), "Sync", func() { a.runImport("all") })
 			})
 
-			ui.Row(c).FillWidth().Gap(4).Children(func() {
+			// Search threads input
+			components.TextBox(c, &a.threadListSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
+				Placeholder("Search sessions...").Radius(999).FillWidth().OnSubmit(func() { a.refreshCurrentPage() })
+
+			// Borderless source pills
+			ui.Row(c).FillWidth().Gap(2).Children(func() {
 				for _, src := range []struct{ k, lbl string }{{"", "All"}, {"pi", "pi"}, {"codex", "codex"}, {"claude", "claude"}, {"agy", "agy"}} {
 					src := src
 					pillTab(c, p, src.lbl, a.threadFilter == src.k, func() {
@@ -300,71 +309,247 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 				ui.Column(c).FillWidth().Gap(6).Children(func() {
 					if len(a.threads) == 0 {
 						nmemCard(c, p).Children(func() {
-							ui.Text(c, "No agent sessions imported yet.").FontSize(13).TextColor(p.Muted)
+							ui.Text(c, "No sessions imported yet. Click Sync to scan pi, codex, claude code, and agy.").FontSize(12.5).TextColor(p.Muted)
 						})
 						return
 					}
 					for _, t := range a.threads {
 						t := t
 						sel := a.selectedThread != nil && a.selectedThread.ThreadID == t.ThreadID
-						bg := p.Card
-						bc := p.Border
+						bg := ui.RGBA(0, 0, 0, 0)
+						bc := ui.RGBA(0, 0, 0, 0)
 						if sel {
 							bg = p.PillSelected
 							bc = p.BorderStrong
 						}
-						ui.Column(c.Key("th-"+t.ThreadID)).FillWidth().Padding(12, 14).Gap(5).Radius(10).
+						wsShort := shortWorkspaceName(t.Workspace)
+						ui.Column(c.Key("th-"+t.ThreadID)).FillWidth().Padding(10, 12).Gap(5).Radius(10).
 							Background(bg).Border(0.5, bc).Cursor(ui.CursorPointer).OnClick(func() { a.selectThread(t) }).Children(func() {
-							ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(8).Children(func() {
-								ui.Text(c, t.Title).FontSize(13.5).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1)
-								softTag(c, p, "source", t.SourceKind)
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+								ui.Row(c).Size(22, 22).Radius(6).Background(p.Card).Border(0.5, p.Border).
+									AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+									components.Icon(c, connectorIcon(t.SourceKind)).Size(12, 12).TextColor(p.Ink)
+								})
+								ui.Text(c, t.Title).FontSize(13).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1)
+								ui.Text(c, relativeTimeShort(t.UpdatedAt)).FontSize(11).TextColor(p.Tertiary).Shrink(0)
 							})
-							ui.Text(c, fmt.Sprintf("%d turns · %s", t.TurnCount, t.Workspace)).FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…")
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Padding(0, 0, 0, 30).Children(func() {
+								ui.Text(c, wsShort).FontSize(11.5).TextColor(p.Muted).SingleLine().Ellipsis("…").Grow(1)
+								ui.Text(c, fmt.Sprintf("%d turns", t.TurnCount)).FontSize(11).TextColor(p.Tertiary).Shrink(0)
+							})
 						})
 					}
 				})
 			})
 		})
 
-		ui.Column(c).Grow(1).MinWidth(0).FillHeight().MinHeight(0).Padding(28, 36, 16, 36).Gap(16).Children(func() {
+		// Right Conversation & Hypergraph Reader
+		ui.Column(c).Grow(1).MinWidth(0).FillHeight().MinHeight(0).Background(p.Canvas).Children(func() {
 			if a.selectedThread == nil {
-				ui.Text(c, "Select a thread from pi, codex, claude code, or agy to inspect its M0 projections and Layer-E execution hypergraph.").FontSize(13.5).TextColor(p.Muted)
+				ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(8).Children(func() {
+					components.Icon(c, smashBrandSVG).Size(28, 28).TextColor(p.Tertiary)
+					ui.Text(c, "Select a session to read its conversation and M0 byte anchors.").FontSize(13.5).TextColor(p.Muted)
+				})
 				return
 			}
 			t := a.selectedThread
-			ui.Row(c).FillWidth().AlignItems(ui.Start).Justify(ui.SpaceBetween).Gap(12).Children(func() {
-				ui.Column(c).Gap(6).MinWidth(0).Grow(1).Children(func() {
-					ui.Row(c).Gap(6).Children(func() {
-						softTag(c, p, "source", t.SourceKind)
-						softTag(c, p, "neutral", fmt.Sprintf("%d steps", t.ArtifactCount))
+			msgCount, toolCount := 0, 0
+			for _, st := range a.threadSteps {
+				if st.Role == "tool_call" || st.Role == "tool_return" {
+					toolCount++
+				} else {
+					msgCount++
+				}
+			}
+
+			// Serene Conversation Header
+			ui.Column(c).FillWidth().Padding(24, 34, 14, 34).Gap(10).
+				BorderWidth(0, 0, 0.5, 0).BorderColor(p.Border).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Start).Justify(ui.SpaceBetween).Gap(12).Children(func() {
+					ui.Column(c).Gap(6).MinWidth(0).Grow(1).Children(func() {
+						ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+							ui.Row(c).Size(22, 22).Radius(6).Background(p.Card).Border(0.5, p.Border).
+								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+								components.Icon(c, connectorIcon(t.SourceKind)).Size(12, 12).TextColor(p.Ink)
+							})
+							softTag(c, p, "source", t.SourceKind)
+							softTag(c, p, "neutral", fmt.Sprintf("%d msgs", msgCount))
+							if toolCount > 0 {
+								softTag(c, p, "label", fmt.Sprintf("%d tools", toolCount))
+							}
+							softTag(c, p, "ok", "M0 anchored")
+						})
+						serifSectionTitle(c, p, t.Title)
+						ui.Text(c, t.Workspace).FontSize(12).TextColor(p.Tertiary).Selectable()
 					})
-					serifSectionTitle(c, p, t.Title)
-					ui.Text(c, t.Workspace).FontSize(12).TextColor(p.Tertiary).Selectable()
+
+					ui.Row(c).Gap(8).Shrink(0).Children(func() {
+						quietPillBtn(c, p, lucide.GitGraph(), "Graph", func() {
+							a.selectedNodeID = "M0:" + t.SourceID
+							a.selectPage(pageGraph)
+						})
+						primaryPillBtn(c, p, "Distill", func() {
+							go func() {
+								_ = a.postJSON("/api/v1/llm/distill/"+url.PathEscape(t.ThreadID), map[string]any{}, nil)
+								a.post(func() { a.noticeMsg = "Distilled proposals added to Home" })
+								a.refreshAll()
+							}()
+						})
+					})
 				})
-				primaryPillBtn(c, p, "Distill to Memories", func() {
-					go func() {
-						_ = a.postJSON("/api/v1/llm/distill/"+url.PathEscape(t.ThreadID), map[string]any{}, nil)
-						a.post(func() { a.noticeMsg = "Distilled proposals added to Home" })
-						a.refreshAll()
-					}()
+
+				// Conversation filter bar: in-thread search + Show/Hide tools pill
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+					ui.Row(c).Width(260).Children(func() {
+						components.TextBox(c, &a.threadMsgSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
+							Placeholder("Filter messages in thread...").Radius(999)
+					})
+					toolLbl := "Tools hidden"
+					if a.threadShowTools {
+						toolLbl = fmt.Sprintf("Tools shown (%d)", toolCount)
+					}
+					quietPillBtn(c, p, lucide.Terminal(), toolLbl, func() {
+						a.threadShowTools = !a.threadShowTools
+					})
 				})
 			})
 
+			// Scrollable Conversation Transcript (1:1 Nowledge Mem message bubbles + collapsible tool pills)
+			qMsg := strings.ToLower(strings.TrimSpace(a.threadMsgSearch))
 			components.ScrollView(c, components.ScrollViewOptions{}).Grow(1).FillWidth().MinHeight(0).Children(func() {
-				ui.Column(c).FillWidth().Gap(8).Children(func() {
-					for _, art := range a.threadArtifacts {
-						nmemCard(c, p).Padding(12, 16).Children(func() {
-							ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-								softTag(c, p, "source", fmt.Sprintf("step %d · %s", art.Step, art.Kind))
-								ui.Text(c, art.ProjectionID).FontSize(11.5).TextColor(p.Tertiary)
+				ui.Column(c).FillWidth().MaxWidth(820).Padding(20, 34, 32, 34).Gap(14).Children(func() {
+					if len(a.threadSteps) == 0 {
+						ui.Text(c, "Loading conversation turns...").FontSize(13).TextColor(p.Muted)
+						return
+					}
+					for _, st := range a.threadSteps {
+						st := st
+						isTool := st.Role == "tool_call" || st.Role == "tool_return"
+						if isTool && !a.threadShowTools {
+							continue
+						}
+						if qMsg != "" && !strings.Contains(strings.ToLower(st.Body+" "+st.ToolName+" "+st.Role), qMsg) {
+							continue
+						}
+						anchorMeta := fmt.Sprintf("#%d", st.Step)
+						if st.ByteEnd > st.ByteStart {
+							anchorMeta = fmt.Sprintf("#%d · %d..%dB", st.Step, st.ByteStart, st.ByteEnd)
+							if st.Digest != "" {
+								anchorMeta += " · " + st.Digest
+							}
+						}
+
+						switch st.Role {
+						case "user":
+							// User message: Nowledge Mem tinted conversation bubble
+							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(14, 18).Gap(6).Radius(14).
+								Background(p.UserBubble).Border(0.5, p.Border).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+									ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+										ui.Box(c).Size(6, 6).Radius(999).Background(p.Ok)
+										ui.Text(c, "You").FontSize(12).FontWeight(600).TextColor(p.Ink)
+									})
+									ui.Text(c, anchorMeta).FontSize(11).TextColor(p.Tertiary)
+								})
+								ui.Text(c, st.Body).FontSize(13.5).TextColor(p.Ink).Selectable()
 							})
-							ui.Text(c, art.Body).FontSize(13).TextColor(p.Ink).Selectable()
-						})
+
+						case "tool_call", "tool_return":
+							// Compact collapsible tool execution row (prevents tool noise from drowning dialogue)
+							expanded := a.expandedTools[st.ID]
+							roleLabel := "Tool Call"
+							dotColor := p.LayerE
+							if st.Role == "tool_return" {
+								roleLabel = "Tool Output"
+								dotColor = p.LayerM0
+							}
+							if st.ToolName != "" {
+								roleLabel = st.ToolName
+							}
+							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(9, 13).Gap(6).Radius(10).
+								Background(p.ToolSurface).Border(0.5, p.Border).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
+									Cursor(ui.CursorPointer).OnClick(func() {
+									a.expandedTools[st.ID] = !a.expandedTools[st.ID]
+								}).Children(func() {
+									ui.Row(c).AlignItems(ui.Center).Gap(7).MinWidth(0).Grow(1).Children(func() {
+										ui.Box(c).Size(6, 6).Radius(999).Background(dotColor).Shrink(0)
+										ui.Text(c, roleLabel).FontSize(12).FontWeight(600).TextColor(p.Ink).Shrink(0)
+										if !expanded {
+											ui.Text(c, firstSingleLine(st.Body, 84)).FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").Grow(1)
+										}
+									})
+									ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
+										ui.Text(c, anchorMeta).FontSize(11).TextColor(p.Tertiary)
+										toggleTxt := "Expand"
+										if expanded {
+											toggleTxt = "Hide"
+										}
+										ui.Text(c, toggleTxt).FontSize(11.5).FontWeight(500).TextColor(p.Muted)
+									})
+								})
+								if expanded {
+									ui.Text(c, st.Body).FontSize(12).TextColor(p.Muted).Selectable().
+										Padding(6, 0, 2, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border)
+								}
+							})
+
+						default:
+							// Assistant message: serene editorial reading block (no heavy card chrome)
+							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(6, 4, 10, 4).Gap(6).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+									ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
+										components.Icon(c, connectorIcon(t.SourceKind)).Size(13, 13).TextColor(p.Muted)
+										ui.Text(c, "Assistant").FontSize(12).FontWeight(600).TextColor(p.Muted)
+									})
+									ui.Text(c, anchorMeta).FontSize(11).TextColor(p.Tertiary)
+								})
+								ui.Text(c, st.Body).FontSize(13.5).TextColor(p.Ink).Selectable()
+							})
+						}
 					}
 				})
 			})
 		})
 	})
+}
+
+func shortWorkspaceName(ws string) string {
+	ws = strings.TrimSpace(ws)
+	if ws == "" {
+		return "local"
+	}
+	base := filepath.Base(ws)
+	if base == "." || base == "/" || base == "" {
+		return ws
+	}
+	return base
+}
+
+func relativeTimeShort(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return t.Format("Jan 2")
+	}
+}
+
+func firstSingleLine(s string, maxRunes int) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
+	rs := []rune(s)
+	if len(rs) <= maxRunes {
+		return s
+	}
+	return string(rs[:maxRunes-1]) + "…"
 }
 
 // Write Guard — calm editorial SMASH pledge-guard & W↑ tester.

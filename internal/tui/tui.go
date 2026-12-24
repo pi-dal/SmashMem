@@ -91,12 +91,17 @@ type Model struct {
 	highlight  map[string]bool
 	analysis   *store.AnalysisResult
 	closure    *pgstore.Delivery
-	memories   []store.Memory
-	memQuery   string
-	threads    []store.Thread
-	srcFilter  string
-	threadArts []pgstore.HGArtifact
-	guardRes   *store.GuardCheckResponse
+	memories     []store.Memory
+	memQuery     string
+	threads      []store.Thread
+	srcFilter    string
+	threadArts   []pgstore.HGArtifact
+	threadSteps  []store.ThreadStep
+	focusPreview bool
+	previewOff   int
+	showTools    bool
+	expandTools  bool
+	guardRes     *store.GuardCheckResponse
 	guardTool  string
 	guardArg   string
 	endpoints  []api.EndpointDoc
@@ -116,6 +121,7 @@ func NewModel(apiURL string) Model {
 		tab:       tabGraph,
 		input:     ti,
 		highlight: map[string]bool{},
+		showTools: true,
 		guardTool: "restore_snapshot",
 		guardArg:  "cluster=db1",
 	}
@@ -171,7 +177,8 @@ type (
 		err       error
 	}
 	msgThreadArts struct {
-		arts []pgstore.HGArtifact
+		arts  []pgstore.HGArtifact
+		steps []store.ThreadStep
 	}
 	msgAnalysis struct {
 		res store.AnalysisResult
@@ -256,9 +263,10 @@ func (m Model) cmdLoadThreadArts(threadID string) tea.Cmd {
 	return func() tea.Msg {
 		var out struct {
 			Artifacts []pgstore.HGArtifact `json:"artifacts"`
+			Steps     []store.ThreadStep   `json:"steps"`
 		}
 		_ = getJSON(client, apiURL+"/api/v1/threads/"+url.PathEscape(threadID), &out)
-		return msgThreadArts{arts: out.Artifacts}
+		return msgThreadArts{arts: out.Artifacts, steps: out.Steps}
 	}
 }
 
@@ -344,6 +352,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case msgThreadArts:
 		m.threadArts = msg.arts
+		m.threadSteps = msg.steps
+		m.previewOff = 0
 		return m, nil
 
 	case msgAnalysis:
@@ -412,19 +422,62 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "shift+tab":
 			return m.switchTab(tabID((int(m.tab) + len(tabNames) - 1) % len(tabNames)))
 		case "j", "down":
+			if m.tab == tabThreads && m.focusPreview {
+				m.previewOff++
+				return m, nil
+			}
 			m.cursor++
 			m.clampCursor()
 			if m.tab == tabThreads && len(m.threads) > 0 {
+				m.previewOff = 0
 				return m, m.cmdLoadThreadArts(m.threads[m.cursor].ThreadID)
 			}
 			return m, nil
 		case "k", "up":
+			if m.tab == tabThreads && m.focusPreview {
+				if m.previewOff > 0 {
+					m.previewOff--
+				}
+				return m, nil
+			}
 			m.cursor--
 			m.clampCursor()
 			if m.tab == tabThreads && len(m.threads) > 0 {
+				m.previewOff = 0
 				return m, m.cmdLoadThreadArts(m.threads[m.cursor].ThreadID)
 			}
 			return m, nil
+		case "pgdown":
+			if m.tab == tabThreads && m.focusPreview {
+				m.previewOff += 10
+				return m, nil
+			}
+		case "pgup":
+			if m.tab == tabThreads && m.focusPreview {
+				m.previewOff = max(0, m.previewOff-10)
+				return m, nil
+			}
+		case "l", "right":
+			if m.tab == tabThreads && len(m.threads) > 0 {
+				m.focusPreview = true
+				return m, nil
+			}
+		case "h", "left", "esc":
+			if m.tab == tabThreads && m.focusPreview {
+				m.focusPreview = false
+				return m, nil
+			}
+		case "t":
+			if m.tab == tabThreads {
+				m.showTools = !m.showTools
+				m.previewOff = 0
+				return m, nil
+			}
+		case "e":
+			if m.tab == tabThreads {
+				m.expandTools = !m.expandTools
+				return m, nil
+			}
 		case "r":
 			m.busy = true
 			return m, m.cmdReload()
@@ -494,6 +547,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.cmdGuardCheck()
 			}
 			if m.tab == tabThreads && len(m.threads) > 0 {
+				m.focusPreview = !m.focusPreview
 				return m, m.cmdLoadThreadArts(m.threads[m.cursor].ThreadID)
 			}
 		}
@@ -539,6 +593,8 @@ func (m Model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) switchTab(t tabID) (tea.Model, tea.Cmd) {
 	m.tab = t
 	m.cursor = 0
+	m.focusPreview = false
+	m.previewOff = 0
 	m.clampCursor()
 	if t == tabThreads && len(m.threads) > 0 {
 		return m, m.cmdLoadThreadArts(m.threads[0].ThreadID)
@@ -782,47 +838,145 @@ func (m Model) viewMemories(h int) string {
 }
 
 func (m Model) viewThreads(h int) string {
-	leftW := max(42, m.width*48/100)
-	rightW := max(30, m.width-leftW-4)
+	leftW := max(36, m.width*36/100)
+	rightW := max(40, m.width-leftW-4)
 
 	filterLbl := m.srcFilter
 	if filterLbl == "" {
 		filterLbl = "all"
 	}
 	var left strings.Builder
-	left.WriteString(stTitle.Render(fmt.Sprintf("Threads · M0+E (%d) [filter: %s]", len(m.threads), filterLbl)) + "\n")
-	left.WriteString(stDim.Render("Keys: f cycle pi/codex/claude/agy · s sync now") + "\n\n")
-	for i, t := range m.threads {
-		if i >= h-5 {
-			break
-		}
-		line := fmt.Sprintf("[%s] %s (%d)", t.SourceKind, clip(t.Title, leftW-18), t.TurnCount)
-		if i == m.cursor {
-			left.WriteString(stSelected.Render("▸ "+line) + "\n")
-		} else {
-			left.WriteString("  " + line + "\n")
+	left.WriteString(stTitle.Render(fmt.Sprintf("Threads (%d) [%s]", len(m.threads), filterLbl)) + "\n")
+	left.WriteString(stDim.Render("f filter · s sync · l/Enter read") + "\n\n")
+	if len(m.threads) == 0 {
+		left.WriteString(stMuted.Render("No threads yet. Press 's' to sync."))
+	} else {
+		start := max(0, m.cursor-(h-6)/2)
+		end := min(len(m.threads), start+(h-5))
+		for i := start; i < end; i++ {
+			t := m.threads[i]
+			srcBadge := lipgloss.NewStyle().Foreground(colLayerE).Render("[" + t.SourceKind + "]")
+			line := fmt.Sprintf("%s %s %s", srcBadge, clip(t.Title, leftW-18), stDim.Render(fmt.Sprintf("(%d)", t.TurnCount)))
+			if i == m.cursor {
+				left.WriteString(stSelected.Render("▸ ") + line + "\n")
+			} else {
+				left.WriteString("  " + line + "\n")
+			}
 		}
 	}
 
-	var right strings.Builder
+	// Build rich wrapped conversation transcript lines for the right pane
+	var lines []string
+	innerW := max(28, rightW-4)
 	if len(m.threads) > 0 && m.cursor < len(m.threads) {
 		t := m.threads[m.cursor]
-		right.WriteString(stTitle.Render(t.Title) + "\n")
-		right.WriteString(stDim.Render(fmt.Sprintf("%s · M0:%s · %s", t.SourceKind, t.SourceID, t.Workspace)) + "\n\n")
-		for i, a := range m.threadArts {
-			if i >= h-7 {
-				break
+		toolState := "tools:on"
+		if !m.showTools {
+			toolState = "tools:off"
+		}
+		lines = append(lines,
+			stTitle.Render(clip(t.Title, innerW)),
+			stDim.Render(fmt.Sprintf("%s · %s · %s · t toggle tools · e expand · h back", t.SourceKind, clip(t.Workspace, max(12, innerW-48)), toolState)),
+			stDim.Render(strings.Repeat("─", innerW)),
+		)
+		userHdr := lipgloss.NewStyle().Foreground(colOk).Bold(true)
+		asstHdr := lipgloss.NewStyle().Foreground(colLayerD).Bold(true)
+		toolHdr := lipgloss.NewStyle().Foreground(colLayerE).Bold(true)
+
+		for _, st := range m.threadSteps {
+			isTool := st.Role == "tool_call" || st.Role == "tool_return"
+			if isTool && !m.showTools {
+				continue
 			}
-			right.WriteString(fmt.Sprintf("%s %s\n", lipgloss.NewStyle().Foreground(colLayerE).Render(fmt.Sprintf("step %d %s", a.Step, a.Kind)), clip(a.Body, rightW-20)))
+			anchor := fmt.Sprintf("#%d", st.Step)
+			if st.ByteEnd > st.ByteStart {
+				anchor = fmt.Sprintf("#%d %d..%dB", st.Step, st.ByteStart, st.ByteEnd)
+			}
+			switch st.Role {
+			case "user":
+				lines = append(lines, userHdr.Render("● YOU")+"  "+stDim.Render(anchor))
+				for _, wl := range wrapText(st.Body, innerW-2) {
+					lines = append(lines, "  "+wl)
+				}
+				lines = append(lines, "")
+			case "tool_call", "tool_return":
+				lbl := st.Role
+				if st.ToolName != "" {
+					lbl = st.ToolName
+				}
+				if !m.expandTools {
+					lines = append(lines, toolHdr.Render("  ⚙ "+lbl)+" "+stMuted.Render(clip(st.Body, max(10, innerW-len(lbl)-14)))+" "+stDim.Render(anchor))
+				} else {
+					lines = append(lines, toolHdr.Render("  ⚙ "+lbl)+"  "+stDim.Render(anchor))
+					for _, wl := range wrapText(st.Body, innerW-4) {
+						lines = append(lines, "    "+stMuted.Render(wl))
+					}
+				}
+			default:
+				lines = append(lines, asstHdr.Render("◆ ASSISTANT")+"  "+stDim.Render(anchor))
+				for _, wl := range wrapText(st.Body, innerW-2) {
+					lines = append(lines, "  "+wl)
+				}
+				lines = append(lines, "")
+			}
+		}
+		if len(m.threadSteps) == 0 {
+			lines = append(lines, stMuted.Render("No turns loaded."))
 		}
 	} else {
-		right.WriteString(stMuted.Render("Press 's' to sync local pi, codex, claude, and agy sessions."))
+		lines = append(lines, stMuted.Render("Select a session on the left, or press 's' to sync pi/codex/claude/agy."))
 	}
-	return lipgloss.JoinHorizontal(lipgloss.Top,
-		stBorderBox.Width(leftW).Height(h).Render(left.String()),
-		" ",
-		stBorderBox.Width(rightW).Height(h).Render(right.String()),
-	)
+
+	viewRows := max(6, h-3)
+	maxOff := max(0, len(lines)-viewRows)
+	off := min(m.previewOff, maxOff)
+	endRow := min(len(lines), off+viewRows)
+	body := strings.Join(lines[off:endRow], "\n")
+	if len(lines) > viewRows {
+		body += "\n" + stDim.Render(fmt.Sprintf("lines %d–%d / %d", off+1, endRow, len(lines)))
+	}
+
+	leftBox := stBorderBox.Width(leftW).Height(h)
+	rightBox := stBorderBox.Width(rightW).Height(h)
+	if m.focusPreview {
+		rightBox = rightBox.BorderForeground(colLayerD)
+	} else {
+		leftBox = leftBox.BorderForeground(colLayerD)
+	}
+	return lipgloss.JoinHorizontal(lipgloss.Top, leftBox.Render(left.String()), " ", rightBox.Render(body))
+}
+
+func wrapText(s string, width int) []string {
+	if width < 12 {
+		width = 12
+	}
+	var out []string
+	for _, para := range strings.Split(strings.TrimSpace(s), "\n") {
+		para = strings.TrimRight(para, " \t")
+		if para == "" {
+			out = append(out, "")
+			continue
+		}
+		rs := []rune(para)
+		for len(rs) > width {
+			cut := width
+			for i := width; i > width/2; i-- {
+				if rs[i] == ' ' {
+					cut = i
+					break
+				}
+			}
+			out = append(out, strings.TrimSpace(string(rs[:cut])))
+			rs = []rune(strings.TrimLeft(string(rs[cut:]), " "))
+		}
+		if len(rs) > 0 {
+			out = append(out, string(rs))
+		}
+	}
+	if len(out) == 0 {
+		return []string{""}
+	}
+	return out
 }
 
 func (m Model) viewGuard(h int) string {

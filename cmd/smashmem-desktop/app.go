@@ -133,8 +133,13 @@ type application struct {
 	// Threads (M0 + E)
 	threads          []store.Thread
 	threadFilter     string
+	threadListSearch string
+	threadMsgSearch  string
+	threadShowTools  bool
+	expandedTools    map[string]bool
 	selectedThread   *store.Thread
 	threadArtifacts  []pgstore.HGArtifact
+	threadSteps      []store.ThreadStep
 	lastImportReport *importers.ImportReport
 
 	// Write Guard
@@ -179,6 +184,8 @@ func newApplication(apiURL string) *application {
 		showM0:          true,
 		showOverlays:    true,
 		highlightNodes:  map[string]bool{},
+		threadShowTools: true,
+		expandedTools:   map[string]bool{},
 		apiMethod:       "GET",
 		guardToolInput:  "restore_snapshot",
 		guardArgInput:   "cluster=db1",
@@ -388,6 +395,9 @@ func (a *application) loadPageData(p string) {
 		if a.threadFilter != "" {
 			q += "&source=" + url.QueryEscape(a.threadFilter)
 		}
+		if s := strings.TrimSpace(a.threadListSearch); s != "" {
+			q += "&q=" + url.QueryEscape(s)
+		}
 		var out struct {
 			Threads []store.Thread `json:"threads"`
 		}
@@ -550,11 +560,13 @@ func (a *application) selectThread(t store.Thread) {
 		var out struct {
 			Thread    store.Thread         `json:"thread"`
 			Artifacts []pgstore.HGArtifact `json:"artifacts"`
+			Steps     []store.ThreadStep   `json:"steps"`
 		}
 		if err := a.getJSON("/api/v1/threads/"+url.PathEscape(t.ThreadID), &out); err == nil {
 			a.post(func() {
 				a.selectedThread = &out.Thread
 				a.threadArtifacts = out.Artifacts
+				a.threadSteps = out.Steps
 			})
 		}
 	}()

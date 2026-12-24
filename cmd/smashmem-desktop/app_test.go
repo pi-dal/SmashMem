@@ -70,24 +70,39 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		t.Fatalf("Migrate: %v", err)
 	}
 
-	// Seed realistic 3-layer data: M0 + E + D + Overlay
-	raw := []byte("[user step=1] Build SmashMem with 3-layer graph\n[assistant step=2] Verified REPEATABLE READ closure on PG16\n")
+	// Seed realistic 3-layer data: M0 + E (User + ToolCall + ToolReturn + Assistant) + D + Overlay
+	line1 := "[user step=1] Build SmashMem with a three-layer extensible graph and 1:1 Nowledge Mem UI.\n"
+	line2 := "[tool_call step=2] bash {\"cmd\":\"go test -race ./pgstore\"}\n"
+	line3 := "[tool_return step=3] ok github.com/buildsense-ai/pledge-mem/pgstore 1.42s (0 leaks / 34 cells)\n"
+	line4 := "[assistant step=4] Verified REPEATABLE READ closure reproof on PostgreSQL 16. All 34 cross-track leak cells passed with zero partial node leaks, and M0 byte projections are anchored.\n"
+	raw := []byte(line1 + line2 + line3 + line4)
 	_ = s.PG().PutSource(ctx, s.Scope(), "src-pi-demo", raw)
-	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{
-		ID: "proj-pi-demo-1", Source: "src-pi-demo", Start: 0, End: len(raw), Body: string(raw),
+	off1 := len(line1)
+	off2 := off1 + len(line2)
+	off3 := off2 + len(line3)
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "proj-pi-demo-1", Source: "src-pi-demo", Start: 0, End: off1, Body: line1})
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "proj-pi-demo-2", Source: "src-pi-demo", Start: off1, End: off2, Body: line2})
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "proj-pi-demo-3", Source: "src-pi-demo", Start: off2, End: off3, Body: line3})
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "proj-pi-demo-4", Source: "src-pi-demo", Start: off3, End: len(raw), Body: line4})
+
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-demo", pgstore.HGArtifact{
+		ID: "art-pi-1", Kind: pgstore.HGMessage, Step: 1, Body: "Build SmashMem with a three-layer extensible graph and 1:1 Nowledge Mem UI.", ProjectionID: "proj-pi-demo-1",
 	})
 	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-demo", pgstore.HGArtifact{
-		ID: "art-pi-1", Kind: pgstore.HGMessage, Step: 1, Body: "Build SmashMem with 3-layer graph", ProjectionID: "proj-pi-demo-1",
+		ID: "art-pi-2", Kind: pgstore.HGToolCall, Step: 2, Body: `bash {"cmd":"go test -race ./pgstore"}`, ProjectionID: "proj-pi-demo-2",
 	})
 	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-demo", pgstore.HGArtifact{
-		ID: "art-pi-2", Kind: pgstore.HGToolCall, Step: 2, Body: "go test -race ./pgstore", ProjectionID: "proj-pi-demo-1",
+		ID: "art-pi-3", Kind: pgstore.HGToolReturn, Step: 3, Body: "ok github.com/buildsense-ai/pledge-mem/pgstore 1.42s (0 leaks / 34 cells)", ProjectionID: "proj-pi-demo-3",
+	})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-demo", pgstore.HGArtifact{
+		ID: "art-pi-4", Kind: pgstore.HGMessage, Step: 4, Body: "Verified REPEATABLE READ closure reproof on PostgreSQL 16. All 34 cross-track leak cells passed with zero partial node leaks, and M0 byte projections are anchored.", ProjectionID: "proj-pi-demo-4",
 	})
 	_ = s.PG().AppendHyperedge(ctx, s.Scope(), "sess-pi-demo", pgstore.Hyperedge{
 		ID: "he-demo-1", Step: 2, Vis: []string{"art-pi-1"}, Out: []string{"art-pi-2"},
 	})
 	_ = s.UpsertThread(ctx, store.Thread{
 		ThreadID: "pi:demo-1", SourceKind: "pi", SourceID: "src-pi-demo", SessionID: "sess-pi-demo",
-		Title: "Build SmashMem 3-Layer Graph", Workspace: "/Users/pi-dal/Developer/SmashMem", TurnCount: 2, ArtifactCount: 2,
+		Title: "Build SmashMem 3-Layer Graph", Workspace: "/Users/pi-dal/Developer/SmashMem", TurnCount: 4, ArtifactCount: 4,
 	})
 	m2, err := s.AddMemory(ctx, store.AddMemoryInput{
 		Doc: "mem-rr", Title: "REPEATABLE READ Closure Snapshot", Body: "Run closure reproof inside a single REPEATABLE READ transaction.",
@@ -159,7 +174,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	}{
 		{pageHome, func() bool { return a.wm.Content != "" }, "04-home-dark.png"},
 		{pageMemories, func() bool { return len(a.memories) >= 2 }, "05-memories-dark.png"},
-		{pageThreads, func() bool { return len(a.threads) >= 1 }, "06-threads-dark.png"},
+		{pageThreads, func() bool { return len(a.threads) >= 1 && len(a.threadSteps) >= 4 }, "06-threads-dark.png"},
 		{pageGuard, func() bool { return true }, "07-guard-dark.png"},
 		{pageAPI, func() bool { return len(a.endpoints) >= 20 }, "08-api-dark.png"},
 		{pageSettings, func() bool { return a.cfgView.APIAddr != "" }, "09-settings-connectors-dark.png"},

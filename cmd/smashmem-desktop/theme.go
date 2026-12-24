@@ -19,6 +19,8 @@ type nmemColors struct {
 	Popover      ui.Color // Floating popover / modal (#232323 dark / #FFFFFF light)
 	GraphCanvas  ui.Color // Exact KnowledgeGraphNew stage (#121416 dark / #FBFCFB light)
 	GraphNodeBG  ui.Color // Node card fill on graph stage
+	UserBubble   ui.Color // Exact Nowledge Mem --message-user tinted bubble
+	ToolSurface  ui.Color // Subtle monospaced tool execution strip
 
 	// Borders
 	Border       ui.Color // Whisper hairline (rgba white 0.08 / black 0.08)
@@ -63,6 +65,8 @@ func nmemPalette(dark bool) nmemColors {
 			Popover:      ui.Hex("#232323"),
 			GraphCanvas:  ui.Hex("#121416"),
 			GraphNodeBG:  ui.Hex("#1B1E22"),
+			UserBubble:   ui.Hex("#282C30"),
+			ToolSurface:  ui.Hex("#1A1C1F"),
 
 			Border:       ui.RGBA(255, 255, 255, 0.08),
 			BorderStrong: ui.RGBA(255, 255, 255, 0.14),
@@ -100,6 +104,8 @@ func nmemPalette(dark bool) nmemColors {
 		Popover:      ui.Hex("#FFFFFF"),
 		GraphCanvas:  ui.Hex("#FBFCFB"),
 		GraphNodeBG:  ui.Hex("#FFFFFF"),
+		UserBubble:   ui.Hex("#F0F6F7"),
+		ToolSurface:  ui.Hex("#F7F7F9"),
 
 		Border:       ui.RGBA(0, 0, 0, 0.08),
 		BorderStrong: ui.RGBA(0, 0, 0, 0.14),
