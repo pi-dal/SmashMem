@@ -19,6 +19,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/daemon"
 	"github.com/pi-dal/smashmem/internal/importers"
+	"github.com/pi-dal/smashmem/internal/llm"
 	"github.com/pi-dal/smashmem/internal/store"
 )
 
@@ -158,7 +159,9 @@ type application struct {
 
 	// Settings & Connectors
 	cfgView        config.Config
+	magpieStatus   llm.MagpieStatus
 	connectorQuery string
+	llmProvider    string
 	llmBaseInput   string
 	llmModelInput  string
 	llmKeyInput    string
@@ -431,10 +434,15 @@ func (a *application) loadPageData(p string) {
 			a.post(func() {
 				a.cfgView = cfg
 				a.llmEnabled = cfg.LLM.Enabled
+				a.llmProvider = cfg.LLM.Provider
 				a.llmBaseInput = cfg.LLM.BaseURL
 				a.llmModelInput = cfg.LLM.Model
 				a.llmKeyInput = cfg.LLM.APIKey
 			})
+		}
+		var mp llm.MagpieStatus
+		if err := a.getJSON("/api/v1/llm/magpie", &mp); err == nil {
+			a.post(func() { a.magpieStatus = mp })
 		}
 		var g store.ThreeLayerGraph
 		if err := a.getJSON("/api/v1/graph/layers?limit=5", &g); err == nil {

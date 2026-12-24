@@ -46,7 +46,7 @@ Commands:
   graph             Three-layer graph (layers|closure|backtrace|blast|drift|overlays|edge-types)
   guard             Run SMASH deterministic write guard (check)
   working-memory    Daily Working Memory briefing (show|refresh|set)
-  llm               Hybrid LLM operations (status|distill|suggest-links)
+  llm               Hybrid LLM operations (status|magpie|use-magpie|distill|suggest-links)
   config            Show or initialize ~/.smashmem/config.json (show|init|path)
   api               Inspect HTTP API (routes|spec|logs)
   mcp               Serve MCP JSON-RPC 2.0 over stdio
@@ -411,6 +411,14 @@ func runLLM(opts cliOpts, args []string) {
 		return
 	}
 	switch args[0] {
+	case "magpie":
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/llm/magpie", nil))
+	case "use-magpie":
+		model := ""
+		if len(args) >= 2 {
+			model = args[1]
+		}
+		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/llm/magpie/connect", map[string]any{"model": model}))
 	case "distill":
 		if len(args) < 2 {
 			fatalf("usage: smashmem llm distill <thread_id>")

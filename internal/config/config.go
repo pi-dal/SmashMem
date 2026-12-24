@@ -13,12 +13,13 @@ const (
 	DefaultScope   = "default"
 )
 
-// LLMConfig configures the optional OpenAI-compatible Hybrid LLM distiller.
+// LLMConfig configures the optional OpenAI-compatible Hybrid LLM distiller (including local Magpie gateway).
 type LLMConfig struct {
-	Enabled bool   `json:"enabled"`
-	BaseURL string `json:"base_url"`
-	APIKey  string `json:"api_key"`
-	Model   string `json:"model"`
+	Enabled  bool   `json:"enabled"`
+	Provider string `json:"provider,omitempty"` // magpie | openai | ollama
+	BaseURL  string `json:"base_url"`
+	APIKey   string `json:"api_key"`
+	Model    string `json:"model"`
 }
 
 // SourcesConfig holds default discovery directories for agent session importers.
@@ -71,9 +72,11 @@ func Default() Config {
 			WatchEnabled: true,
 		},
 		LLM: LLMConfig{
-			Enabled: false,
-			BaseURL: "https://openrouter.ai/api/v1",
-			Model:   "openai/gpt-4o-mini",
+			Enabled:  false,
+			Provider: "magpie",
+			BaseURL:  "http://127.0.0.1:3425/v1",
+			APIKey:   "magpie",
+			Model:    "auto/gpt-5.4-mini",
 		},
 	}
 }

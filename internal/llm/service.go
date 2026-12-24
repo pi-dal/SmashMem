@@ -36,9 +36,18 @@ func (svc *Service) UpdateConfig(cfg config.LLMConfig) {
 
 func (svc *Service) Status() map[string]any {
 	configured := svc.isConfigured()
+	provider := svc.cfg.Provider
+	if provider == "" {
+		if strings.Contains(svc.cfg.BaseURL, ":3425") {
+			provider = "magpie"
+		} else {
+			provider = "openai"
+		}
+	}
 	return map[string]any{
 		"enabled":    svc.cfg.Enabled,
 		"configured": configured,
+		"provider":   provider,
 		"base_url":   svc.cfg.BaseURL,
 		"model":      svc.cfg.Model,
 		"mode":       modeLabel(configured),
@@ -299,8 +308,13 @@ func (svc *Service) chat(ctx context.Context, systemPrompt, userPrompt string) (
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if svc.cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+svc.cfg.APIKey)
+	req.Header.Set("User-Agent", "SmashMem/0.1")
+	apiKey := strings.TrimSpace(svc.cfg.APIKey)
+	if apiKey == "" && (svc.cfg.Provider == "magpie" || strings.Contains(svc.cfg.BaseURL, ":3425")) {
+		apiKey = "magpie"
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	resp, err := svc.client.Do(req)
 	if err != nil {

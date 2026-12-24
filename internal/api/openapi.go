@@ -54,6 +54,8 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"POST", "/api/v1/proposals/{id}/resolve", "llm", "Approve (admit to Layer D) or reject a proposal"},
 		{"POST", "/api/v1/llm/distill/{thread_id}", "llm", "Distill M0/E-anchored memory proposals from a thread"},
 		{"POST", "/api/v1/llm/suggest-links/{doc}", "llm", "Suggest typed SMASH links for a Layer-D memory"},
+		{"GET", "/api/v1/llm/magpie", "llm", "Auto-detect local Magpie gateway (~/.config/magpie/gateway.json) and list models"},
+		{"POST", "/api/v1/llm/magpie/connect", "llm", "One-click connect Hybrid LLM to local Magpie gateway and save ~/.smashmem/config.json"},
 
 		{"POST", "/mcp", "mcp", "Streamable HTTP MCP JSON-RPC 2.0 endpoint"},
 	}

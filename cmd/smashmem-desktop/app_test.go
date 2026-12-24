@@ -186,6 +186,12 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		savePNG(t, captureDir, pg.shot, tt)
 	}
 
+	// Capture Settings > AI Models showing live Magpie local gateway card
+	a.selectPage(pageSettings)
+	a.settingsTab = settingsAIModels
+	tt.Frame()
+	savePNG(t, captureDir, "09b-settings-ai-models-magpie.png", tt)
+
 	// Capture floating Search ⌘K modal
 	a.searchOpen = true
 	a.runGlobalSearch()

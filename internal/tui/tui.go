@@ -534,6 +534,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cursor = 0
 				return m, m.cmdReload()
 			}
+		case "M":
+			if m.tab == tabHome {
+				apiURL, client := m.apiURL, m.client
+				return m, func() tea.Msg {
+					err := postJSON(client, apiURL+"/api/v1/llm/magpie/connect", map[string]any{}, nil)
+					return msgAction{notice: "Connected Hybrid LLM to local Magpie gateway", err: err, reload: true}
+				}
+			}
 		case "R":
 			if m.tab == tabHome {
 				apiURL, client := m.apiURL, m.client
@@ -683,7 +691,7 @@ func (m Model) View() string {
 		b.WriteString(m.viewAPI(bodyH))
 	}
 
-	b.WriteString("\n" + stDim.Render("1-6 tabs · j/k move · / search · s sync 4 agents · b backtrace · c closure · d drift · r refresh · q quit"))
+	b.WriteString("\n" + stDim.Render("1-6 tabs · j/k move · / search · s sync 4 agents · M connect Magpie · b backtrace · c closure · q quit"))
 	return b.String()
 }
 

@@ -191,6 +191,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/proposals/{id}/resolve", s.handleResolveProposal)
 	s.mux.HandleFunc("POST /api/v1/llm/distill/{thread_id}", s.handleDistillThread)
 	s.mux.HandleFunc("POST /api/v1/llm/suggest-links/{doc}", s.handleSuggestLinks)
+	s.mux.HandleFunc("GET /api/v1/llm/magpie", s.handleMagpieStatus)
+	s.mux.HandleFunc("POST /api/v1/llm/magpie/connect", s.handleMagpieConnect)
 
 	// Streamable HTTP MCP
 	s.mux.HandleFunc("POST /mcp", s.mcp.HandleHTTP)
@@ -582,6 +584,42 @@ func (s *Server) handleSuggestLinks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"proposals": props})
+}
+
+func (s *Server) handleMagpieStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, llm.DiscoverMagpie(r.Context()))
+}
+
+func (s *Server) handleMagpieConnect(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Model string `json:"model"`
+	}
+	_ = decodeJSON(r, &in)
+	st := llm.DiscoverMagpie(r.Context())
+	model := strings.TrimSpace(in.Model)
+	if model == "" {
+		model = st.DefaultModel
+	}
+	if model == "" {
+		model = "auto/gpt-5.4-mini"
+	}
+	s.cfg.LLM = config.LLMConfig{
+		Enabled:  true,
+		Provider: "magpie",
+		BaseURL:  st.BaseURL,
+		APIKey:   "magpie",
+		Model:    model,
+	}
+	s.llm.UpdateConfig(s.cfg.LLM)
+	if err := config.Save(s.cfg); err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"llm":    s.llm.Status(),
+		"magpie": st,
+		"saved":  s.cfg.ConfigPath(),
+	})
 }
 
 func decodeJSON(r *http.Request, dst any) error {
