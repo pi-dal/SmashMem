@@ -1,29 +1,23 @@
 package main
 
 import (
-	"bytes"
-	"image/color"
-	"image/png"
+	_ "embed"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
-// SmashMem bespoke Three-Layer monogram (D / E / M0 stacked rounded diamonds) — used for Tray, Dock, and Vault mark.
-var smashBrandSVG = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-  <polygon points="12 3 21 7.8 12 12.6 3 7.8 12 3"/>
-  <polyline points="3 12.4 12 17.2 21 12.4"/>
-  <polyline points="3 16.8 12 21.4 21 16.8"/>
-</svg>`))
+//go:embed assets/dock_icon.png
+var embeddedDockIconPNG []byte
 
-// Dedicated macOS Dock app icon: obsidian rounded squircle with luminous 3-layer SMASH emblem.
-var smashDockSVG = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <rect x="16" y="16" width="224" height="224" rx="54" fill="#18191D" stroke="#2F333D" stroke-width="4"/>
-  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <polygon points="128,58 198,94 128,130 58,94" fill="#93A8F8" fill-opacity="0.22" stroke="#93A8F8" stroke-width="10"/>
-    <polyline points="58,130 128,166 198,130" stroke="#5BC0CE" stroke-width="10"/>
-    <polyline points="58,164 128,200 198,164" stroke="#E5E7EB" stroke-width="10"/>
-  </g>
+//go:embed assets/tray_icon.png
+var embeddedTrayIconPNG []byte
+
+// SmashMem Open Book with Turning Pages vector mark — used for Sidebar Vault emblem and native Menu icons.
+var smashBrandSVG = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 9.5 C5.8 8.8 9.2 9.5 12 11.5 C14.8 9.5 18.2 8.8 21 9.5 V18 C18.2 17.2 14.8 17.9 12 19.8 C9.2 17.9 5.8 17.2 3 18 Z"/>
+  <path d="M12 19.5 V11.2 C13.5 7.8 16.2 5.6 19.2 5.2 V9.2"/>
+  <path d="M11.9 19 C10.2 15.6 8.0 13.2 5.4 11.8 C6.4 8.0 8.8 5.2 11.8 4.4 C12.4 7.4 12.2 12.2 11.9 19 Z" fill="currentColor" stroke="none"/>
 </svg>`))
 
 // Bespoke vector icons for the 4 coding-agent session connectors (Pi, Codex, Claude Code, Google Antigravity).
@@ -68,18 +62,11 @@ func connectorIcon(key string) *ui.SVG {
 }
 
 func trayTemplateIconPNG() []byte {
-	// 36x36 Retina template PNG (black + transparent alpha) so macOS tints it natively in light & dark menu bars.
-	img := smashBrandSVG.Image(36, 36, color.Black)
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
+	return embeddedTrayIconPNG
 }
 
 func dockIconPNG() []byte {
-	img := smashDockSVG.Image(256, 256, color.White)
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
+	return embeddedDockIconPNG
 }
 
 func menuIcon(s *ui.SVG) *mygo.MenuIcon {

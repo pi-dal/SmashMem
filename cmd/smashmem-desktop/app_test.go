@@ -186,14 +186,14 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 }
 
 func TestBespokeIconsAndEmbeddedDesktopEngineLifecycle(t *testing.T) {
-	// 1. Verify tray template PNG (36x36) and Dock PNG (256x256) decode with real non-zero alpha pixels.
+	// 1. Verify tray template PNG (44x44) and Dock PNG (512x512) decode with real non-zero alpha pixels.
 	for _, tc := range []struct {
 		name string
 		data []byte
 		w, h int
 	}{
-		{"tray-icon.png", trayTemplateIconPNG(), 36, 36},
-		{"dock-icon.png", dockIconPNG(), 256, 256},
+		{"tray-icon.png", trayTemplateIconPNG(), 44, 44},
+		{"dock-icon.png", dockIconPNG(), 512, 512},
 	} {
 		img, err := png.Decode(bytes.NewReader(tc.data))
 		if err != nil {
