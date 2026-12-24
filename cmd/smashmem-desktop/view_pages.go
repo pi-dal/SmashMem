@@ -16,6 +16,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/llm"
 	"github.com/pi-dal/smashmem/internal/store"
+	"github.com/pi-dal/smashmem/internal/syncer"
 )
 
 // Home — 1:1 Nowledge Mem calm editorial Working Memory (with rich Markdown!) + Pending Proposals.
@@ -833,6 +834,7 @@ func (a *application) viewSettings(c *ui.Context, p nmemColors) {
 		{settingsGeneral, "General", lucide.SlidersHorizontal},
 		{settingsConnectors, "Connectors", lucide.Plug},
 		{settingsAIModels, "AI Models", lucide.Cpu},
+		{settingsSync, "Sync", lucide.RefreshCw},
 		{settingsExtensions, "Graph Extensions", lucide.Layers},
 		{settingsData, "Data", lucide.Database},
 		{settingsAPIDocs, "API & Docs", lucide.Terminal},
@@ -866,6 +868,8 @@ func (a *application) viewSettings(c *ui.Context, p nmemColors) {
 					a.renderSettingsConnectors(c, p)
 				case settingsAIModels:
 					a.renderSettingsAIModels(c, p)
+				case settingsSync:
+					a.renderSettingsSync(c, p)
 				case settingsExtensions:
 					a.renderSettingsExtensions(c, p)
 				case settingsData:
@@ -1277,6 +1281,133 @@ func formatContextTokens(n int) string {
 		return fmt.Sprintf("%dK ctx", n/1000)
 	}
 	return fmt.Sprintf("%d", n)
+}
+
+func (a *application) renderSettingsSync(c *ui.Context, p nmemColors) {
+	ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Gap(12).Children(func() {
+		ui.Column(c).Gap(6).Children(func() {
+			serifPageTitle(c, p, "Sync")
+			ui.Text(c, "Keep your Three-Layer Graph (M0 / E / D) and Working Memory synchronized across devices.").FontSize(13.5).TextColor(p.Muted)
+		})
+		if a.syncReportMsg != "" {
+			softTag(c, p, "ok", a.syncReportMsg)
+		}
+	})
+
+	// Clean mode pill tabs
+	ui.Row(c).Gap(6).Children(func() {
+		for _, m := range []struct{ k, lbl string }{{"folder", "iCloud / Folder"}, {"remote", "Remote Peer"}, {"both", "Both"}} {
+			m := m
+			pillTab(c, p, m.lbl, a.syncMode == m.k, func() { a.syncMode = m.k })
+		}
+	})
+
+	// 1. Device Identity & Live Sync Status Card
+	ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+		ui.Row(c).FillWidth().Padding(16, 18).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+			ui.Column(c).Gap(3).MinWidth(0).Grow(1).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Text(c, "This Device").FontSize(14).FontWeight(500).TextColor(p.Ink)
+					softTag(c, p, "neutral", a.syncStatus.DeviceID)
+					if a.syncEnabled {
+						softTag(c, p, "ok", "Auto-Sync On")
+					} else {
+						softTag(c, p, "warn", "Manual Only")
+					}
+				})
+				ui.Text(c, fmt.Sprintf("Peer bundles found: %d · Append-only SHA-256 merge (zero duplicates)", len(a.syncStatus.PeerFiles))).FontSize(12).TextColor(p.Muted)
+			})
+			ui.Row(c).Gap(8).Shrink(0).Children(func() {
+				togLbl := "Enable Auto-Sync"
+				if a.syncEnabled {
+					togLbl = "Pause Auto-Sync"
+				}
+				quietPillBtn(c, p, nil, togLbl, func() {
+					a.syncEnabled = !a.syncEnabled
+					a.saveSyncConfigAction()
+				})
+				primaryPillBtn(c, p, "Sync Now", func() {
+					go func() {
+						var rep syncer.SyncReport
+						err := a.postJSON("/api/v1/sync/now", map[string]any{}, &rep)
+						a.post(func() {
+							if err != nil {
+								a.errMsg = err.Error()
+								return
+							}
+							a.syncReportMsg = fmt.Sprintf("Synced · peers:%d +D:%d +M0:%d (%.0f ms)",
+								rep.PeerFiles, rep.Merged.EntriesAdded, rep.Merged.SourcesAdded, rep.DurationMs)
+							a.noticeMsg = a.syncReportMsg
+						})
+						a.refreshAll()
+					}()
+				})
+			})
+		})
+	})
+
+	// 2. Folder / iCloud Drive Sync Card
+	if a.syncMode == "folder" || a.syncMode == "both" {
+		nmemCard(c, p).Padding(20, 22).Gap(12).Children(func() {
+			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+				ui.Column(c).Gap(2).Children(func() {
+					ui.Text(c, "Sync Folder (iCloud Drive / Syncthing / Git)").FontSize(14).FontWeight(600).TextColor(p.Ink)
+					ui.Text(c, "Each device writes its own compressed bundle (<device_id>.smashsync.json.gz) and merges peers cleanly.").FontSize(12).TextColor(p.Muted)
+				})
+				quietPillBtn(c, p, nil, "Use iCloud Drive", func() {
+					if a.syncStatus.ICloudPath != "" {
+						a.syncFolderIn = a.syncStatus.ICloudPath
+					} else {
+						a.syncFolderIn = config.DefaultICloudSyncDir()
+					}
+				})
+			})
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				ui.Text(c, "Folder Path").FontSize(12).FontWeight(500).TextColor(p.Muted)
+				components.TextBox(c, &a.syncFolderIn, components.TextBoxOptions{}).Placeholder("~/Library/Mobile Documents/com~apple~CloudDocs/SmashMemSync").FillWidth()
+			})
+		})
+	}
+
+	// 3. Remote Peer HTTP Sync Card
+	if a.syncMode == "remote" || a.syncMode == "both" {
+		nmemCard(c, p).Padding(20, 22).Gap(12).Children(func() {
+			ui.Text(c, "Remote SmashMem Peer (Tailscale / LAN / HTTPS)").FontSize(14).FontWeight(600).TextColor(p.Ink)
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				ui.Text(c, "Peer Base URL").FontSize(12).FontWeight(500).TextColor(p.Muted)
+				components.TextBox(c, &a.syncRemoteIn, components.TextBoxOptions{}).Placeholder("http://mac-studio.tailnet.ts.net:14343").FillWidth()
+			})
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				ui.Text(c, "Bearer Sync Token (optional)").FontSize(12).FontWeight(500).TextColor(p.Muted)
+				components.TextBox(c, &a.syncTokenIn, components.TextBoxOptions{}).Placeholder("Shared secret across peers").FillWidth()
+			})
+		})
+	}
+
+	ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+		primaryPillBtn(c, p, "Save Sync Settings", a.saveSyncConfigAction)
+	})
+}
+
+func (a *application) saveSyncConfigAction() {
+	in := config.SyncConfig{
+		Enabled:         a.syncEnabled,
+		DeviceID:        a.syncStatus.DeviceID,
+		Mode:            a.syncMode,
+		FolderPath:      strings.TrimSpace(a.syncFolderIn),
+		RemoteURL:       strings.TrimSpace(a.syncRemoteIn),
+		RemoteToken:     strings.TrimSpace(a.syncTokenIn),
+		AutoIntervalSec: 300,
+	}
+	go func() {
+		var st syncer.Status
+		if err := a.putJSON("/api/v1/config/sync", in, &st); err == nil {
+			a.post(func() {
+				a.syncStatus = st
+				a.noticeMsg = "Saved cross-device Sync settings to ~/.smashmem/config.json"
+			})
+		}
+	}()
 }
 
 func (a *application) renderSettingsExtensions(c *ui.Context, p nmemColors) {

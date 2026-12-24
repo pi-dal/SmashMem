@@ -1,10 +1,14 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 )
 
 const (
@@ -32,6 +36,17 @@ type SourcesConfig struct {
 	ExcludeWorkspaces []string `json:"exclude_workspaces,omitempty"`
 }
 
+// SyncConfig configures cross-device three-layer memory synchronization (Folder/iCloud and/or Remote Peer HTTP).
+type SyncConfig struct {
+	Enabled         bool   `json:"enabled"`
+	DeviceID        string `json:"device_id"`
+	Mode            string `json:"mode"` // folder | remote | both
+	FolderPath      string `json:"folder_path"`
+	RemoteURL       string `json:"remote_url,omitempty"`
+	RemoteToken     string `json:"remote_token,omitempty"`
+	AutoIntervalSec int    `json:"auto_interval_sec"`
+}
+
 // Config is the persistent SmashMem configuration stored at ~/.smashmem/config.json.
 type Config struct {
 	HomeDir string        `json:"home_dir"`
@@ -41,6 +56,7 @@ type Config struct {
 	Scope   string        `json:"scope"`
 	Sources SourcesConfig `json:"sources"`
 	LLM     LLMConfig     `json:"llm"`
+	Sync    SyncConfig    `json:"sync"`
 }
 
 // DefaultHome returns ~/.smashmem (or SMASHMEM_HOME when set).
@@ -53,6 +69,36 @@ func DefaultHome() string {
 		return ".smashmem"
 	}
 	return filepath.Join(h, ".smashmem")
+}
+
+// DefaultICloudSyncDir returns the standard macOS iCloud Drive sync folder path.
+func DefaultICloudSyncDir() string {
+	userHome, _ := os.UserHomeDir()
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(userHome, "Library", "Mobile Documents", "com~apple~CloudDocs", "SmashMemSync")
+	}
+	return filepath.Join(DefaultHome(), "sync")
+}
+
+func defaultDeviceID() string {
+	host, _ := os.Hostname()
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".local")
+	var clean strings.Builder
+	for _, r := range host {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			clean.WriteRune(r)
+		}
+	}
+	prefix := clean.String()
+	if prefix == "" {
+		prefix = "device"
+	}
+	if len(prefix) > 20 {
+		prefix = prefix[:20]
+	}
+	var b [3]byte
+	_, _ = rand.Read(b[:])
+	return prefix + "-" + hex.EncodeToString(b[:])
 }
 
 // Default returns a Config populated with sensible local defaults.
@@ -77,6 +123,13 @@ func Default() Config {
 			BaseURL:  "http://127.0.0.1:3425/v1",
 			APIKey:   "magpie",
 			Model:    "auto/gpt-5.4-mini",
+		},
+		Sync: SyncConfig{
+			Enabled:         false,
+			DeviceID:        defaultDeviceID(),
+			Mode:            "folder",
+			FolderPath:      DefaultICloudSyncDir(),
+			AutoIntervalSec: 300,
 		},
 	}
 }
@@ -157,6 +210,27 @@ func Load() (Config, error) {
 	}
 	if env := os.Getenv("SMASHMEM_LLM_MODEL"); env != "" {
 		cfg.LLM.Model = env
+	}
+	if cfg.Sync.DeviceID == "" {
+		cfg.Sync.DeviceID = defaultDeviceID()
+	}
+	if cfg.Sync.Mode == "" {
+		cfg.Sync.Mode = "folder"
+	}
+	if cfg.Sync.FolderPath == "" {
+		cfg.Sync.FolderPath = DefaultICloudSyncDir()
+	}
+	if cfg.Sync.AutoIntervalSec <= 0 {
+		cfg.Sync.AutoIntervalSec = 300
+	}
+	if env := os.Getenv("SMASHMEM_SYNC_FOLDER"); env != "" {
+		cfg.Sync.FolderPath = env
+	}
+	if env := os.Getenv("SMASHMEM_SYNC_REMOTE_URL"); env != "" {
+		cfg.Sync.RemoteURL = env
+	}
+	if env := os.Getenv("SMASHMEM_SYNC_TOKEN"); env != "" {
+		cfg.Sync.RemoteToken = env
 	}
 	return cfg, nil
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/mcp"
 	"github.com/pi-dal/smashmem/internal/runtime"
 	"github.com/pi-dal/smashmem/internal/store"
+	"github.com/pi-dal/smashmem/internal/syncer"
 	"github.com/pi-dal/smashmem/internal/tui"
 )
 
@@ -49,6 +50,7 @@ Commands:
   guard             Run SMASH deterministic write guard (check)
   working-memory    Daily Working Memory briefing (show|refresh|set)
   llm               Hybrid LLM operations (status|magpie|use-magpie|distill|suggest-links)
+  sync              Cross-device memory sync (status|now|export|import)
   config            Show or initialize ~/.smashmem/config.json (show|init|path)
   api               Inspect HTTP API (routes|spec|logs)
   mcp               Serve MCP JSON-RPC 2.0 over stdio
@@ -141,6 +143,8 @@ func main() {
 		runWorkingMemory(opts, rest)
 	case "llm":
 		runLLM(opts, rest)
+	case "sync":
+		runSync(ctx, cfg, opts, rest)
 	case "config":
 		runConfig(cfg, opts, rest)
 	case "api":
@@ -439,6 +443,53 @@ func runLLM(opts cliOpts, args []string) {
 		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/llm/suggest-links/"+url.PathEscape(args[1]), map[string]any{}))
 	default:
 		fatalf("unknown llm subcommand %q", args[0])
+	}
+}
+
+func runSync(ctx context.Context, cfg config.Config, opts cliOpts, args []string) {
+	sub := "status"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	switch sub {
+	case "status":
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/sync/status", nil))
+	case "now":
+		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/sync/now", map[string]any{}))
+	case "export":
+		if len(args) < 2 {
+			fatalf("usage: smashmem sync export <output.smashsync.json.gz>")
+		}
+		pg, err := runtime.Start(ctx, cfg)
+		if err != nil {
+			fatalf("sync export postgres: %v", err)
+		}
+		defer pg.Stop()
+		s := store.New(pg.Pool(), cfg.Scope)
+		_ = s.Migrate(ctx)
+		n, err := syncer.New(s, cfg.Sync).ExportFile(ctx, args[1])
+		if err != nil {
+			fatalf("sync export: %v", err)
+		}
+		printResult(opts, map[string]any{"exported_file": args[1], "bytes": n})
+	case "import":
+		if len(args) < 2 {
+			fatalf("usage: smashmem sync import <input.smashsync.json.gz>")
+		}
+		pg, err := runtime.Start(ctx, cfg)
+		if err != nil {
+			fatalf("sync import postgres: %v", err)
+		}
+		defer pg.Stop()
+		s := store.New(pg.Pool(), cfg.Scope)
+		_ = s.Migrate(ctx)
+		ms, err := syncer.New(s, cfg.Sync).ImportFile(ctx, args[1])
+		if err != nil {
+			fatalf("sync import: %v", err)
+		}
+		printResult(opts, ms)
+	default:
+		fatalf("unknown sync subcommand %q (expected status|now|export|import)", sub)
 	}
 }
 

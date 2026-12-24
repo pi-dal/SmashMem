@@ -5,13 +5,17 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
 	_ "modernc.org/sqlite"
 )
+
+const agyParserVersion = "v2"
 
 type AgyAdapter struct {
 	defaultDir string
@@ -20,19 +24,18 @@ type AgyAdapter struct {
 func NewAgyAdapter(dir string) *AgyAdapter { return &AgyAdapter{defaultDir: dir} }
 
 func (a *AgyAdapter) Name() string        { return "agy" }
-func (a *AgyAdapter) DisplayName() string { return "Antigravity CLI (agy)" }
-func (a *AgyAdapter) Format() string      { return "SQLite (~/.gemini/antigravity-cli/conversation_summaries.db)" }
+func (a *AgyAdapter) DisplayName() string { return "Google Antigravity (agy)" }
+func (a *AgyAdapter) Format() string      { return "SQLite + Protobuf (~/.gemini/antigravity-cli)" }
 func (a *AgyAdapter) DefaultDir() string  { return a.defaultDir }
 
-func (a *AgyAdapter) openSummaryDB(rootDir string) (*sql.DB, string, error) {
-	dbPath := filepath.Join(rootDir, "conversation_summaries.db")
+func (a *AgyAdapter) openRO(dbPath string) (*sql.DB, error) {
 	dsn := fmt.Sprintf("file:%s?mode=ro&_busy_timeout=2000", dbPath)
-	db, err := sql.Open("sqlite", dsn)
-	return db, dbPath, err
+	return sql.Open("sqlite", dsn)
 }
 
 func (a *AgyAdapter) Discover(ctx context.Context, rootDir string, limit int) ([]DiscoveredItem, error) {
-	db, _, err := a.openSummaryDB(rootDir)
+	dbPath := filepath.Join(rootDir, "conversation_summaries.db")
+	db, err := a.openRO(dbPath)
 	if err != nil {
 		return nil, err
 	}
@@ -59,9 +62,10 @@ func (a *AgyAdapter) Discover(ctx context.Context, rootDir string, limit int) ([
 			continue
 		}
 		modTime := parseAgyTime(modStr)
+		// Bump cursor key tag to v2 so previously imported v1 clump-chunks re-import cleanly with proper turn splitting.
 		items = append(items, DiscoveredItem{
 			SourceKind: "agy",
-			SourceKey:  id,
+			SourceKey:  id + "@" + agyParserVersion,
 			MtimeNs:    modTime.UnixNano(),
 			ByteSize:   steps,
 			Workspace:  extractFirstWorkspace(wsJSON),
@@ -71,7 +75,9 @@ func (a *AgyAdapter) Discover(ctx context.Context, rootDir string, limit int) ([
 }
 
 func (a *AgyAdapter) Parse(ctx context.Context, rootDir string, item DiscoveredItem) (*NormalizedSession, error) {
-	db, dbPath, err := a.openSummaryDB(rootDir)
+	convID := strings.TrimSuffix(item.SourceKey, "@"+agyParserVersion)
+	summaryPath := filepath.Join(rootDir, "conversation_summaries.db")
+	db, err := a.openRO(summaryPath)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +86,7 @@ func (a *AgyAdapter) Parse(ctx context.Context, rootDir string, item DiscoveredI
 	var title, preview, wsJSON, modStr, projectID, agentName string
 	var stepCount int
 	err = db.QueryRowContext(ctx, `SELECT title, preview, workspace_uris, step_count, last_modified_time, project_id, agent_name
-		FROM conversation_summaries WHERE conversation_id = ?`, item.SourceKey).
+		FROM conversation_summaries WHERE conversation_id = ?`, convID).
 		Scan(&title, &preview, &wsJSON, &stepCount, &modStr, &projectID, &agentName)
 	if err != nil {
 		return nil, err
@@ -88,65 +94,314 @@ func (a *AgyAdapter) Parse(ctx context.Context, rootDir string, item DiscoveredI
 
 	modTime := parseAgyTime(modStr)
 	sess := &NormalizedSession{
-		ThreadID:   item.SourceKey,
+		ThreadID:   convID,
 		SourceKind: "agy",
-		SourcePath: dbPath + "#" + item.SourceKey,
+		SourcePath: summaryPath + "#" + convID,
 		Title:      strings.TrimSpace(title),
 		Workspace:  extractFirstWorkspace(wsJSON),
 		StartedAt:  modTime,
 		UpdatedAt:  modTime,
 		Metadata: map[string]any{
-			"project_id": projectID,
-			"agent_name": agentName,
-			"step_count": stepCount,
+			"project_id":     projectID,
+			"agent_name":     agentName,
+			"step_count":     stepCount,
+			"parser_version": agyParserVersion,
 		},
 	}
 
-	// Pull user_body and agent_body chunks from conversations_fts ordered by chunk_index.
-	rows, err := db.QueryContext(ctx, `SELECT chunk_index, user_body, agent_body
-		FROM conversations_fts
-		WHERE conversation_id = ?
-		ORDER BY chunk_index ASC`, item.SourceKey)
-	if err == nil {
-		defer rows.Close()
-		step := 0
-		for rows.Next() {
-			var idx int
-			var uBody, aBody string
-			if rows.Scan(&idx, &uBody, &aBody) != nil {
-				continue
-			}
-			if u := strings.TrimSpace(uBody); u != "" {
-				step++
-				sess.Turns = append(sess.Turns, Turn{
-					Step: step,
-					Role: "user",
-					Kind: pgstore.HGMessage,
-					Body: u,
-				})
-			}
-			if ag := strings.TrimSpace(aBody); ag != "" {
-				step++
-				sess.Turns = append(sess.Turns, Turn{
-					Step: step,
-					Role: "assistant",
-					Kind: pgstore.HGMessage,
-					Body: ag,
-				})
-			}
+	// Strategy 1 (Primary & highest fidelity): parse per-conversation SQLite `conversations/<convID>.db`
+	// directly from protobuf step payloads (user=14, assistant=15, tool=132). This works even when FTS chunk_index=-1.
+	convDBPath := filepath.Join(rootDir, "conversations", convID+".db")
+	if _, statErr := os.Stat(convDBPath); statErr == nil {
+		if turns, parseErr := a.parseConversationDB(ctx, convDBPath); parseErr == nil && len(turns) > 0 {
+			sess.Turns = turns
+			sess.SourcePath = convDBPath
+			return sess, nil
 		}
 	}
 
-	// Fallback to preview if FTS has no chunks for a very short session.
-	if len(sess.Turns) == 0 && strings.TrimSpace(preview) != "" {
+	// Strategy 2 (FTS fallback with exact byte-offset splitting & chronological interleaving):
+	// `conversations_fts` packs multiple steps into user_body & agent_body with JSON offset tables
+	// `user_step_byte_offsets` & `agent_step_byte_offsets` (`[[stepIdx, byteOffset], ...]`).
+	if turns, err := a.parseFTSChunks(ctx, db, convID); err == nil && len(turns) > 0 {
+		sess.Turns = turns
+		return sess, nil
+	}
+
+	// Final fallback: preview snippet if no chunks or step DB exist.
+	if p := strings.TrimSpace(preview); p != "" {
 		sess.Turns = append(sess.Turns, Turn{
 			Step: 1,
 			Role: "user",
 			Kind: pgstore.HGMessage,
-			Body: strings.TrimSpace(preview),
+			Body: p,
 		})
 	}
 	return sess, nil
+}
+
+// parseConversationDB decodes individual chronological steps from `conversations/<id>.db`.
+func (a *AgyAdapter) parseConversationDB(ctx context.Context, dbPath string) ([]Turn, error) {
+	cdb, err := a.openRO(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer cdb.Close()
+
+	rows, err := cdb.QueryContext(ctx, `SELECT idx, step_type, step_payload FROM steps WHERE step_type IN (14, 15, 132) ORDER BY idx ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var turns []Turn
+	stepSeq := 0
+	for rows.Next() {
+		var idx, stype int
+		var payload []byte
+		if err := rows.Scan(&idx, &stype, &payload); err != nil {
+			continue
+		}
+		switch stype {
+		case 14: // User message: field 19 -> subfield 2 (or 3.1)
+			f19 := pbFirstField(payload, 19)
+			txt := pbFirstString(f19, 2)
+			if txt == "" {
+				txt = pbFirstString(pbFirstField(f19, 3), 1)
+			}
+			txt = strings.TrimSpace(txt)
+			if txt != "" {
+				stepSeq++
+				turns = append(turns, Turn{
+					Step: stepSeq,
+					Role: "user",
+					Kind: pgstore.HGMessage,
+					Body: txt,
+				})
+			}
+
+		case 15: // Assistant response: field 20 -> subfield 1 (visible markdown response; skips 20.3 thinking)
+			f20 := pbFirstField(payload, 20)
+			txt := pbFirstString(f20, 1)
+			if txt == "" {
+				txt = pbFirstString(f20, 8)
+			}
+			txt = strings.TrimSpace(txt)
+			if txt != "" {
+				stepSeq++
+				turns = append(turns, Turn{
+					Step: stepSeq,
+					Role: "assistant",
+					Kind: pgstore.HGMessage,
+					Body: txt,
+				})
+			}
+
+		case 132: // Tool call + output: field 5.4 -> (1=callID, 2=toolName, 3=argsJSON); field 140.2.1 = tool output
+			f5 := pbFirstField(payload, 5)
+			f54 := pbFirstField(f5, 4)
+			callID := pbFirstString(f54, 1)
+			toolName := pbFirstString(f54, 2)
+			argsJSON := pbFirstString(f54, 3)
+			if toolName != "" {
+				stepSeq++
+				body := toolName
+				if strings.TrimSpace(argsJSON) != "" {
+					body += " " + truncateText(argsJSON, 400)
+				}
+				turns = append(turns, Turn{
+					Step:     stepSeq,
+					Role:     "tool_call",
+					Kind:     pgstore.HGToolCall,
+					CallID:   callID,
+					ToolName: toolName,
+					Body:     body,
+				})
+			}
+			// Extract concise tool return if present in 140.2.1
+			f140 := pbFirstField(payload, 140)
+			outTxt := strings.TrimSpace(pbFirstString(pbFirstField(f140, 2), 1))
+			if outTxt != "" {
+				stepSeq++
+				turns = append(turns, Turn{
+					Step:   stepSeq,
+					Role:   "tool_return",
+					Kind:   pgstore.HGToolReturn,
+					CallID: callID,
+					Body:   truncateText(outTxt, 1200),
+				})
+			}
+		}
+	}
+	return turns, rows.Err()
+}
+
+type agyIndexedTurn struct {
+	stepIdx int
+	order   int
+	role    string
+	body    string
+}
+
+// parseFTSChunks splits conversations_fts chunks using their exact byte-offset tables and interleaves chronologically.
+func (a *AgyAdapter) parseFTSChunks(ctx context.Context, db *sql.DB, convID string) ([]Turn, error) {
+	// Check whether offset columns exist (full agy schema vs minimal test fixture schema).
+	rows, err := db.QueryContext(ctx, `SELECT chunk_index, user_body, agent_body, user_step_byte_offsets, agent_step_byte_offsets
+		FROM conversations_fts
+		WHERE conversation_id = ? AND chunk_index >= 0
+		ORDER BY chunk_index ASC`, convID)
+	hasOffsets := err == nil
+	if !hasOffsets {
+		rows, err = db.QueryContext(ctx, `SELECT chunk_index, user_body, agent_body, '', ''
+			FROM conversations_fts
+			WHERE conversation_id = ?
+			ORDER BY chunk_index ASC`, convID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer rows.Close()
+
+	var collected []agyIndexedTurn
+	seq := 0
+	for rows.Next() {
+		var cidx int
+		var uBody, aBody string
+		var uOffRaw, aOffRaw []byte
+		if err := rows.Scan(&cidx, &uBody, &aBody, &uOffRaw, &aOffRaw); err != nil {
+			continue
+		}
+		uSlices := sliceAgyBodyByOffsets(uBody, uOffRaw, cidx*1000)
+		for _, sl := range uSlices {
+			seq++
+			collected = append(collected, agyIndexedTurn{stepIdx: sl.stepIdx, order: seq, role: "user", body: sl.body})
+		}
+		aSlices := sliceAgyBodyByOffsets(aBody, aOffRaw, cidx*1000+1)
+		for _, sl := range aSlices {
+			seq++
+			collected = append(collected, agyIndexedTurn{stepIdx: sl.stepIdx, order: seq, role: "assistant", body: sl.body})
+		}
+	}
+	sort.SliceStable(collected, func(i, j int) bool {
+		if collected[i].stepIdx != collected[j].stepIdx {
+			return collected[i].stepIdx < collected[j].stepIdx
+		}
+		return collected[i].order < collected[j].order
+	})
+
+	turns := make([]Turn, 0, len(collected))
+	for i, ct := range collected {
+		turns = append(turns, Turn{
+			Step: i + 1,
+			Role: ct.role,
+			Kind: pgstore.HGMessage,
+			Body: ct.body,
+		})
+	}
+	return turns, rows.Err()
+}
+
+type offsetSlice struct {
+	stepIdx int
+	body    string
+}
+
+func sliceAgyBodyByOffsets(body string, rawOffsets []byte, fallbackStep int) []offsetSlice {
+	if strings.TrimSpace(body) == "" {
+		return nil
+	}
+	var pairs [][2]int
+	if len(rawOffsets) > 2 && json.Unmarshal(rawOffsets, &pairs) == nil && len(pairs) > 0 {
+		sort.SliceStable(pairs, func(i, j int) bool { return pairs[i][1] < pairs[j][1] })
+		var out []offsetSlice
+		for i, pair := range pairs {
+			start := pair[1]
+			end := len(body)
+			if i+1 < len(pairs) && pairs[i+1][1] > start && pairs[i+1][1] <= len(body) {
+				end = pairs[i+1][1]
+			}
+			if start < 0 || start >= len(body) || end <= start {
+				continue
+			}
+			chunk := strings.TrimSpace(body[start:end])
+			if chunk == "" {
+				continue
+			}
+			out = append(out, offsetSlice{stepIdx: pair[0], body: chunk})
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return []offsetSlice{{stepIdx: fallbackStep, body: strings.TrimSpace(body)}}
+}
+
+// Minimal zero-dependency protobuf wire-format helpers for Agy `conversations/*.db` step payloads.
+func pbReadVarint(b []byte, i int) (uint64, int, bool) {
+	var v uint64
+	var shift uint
+	for i < len(b) && shift < 64 {
+		c := b[i]
+		i++
+		v |= uint64(c&0x7f) << shift
+		if c&0x80 == 0 {
+			return v, i, true
+		}
+		shift += 7
+	}
+	return 0, i, false
+}
+
+func pbFirstField(buf []byte, target uint64) []byte {
+	i := 0
+	for i < len(buf) {
+		tag, next, ok := pbReadVarint(buf, i)
+		if !ok {
+			return nil
+		}
+		i = next
+		fnum := tag >> 3
+		wt := tag & 7
+		switch wt {
+		case 0:
+			_, next, ok = pbReadVarint(buf, i)
+			if !ok {
+				return nil
+			}
+			i = next
+		case 1:
+			if i+8 > len(buf) {
+				return nil
+			}
+			i += 8
+		case 5:
+			if i+4 > len(buf) {
+				return nil
+			}
+			i += 4
+		case 2:
+			ln, next, ok := pbReadVarint(buf, i)
+			if !ok || next+int(ln) > len(buf) {
+				return nil
+			}
+			sub := buf[next : next+int(ln)]
+			i = next + int(ln)
+			if fnum == target {
+				return sub
+			}
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func pbFirstString(buf []byte, target uint64) string {
+	raw := pbFirstField(buf, target)
+	if len(raw) == 0 {
+		return ""
+	}
+	return string(raw)
 }
 
 func parseAgyTime(raw string) time.Time {

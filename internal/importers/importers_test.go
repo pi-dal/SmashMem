@@ -156,3 +156,96 @@ func TestAllFourSessionAdaptersAndIncrementalDedup(t *testing.T) {
 		t.Fatalf("expected 0 imported and 4 skipped on re-run, got %+v", rep2)
 	}
 }
+
+func TestAgyFTSByteOffsetInterleavingAndProtobufSteps(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "conversation_summaries.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE conversation_summaries (
+			conversation_id TEXT PRIMARY KEY,
+			title TEXT NOT NULL DEFAULT '',
+			preview TEXT NOT NULL DEFAULT '',
+			step_count INTEGER NOT NULL DEFAULT 0,
+			last_modified_time TEXT NOT NULL,
+			workspace_uris TEXT NOT NULL DEFAULT '[]',
+			project_id TEXT NOT NULL DEFAULT '',
+			agent_name TEXT NOT NULL DEFAULT ''
+		);
+		CREATE TABLE conversations_fts (
+			conversation_id TEXT,
+			chunk_index INTEGER,
+			user_body TEXT,
+			agent_body TEXT,
+			user_step_byte_offsets BLOB,
+			agent_step_byte_offsets BLOB
+		);
+		INSERT INTO conversation_summaries VALUES ('conv-fts', 'FTS Interleaved', '', 40, '2026-12-24 05:00:00+00:00', '["file:///Users/dev/Proj"]', '', 'agy');
+		INSERT INTO conversations_fts VALUES (
+			'conv-fts', 0,
+			'first question' || char(10) || 'second follow-up',
+			char(10) || 'first answer' || char(10) || 'second answer',
+			'[[0,0],[10,15]]',
+			'[[1,0],[5,1],[15,14]]'
+		);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	adapter := importers.NewAgyAdapter(tmp)
+	items, err := adapter.Discover(context.Background(), tmp, 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("Discover: items=%+v err=%v", items, err)
+	}
+	sess, err := adapter.Parse(context.Background(), tmp, items[0])
+	if err != nil {
+		t.Fatalf("Parse FTS: %v", err)
+	}
+	// Must interleave chronologically by step index: 0(user) -> 5(assistant) -> 10(user) -> 15(assistant)
+	if len(sess.Turns) != 4 {
+		t.Fatalf("expected 4 interleaved turns, got %d: %+v", len(sess.Turns), sess.Turns)
+	}
+	wantRoles := []string{"user", "assistant", "user", "assistant"}
+	wantBodies := []string{"first question", "first answer", "second follow-up", "second answer"}
+	for i := range wantRoles {
+		if sess.Turns[i].Role != wantRoles[i] || sess.Turns[i].Body != wantBodies[i] {
+			t.Fatalf("turn %d = (%s, %q), want (%s, %q)", i, sess.Turns[i].Role, sess.Turns[i].Body, wantRoles[i], wantBodies[i])
+		}
+	}
+}
+
+func TestLiveLocalAgyParseWhenRequested(t *testing.T) {
+	if os.Getenv("SMASHMEM_LIVE_AGY") != "1" {
+		t.Skip("set SMASHMEM_LIVE_AGY=1 to inspect real ~/.gemini/antigravity-cli parsing")
+	}
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, ".gemini", "antigravity-cli")
+	ad := importers.NewAgyAdapter(dir)
+	items, err := ad.Discover(context.Background(), dir, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range items {
+		sess, err := ad.Parse(context.Background(), dir, it)
+		if err != nil {
+			t.Fatalf("Parse %s: %v", it.SourceKey, err)
+		}
+		roles := map[string]int{}
+		for _, tr := range sess.Turns {
+			roles[tr.Role]++
+		}
+		t.Logf("CONV %s | title=%q | turns=%d | roles=%v", sess.ThreadID[:8], sess.Title, len(sess.Turns), roles)
+		for i := 0; i < min(4, len(sess.Turns)); i++ {
+			b := sess.Turns[i].Body
+			if rs := []rune(b); len(rs) > 80 {
+				b = string(rs[:80]) + "…"
+			}
+			t.Logf("   [%d %s] %q", i+1, sess.Turns[i].Role, b)
+		}
+	}
+}

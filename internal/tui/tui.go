@@ -534,6 +534,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cursor = 0
 				return m, m.cmdReload()
 			}
+		case "S":
+			if m.tab == tabHome {
+				apiURL, client := m.apiURL, m.client
+				return m, func() tea.Msg {
+					err := postJSON(client, apiURL+"/api/v1/sync/now", map[string]any{}, nil)
+					return msgAction{notice: "Cross-device memory sync completed", err: err, reload: true}
+				}
+			}
 		case "M":
 			if m.tab == tabHome {
 				apiURL, client := m.apiURL, m.client
@@ -691,7 +699,7 @@ func (m Model) View() string {
 		b.WriteString(m.viewAPI(bodyH))
 	}
 
-	b.WriteString("\n" + stDim.Render("1-6 tabs · j/k move · / search · s sync 4 agents · M connect Magpie · b backtrace · c closure · q quit"))
+	b.WriteString("\n" + stDim.Render("1-6 tabs · j/k move · / search · s import · S cross-device sync · M Magpie · b backtrace · q quit"))
 	return b.String()
 }
 

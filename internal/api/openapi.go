@@ -19,6 +19,11 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"GET", "/api/v1/config", "system", "View sanitized SmashMem runtime configuration"},
 		{"PUT", "/api/v1/config", "system", "Save full SmashMem configuration to ~/.smashmem/config.json"},
 		{"PUT", "/api/v1/config/llm", "system", "Update Hybrid LLM OpenAI-compatible provider settings"},
+		{"PUT", "/api/v1/config/sync", "sync", "Update cross-device Sync settings and persist to ~/.smashmem/config.json"},
+		{"GET", "/api/v1/sync/status", "sync", "Get cross-device sync status, Device ID, peer files, and last report"},
+		{"POST", "/api/v1/sync/now", "sync", "Run bidirectional cross-device sync (iCloud/Folder and/or Remote Peer)"},
+		{"GET", "/api/v1/sync/bundle", "sync", "Export portable three-layer SMASH SyncBundle for peer pull"},
+		{"POST", "/api/v1/sync/bundle", "sync", "Idempotently merge a peer SyncBundle into local PostgreSQL"},
 
 		{"GET", "/api/v1/memories", "memories", "List or SearchFTS Layer-D memories with pre-LIMIT Visible_T filtering"},
 		{"POST", "/api/v1/memories", "memories", "Add an M0-anchored Layer-D memory"},

@@ -14,9 +14,10 @@ import (
 	"github.com/pi-dal/smashmem/internal/llm"
 	"github.com/pi-dal/smashmem/internal/runtime"
 	"github.com/pi-dal/smashmem/internal/store"
+	"github.com/pi-dal/smashmem/internal/syncer"
 )
 
-// Instance is a running in-process SmashMem backend (managed PG16 + SMASH store + importers + HTTP/MCP server).
+// Instance is a running in-process SmashMem backend (managed PG16 + SMASH store + importers + sync + HTTP/MCP server).
 // Both `smashmem serve` (headless CLI) and `smashmem-desktop` (embedded desktop app) share this exact engine.
 type Instance struct {
 	Addr      string
@@ -25,6 +26,7 @@ type Instance struct {
 	Store     *store.Store
 	Importers *importers.Manager
 	LLM       *llm.Service
+	Syncer    *syncer.Service
 	httpSrv   *http.Server
 	cancel    context.CancelFunc
 }
@@ -56,10 +58,14 @@ func Start(parentCtx context.Context, cfg config.Config, watch bool) (*Instance,
 		_ = imp.StartWatcher(ctx)
 	}
 	llmSvc := llm.New(s, cfg.LLM)
+	syncSvc := syncer.New(s, cfg.Sync)
+	syncSvc.StartLoop(ctx)
 	apiSrv := api.New(cfg, s, imp, llmSvc, pgVer)
+	apiSrv.SetSyncer(syncSvc)
 
 	ln, err := net.Listen("tcp", cfg.APIAddr)
 	if err != nil {
+		syncSvc.StopLoop()
 		imp.StopWatcher()
 		pg.Stop()
 		cancel()
@@ -83,18 +89,22 @@ func Start(parentCtx context.Context, cfg config.Config, watch bool) (*Instance,
 		Store:     s,
 		Importers: imp,
 		LLM:       llmSvc,
+		Syncer:    syncSvc,
 		httpSrv:   httpSrv,
 		cancel:    cancel,
 	}, nil
 }
 
-// Close gracefully stops the HTTP server, background watcher, and managed PostgreSQL cluster.
+// Close gracefully stops the HTTP server, background watcher, sync loop, and managed PostgreSQL cluster.
 func (d *Instance) Close() {
 	if d == nil {
 		return
 	}
 	if d.cancel != nil {
 		d.cancel()
+	}
+	if d.Syncer != nil {
+		d.Syncer.StopLoop()
 	}
 	if d.httpSrv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)

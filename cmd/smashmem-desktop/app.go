@@ -21,6 +21,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/importers"
 	"github.com/pi-dal/smashmem/internal/llm"
 	"github.com/pi-dal/smashmem/internal/store"
+	"github.com/pi-dal/smashmem/internal/syncer"
 )
 
 const (
@@ -38,6 +39,7 @@ const (
 	settingsConnectors = "Connectors"
 	settingsAIModels   = "AI Models"
 	settingsExtensions = "Graph Extensions"
+	settingsSync       = "Sync"
 	settingsData       = "Data"
 	settingsAPIDocs    = "API & Docs"
 )
@@ -161,9 +163,16 @@ type application struct {
 	apiMethod    string
 	apiResponse  string
 
-	// Settings & Connectors
+	// Settings & Connectors & Cross-Device Sync
 	cfgView        config.Config
 	magpieStatus   llm.MagpieStatus
+	syncStatus     syncer.Status
+	syncEnabled    bool
+	syncMode       string // folder | remote | both
+	syncFolderIn   string
+	syncRemoteIn   string
+	syncTokenIn    string
+	syncReportMsg  string
 	connectorQuery string
 	aiModelTab     string // "Magpie" | "OpenAI-Compatible" | "Offline"
 	modelSearch    string
@@ -453,6 +462,19 @@ func (a *application) loadPageData(p string) {
 		var mp llm.MagpieStatus
 		if err := a.getJSON("/api/v1/llm/magpie", &mp); err == nil {
 			a.post(func() { a.magpieStatus = mp })
+		}
+		var sy syncer.Status
+		if err := a.getJSON("/api/v1/sync/status", &sy); err == nil {
+			a.post(func() {
+				a.syncStatus = sy
+				a.syncEnabled = sy.Enabled
+				a.syncMode = sy.Mode
+				if a.syncMode == "" {
+					a.syncMode = "folder"
+				}
+				a.syncFolderIn = sy.FolderPath
+				a.syncRemoteIn = sy.RemoteURL
+			})
 		}
 		var g store.ThreeLayerGraph
 		if err := a.getJSON("/api/v1/graph/layers?limit=5", &g); err == nil {

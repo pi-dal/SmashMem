@@ -1,0 +1,986 @@
+package syncer
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pi-dal/smashmem/internal/config"
+	"github.com/pi-dal/smashmem/internal/store"
+)
+
+const BundleVersion = 1
+
+// Bundle is a portable, content-addressed snapshot of all three SMASH layers (M0 / E / D)
+// plus companion SmashMem tables, designed for conflict-free idempotent cross-device merging.
+type Bundle struct {
+	Version     int       `json:"version"`
+	DeviceID    string    `json:"device_id"`
+	Scope       string    `json:"scope"`
+	GeneratedAt time.Time `json:"generated_at"`
+
+	// Layer M0 (immutable byte-anchored roots)
+	Sources     []SourceRow     `json:"sources"`
+	Projections []ProjectionRow `json:"projections"`
+
+	// Layer E (session execution hypergraph)
+	HGArtifacts  []HGArtifactRow  `json:"hg_artifacts"`
+	HGHyperedges []HGHyperedgeRow `json:"hg_hyperedges"`
+	HGVis        []HGEdgeRefRow   `json:"hg_vis"`
+	HGOut        []HGEdgeRefRow   `json:"hg_out"`
+	HGFnEdges    []HGFnEdgeRow    `json:"hg_fn_edges"`
+
+	// Layer D (cross-session dependency graph)
+	Documents      []DocumentRow      `json:"documents"`
+	Revisions      []RevisionRow      `json:"revisions"`
+	Entries        []EntryRow         `json:"entries"`
+	Links          []LinkRow          `json:"links"`
+	Manifests      []ManifestRow      `json:"manifests"`
+	EntryManifests []EntryManifestRow `json:"entry_manifests"`
+	MemoryMeta     []MemoryMetaRow    `json:"memory_meta"`
+
+	// Companion SmashMem state
+	Threads       []ThreadRow       `json:"threads"`
+	Overlays      []OverlayRow      `json:"overlays"`
+	OverlayNodes  []OverlayNodeRow  `json:"overlay_nodes"`
+	OverlayEdges  []OverlayEdgeRow  `json:"overlay_edges"`
+	ExtEdgeTypes  []ExtEdgeTypeRow  `json:"ext_edge_types"`
+	ExtLinks      []ExtLinkRow      `json:"ext_links"`
+	WorkingMemory []WorkingMemRow   `json:"working_memory"`
+}
+
+type SourceRow struct {
+	SourceID  string `json:"source_id"`
+	Body      []byte `json:"body"`
+	Withdrawn bool   `json:"withdrawn"`
+}
+
+type ProjectionRow struct {
+	ProjectionID string  `json:"projection_id"`
+	SourceID     string  `json:"source_id"`
+	ParentID     *string `json:"parent_id,omitempty"`
+	ByteStart    int     `json:"byte_start"`
+	ByteEnd      int     `json:"byte_end"`
+	Digest       []byte  `json:"digest"`
+	Body         string  `json:"body"`
+}
+
+type HGArtifactRow struct {
+	SessionID    string   `json:"session_id"`
+	ArtifactID   string   `json:"artifact_id"`
+	Kind         string   `json:"kind"`
+	StepIdx      int      `json:"step_idx"`
+	Body         string   `json:"body"`
+	Entities     []string `json:"entities"`
+	ProjectionID *string  `json:"projection_id,omitempty"`
+}
+
+type HGHyperedgeRow struct {
+	SessionID string `json:"session_id"`
+	EdgeID    string `json:"edge_id"`
+	StepIdx   int    `json:"step_idx"`
+}
+
+type HGEdgeRefRow struct {
+	SessionID  string `json:"session_id"`
+	EdgeID     string `json:"edge_id"`
+	ArtifactID string `json:"artifact_id"`
+}
+
+type HGFnEdgeRow struct {
+	SessionID string `json:"session_id"`
+	EdgeID    string `json:"edge_id"`
+	CallID    string `json:"call_id"`
+	ReturnID  string `json:"return_id"`
+}
+
+type DocumentRow struct {
+	DocID        string `json:"doc_id"`
+	HeadRevision int    `json:"head_revision"`
+}
+
+type RevisionRow struct {
+	DocID    string `json:"doc_id"`
+	Revision int    `json:"revision"`
+}
+
+type EntryRow struct {
+	DocID    string `json:"doc_id"`
+	Revision int    `json:"revision"`
+	EID      string `json:"eid"`
+	Body     string `json:"body"`
+	Status   string `json:"status"`
+}
+
+type LinkRow struct {
+	DocID       string `json:"doc_id"`
+	Revision    int    `json:"revision"`
+	SrcEID      string `json:"src_eid"`
+	Kind        string `json:"kind"`
+	DstDocID    string `json:"dst_doc_id"`
+	DstRevision int    `json:"dst_revision"`
+	DstEID      string `json:"dst_eid"`
+}
+
+type ManifestRow struct {
+	DocID        string `json:"doc_id"`
+	Revision     int    `json:"revision"`
+	ProjectionID string `json:"projection_id"`
+}
+
+type EntryManifestRow struct {
+	DocID        string `json:"doc_id"`
+	Revision     int    `json:"revision"`
+	EID          string `json:"eid"`
+	ProjectionID string `json:"projection_id"`
+}
+
+type MemoryMetaRow struct {
+	Doc        string    `json:"doc"`
+	Revision   int       `json:"revision"`
+	EID        string    `json:"eid"`
+	Title      string    `json:"title"`
+	UnitType   string    `json:"unit_type"`
+	Importance float64   `json:"importance"`
+	Labels     []string  `json:"labels"`
+	Origin     string    `json:"origin"`
+	Favorite   bool      `json:"favorite"`
+	ThreadID   string    `json:"thread_id"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type ThreadRow struct {
+	ThreadID      string    `json:"thread_id"`
+	SourceKind    string    `json:"source_kind"`
+	SourceID      string    `json:"source_id"`
+	SessionID     string    `json:"session_id"`
+	Title         string    `json:"title"`
+	Workspace     string    `json:"workspace"`
+	SourcePath    string    `json:"source_path"`
+	TurnCount     int       `json:"turn_count"`
+	ArtifactCount int       `json:"artifact_count"`
+	Favorite      bool      `json:"favorite"`
+	StartedAt     time.Time `json:"started_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	Metadata      []byte    `json:"metadata"`
+}
+
+type OverlayRow struct {
+	OverlayID   string `json:"overlay_id"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	Description string `json:"description"`
+	Enabled     bool   `json:"enabled"`
+	Color       string `json:"color"`
+}
+
+type OverlayNodeRow struct {
+	OverlayID   string `json:"overlay_id"`
+	NodeID      string `json:"node_id"`
+	Label       string `json:"label"`
+	NodeType    string `json:"node_type"`
+	AnchorLayer string `json:"anchor_layer"`
+	AnchorID    string `json:"anchor_id"`
+	Properties  []byte `json:"properties"`
+}
+
+type OverlayEdgeRow struct {
+	OverlayID  string `json:"overlay_id"`
+	SrcNodeID  string `json:"src_node_id"`
+	DstNodeID  string `json:"dst_node_id"`
+	Relation   string `json:"relation"`
+	Properties []byte `json:"properties"`
+}
+
+type ExtEdgeTypeRow struct {
+	Name              string `json:"name"`
+	Description       string `json:"description"`
+	Color             string `json:"color"`
+	PropagatesClosure bool   `json:"propagates_closure"`
+	Directed          bool   `json:"directed"`
+}
+
+type ExtLinkRow struct {
+	SrcLayer string  `json:"src_layer"`
+	SrcID    string  `json:"src_id"`
+	DstLayer string  `json:"dst_layer"`
+	DstID    string  `json:"dst_id"`
+	EdgeType string  `json:"edge_type"`
+	Weight   float64 `json:"weight"`
+	Metadata []byte  `json:"metadata"`
+}
+
+type WorkingMemRow struct {
+	DayKey    string    `json:"day_key"`
+	Content   string    `json:"content"`
+	Source    string    `json:"source"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// MergeStats counts newly applied records from a peer Bundle.
+type MergeStats struct {
+	SourcesAdded        int `json:"sources_added"`
+	ProjectionsAdded    int `json:"projections_added"`
+	ArtifactsAdded      int `json:"artifacts_added"`
+	EntriesAdded        int `json:"entries_added"`
+	ThreadsMerged       int `json:"threads_merged"`
+	OverlaysMerged      int `json:"overlays_merged"`
+	WorkingMemoryMerged int `json:"working_memory_merged"`
+}
+
+// SyncReport summarizes one SyncNow run across Folder/iCloud and/or Remote Peer HTTP.
+type SyncReport struct {
+	DeviceID    string     `json:"device_id"`
+	Mode        string     `json:"mode"`
+	StartedAt   time.Time  `json:"started_at"`
+	DurationMs  float64    `json:"duration_ms"`
+	FolderPath  string     `json:"folder_path,omitempty"`
+	PeerFiles   int        `json:"peer_files"`
+	RemoteURL   string     `json:"remote_url,omitempty"`
+	RemoteOK    bool       `json:"remote_ok,omitempty"`
+	Merged      MergeStats `json:"merged"`
+	ExportBytes int        `json:"export_bytes"`
+	Error       string     `json:"error,omitempty"`
+}
+
+// Status reports live sync configuration, discovered peer files, and last sync outcome.
+type Status struct {
+	Enabled         bool        `json:"enabled"`
+	DeviceID        string      `json:"device_id"`
+	Mode            string      `json:"mode"`
+	FolderPath      string      `json:"folder_path"`
+	ICloudPath      string      `json:"icloud_path"`
+	RemoteURL       string      `json:"remote_url,omitempty"`
+	HasToken        bool        `json:"has_token"`
+	AutoIntervalSec int         `json:"auto_interval_sec"`
+	PeerFiles       []string    `json:"peer_files"`
+	LastSync        *SyncReport `json:"last_sync,omitempty"`
+}
+
+// Service manages cross-device synchronization for a SmashMem Store.
+type Service struct {
+	store  *store.Store
+	client *http.Client
+
+	mu       sync.RWMutex
+	cfg      config.SyncConfig
+	lastSync *SyncReport
+	stopCh   chan struct{}
+}
+
+func New(s *store.Store, cfg config.SyncConfig) *Service {
+	return &Service{
+		store:  s,
+		client: &http.Client{Timeout: 45 * time.Second},
+		cfg:    cfg,
+	}
+}
+
+func (svc *Service) UpdateConfig(cfg config.SyncConfig) {
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	svc.cfg = cfg
+}
+
+func (svc *Service) Config() config.SyncConfig {
+	svc.mu.RLock()
+	defer svc.mu.RUnlock()
+	return svc.cfg
+}
+
+func (svc *Service) Status() Status {
+	svc.mu.RLock()
+	cfg := svc.cfg
+	last := svc.lastSync
+	svc.mu.RUnlock()
+
+	var peers []string
+	if cfg.FolderPath != "" {
+		if entries, err := os.ReadDir(cfg.FolderPath); err == nil {
+			own := cfg.DeviceID + ".smashsync.json.gz"
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".smashsync.json.gz") && e.Name() != own {
+					peers = append(peers, e.Name())
+				}
+			}
+		}
+	}
+	return Status{
+		Enabled:         cfg.Enabled,
+		DeviceID:        cfg.DeviceID,
+		Mode:            cfg.Mode,
+		FolderPath:      cfg.FolderPath,
+		ICloudPath:      config.DefaultICloudSyncDir(),
+		RemoteURL:       cfg.RemoteURL,
+		HasToken:        strings.TrimSpace(cfg.RemoteToken) != "",
+		AutoIntervalSec: cfg.AutoIntervalSec,
+		PeerFiles:       peers,
+		LastSync:        last,
+	}
+}
+
+// StartLoop launches a quiet periodic sync loop when Sync is enabled.
+func (svc *Service) StartLoop(ctx context.Context) {
+	svc.mu.Lock()
+	if svc.stopCh != nil {
+		svc.mu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	svc.stopCh = stopCh
+	svc.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		var lastRun time.Time
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				cfg := svc.Config()
+				if !cfg.Enabled {
+					continue
+				}
+				interval := time.Duration(max(30, cfg.AutoIntervalSec)) * time.Second
+				if time.Since(lastRun) >= interval {
+					lastRun = time.Now()
+					_, _ = svc.SyncNow(ctx)
+				}
+			}
+		}
+	}()
+}
+
+func (svc *Service) StopLoop() {
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	if svc.stopCh != nil {
+		close(svc.stopCh)
+		svc.stopCh = nil
+	}
+}
+
+// ExportBundle extracts the complete three-layer scope snapshot from PostgreSQL.
+func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
+	cfg := svc.Config()
+	scope := svc.store.Scope()
+	db := svc.store.DB()
+	b := Bundle{
+		Version:     BundleVersion,
+		DeviceID:    cfg.DeviceID,
+		Scope:       scope,
+		GeneratedAt: time.Now().UTC(),
+	}
+
+	// M0
+	if rows, err := db.Query(ctx, `SELECT source_id, body, withdrawn FROM pm_sources WHERE scope=$1 ORDER BY source_id`, scope); err == nil {
+		for rows.Next() {
+			var r SourceRow
+			if rows.Scan(&r.SourceID, &r.Body, &r.Withdrawn) == nil {
+				b.Sources = append(b.Sources, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body FROM pm_projections WHERE scope=$1 ORDER BY seq ASC`, scope); err == nil {
+		for rows.Next() {
+			var r ProjectionRow
+			if rows.Scan(&r.ProjectionID, &r.SourceID, &r.ParentID, &r.ByteStart, &r.ByteEnd, &r.Digest, &r.Body) == nil {
+				b.Projections = append(b.Projections, r)
+			}
+		}
+		rows.Close()
+	}
+
+	// E
+	if rows, err := db.Query(ctx, `SELECT session_id, artifact_id, kind, step_idx, body, entities, projection_id FROM pm_hg_artifacts WHERE scope=$1 ORDER BY session_id, step_idx`, scope); err == nil {
+		for rows.Next() {
+			var r HGArtifactRow
+			if rows.Scan(&r.SessionID, &r.ArtifactID, &r.Kind, &r.StepIdx, &r.Body, &r.Entities, &r.ProjectionID) == nil {
+				b.HGArtifacts = append(b.HGArtifacts, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT session_id, edge_id, step_idx FROM pm_hg_hyperedges WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r HGHyperedgeRow
+			if rows.Scan(&r.SessionID, &r.EdgeID, &r.StepIdx) == nil {
+				b.HGHyperedges = append(b.HGHyperedges, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT session_id, edge_id, artifact_id FROM pm_hg_vis WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r HGEdgeRefRow
+			if rows.Scan(&r.SessionID, &r.EdgeID, &r.ArtifactID) == nil {
+				b.HGVis = append(b.HGVis, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT session_id, edge_id, artifact_id FROM pm_hg_out WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r HGEdgeRefRow
+			if rows.Scan(&r.SessionID, &r.EdgeID, &r.ArtifactID) == nil {
+				b.HGOut = append(b.HGOut, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT session_id, edge_id, call_id, return_id FROM pm_hg_fn_edges WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r HGFnEdgeRow
+			if rows.Scan(&r.SessionID, &r.EdgeID, &r.CallID, &r.ReturnID) == nil {
+				b.HGFnEdges = append(b.HGFnEdges, r)
+			}
+		}
+		rows.Close()
+	}
+
+	// D
+	if rows, err := db.Query(ctx, `SELECT doc_id, head_revision FROM pm_documents WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r DocumentRow
+			if rows.Scan(&r.DocID, &r.HeadRevision) == nil {
+				b.Documents = append(b.Documents, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT doc_id, revision FROM pm_revisions WHERE scope=$1 ORDER BY doc_id, revision`, scope); err == nil {
+		for rows.Next() {
+			var r RevisionRow
+			if rows.Scan(&r.DocID, &r.Revision) == nil {
+				b.Revisions = append(b.Revisions, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT doc_id, revision, eid, body, status FROM pm_entries WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r EntryRow
+			if rows.Scan(&r.DocID, &r.Revision, &r.EID, &r.Body, &r.Status) == nil {
+				b.Entries = append(b.Entries, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT doc_id, revision, src_eid, kind, dst_doc_id, dst_revision, dst_eid FROM pm_links WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r LinkRow
+			if rows.Scan(&r.DocID, &r.Revision, &r.SrcEID, &r.Kind, &r.DstDocID, &r.DstRevision, &r.DstEID) == nil {
+				b.Links = append(b.Links, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT doc_id, revision, projection_id FROM pm_manifest WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r ManifestRow
+			if rows.Scan(&r.DocID, &r.Revision, &r.ProjectionID) == nil {
+				b.Manifests = append(b.Manifests, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT doc_id, revision, eid, projection_id FROM pm_entry_manifest WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r EntryManifestRow
+			if rows.Scan(&r.DocID, &r.Revision, &r.EID, &r.ProjectionID) == nil {
+				b.EntryManifests = append(b.EntryManifests, r)
+			}
+		}
+		rows.Close()
+	}
+
+	// Companion sm_*
+	if rows, err := db.Query(ctx, `SELECT doc, revision, eid, title, unit_type, importance, labels, origin, favorite, thread_id, created_at FROM sm_memory_meta WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r MemoryMetaRow
+			if rows.Scan(&r.Doc, &r.Revision, &r.EID, &r.Title, &r.UnitType, &r.Importance, &r.Labels, &r.Origin, &r.Favorite, &r.ThreadID, &r.CreatedAt) == nil {
+				b.MemoryMeta = append(b.MemoryMeta, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, metadata FROM sm_threads WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r ThreadRow
+			if rows.Scan(&r.ThreadID, &r.SourceKind, &r.SourceID, &r.SessionID, &r.Title, &r.Workspace, &r.SourcePath, &r.TurnCount, &r.ArtifactCount, &r.Favorite, &r.StartedAt, &r.UpdatedAt, &r.Metadata) == nil {
+				b.Threads = append(b.Threads, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT overlay_id, name, kind, description, enabled, color FROM sm_overlays WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r OverlayRow
+			if rows.Scan(&r.OverlayID, &r.Name, &r.Kind, &r.Description, &r.Enabled, &r.Color) == nil {
+				b.Overlays = append(b.Overlays, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT overlay_id, node_id, label, node_type, anchor_layer, anchor_id, properties FROM sm_overlay_nodes WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r OverlayNodeRow
+			if rows.Scan(&r.OverlayID, &r.NodeID, &r.Label, &r.NodeType, &r.AnchorLayer, &r.AnchorID, &r.Properties) == nil {
+				b.OverlayNodes = append(b.OverlayNodes, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT overlay_id, src_node_id, dst_node_id, relation, properties FROM sm_overlay_edges WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r OverlayEdgeRow
+			if rows.Scan(&r.OverlayID, &r.SrcNodeID, &r.DstNodeID, &r.Relation, &r.Properties) == nil {
+				b.OverlayEdges = append(b.OverlayEdges, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT name, description, color, propagates_closure, directed FROM sm_ext_edge_types WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r ExtEdgeTypeRow
+			if rows.Scan(&r.Name, &r.Description, &r.Color, &r.PropagatesClosure, &r.Directed) == nil {
+				b.ExtEdgeTypes = append(b.ExtEdgeTypes, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT src_layer, src_id, dst_layer, dst_id, edge_type, weight, metadata FROM sm_ext_links WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r ExtLinkRow
+			if rows.Scan(&r.SrcLayer, &r.SrcID, &r.DstLayer, &r.DstID, &r.EdgeType, &r.Weight, &r.Metadata) == nil {
+				b.ExtLinks = append(b.ExtLinks, r)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `SELECT day_key, content, source, updated_at FROM sm_working_memory WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r WorkingMemRow
+			if rows.Scan(&r.DayKey, &r.Content, &r.Source, &r.UpdatedAt) == nil {
+				b.WorkingMemory = append(b.WorkingMemory, r)
+			}
+		}
+		rows.Close()
+	}
+	return b, nil
+}
+
+// ApplyBundle idempotently merges a peer Bundle into local PostgreSQL while preserving all SMASH immutability invariants.
+func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, error) {
+	if b.Version != BundleVersion {
+		return MergeStats{}, fmt.Errorf("unsupported sync bundle version %d", b.Version)
+	}
+	scope := svc.store.Scope()
+	tx, err := svc.store.DB().Begin(ctx)
+	if err != nil {
+		return MergeStats{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var st MergeStats
+
+	// 1. Layer M0
+	for _, r := range b.Sources {
+		tag, err := tx.Exec(ctx, `INSERT INTO pm_sources (scope, source_id, body, withdrawn)
+			VALUES ($1,$2,$3,$4)
+			ON CONFLICT (scope, source_id) DO UPDATE SET withdrawn = (pm_sources.withdrawn OR EXCLUDED.withdrawn)`,
+			scope, r.SourceID, r.Body, r.Withdrawn)
+		if err != nil {
+			return st, fmt.Errorf("merge pm_sources %s: %w", r.SourceID, err)
+		}
+		if tag.RowsAffected() > 0 {
+			st.SourcesAdded++
+		}
+	}
+	for _, r := range b.Projections {
+		tag, err := tx.Exec(ctx, `INSERT INTO pm_projections (scope, projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			ON CONFLICT (scope, projection_id) DO NOTHING`,
+			scope, r.ProjectionID, r.SourceID, r.ParentID, r.ByteStart, r.ByteEnd, r.Digest, r.Body)
+		if err != nil {
+			return st, fmt.Errorf("merge pm_projections %s: %w", r.ProjectionID, err)
+		}
+		if tag.RowsAffected() > 0 {
+			st.ProjectionsAdded++
+		}
+	}
+
+	// 2. Layer E
+	for _, r := range b.HGArtifacts {
+		ents := r.Entities
+		if ents == nil {
+			ents = []string{}
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO pm_hg_artifacts (scope, session_id, artifact_id, kind, step_idx, body, entities, projection_id)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			ON CONFLICT (scope, session_id, artifact_id) DO NOTHING`,
+			scope, r.SessionID, r.ArtifactID, r.Kind, r.StepIdx, r.Body, ents, r.ProjectionID)
+		if err != nil {
+			return st, fmt.Errorf("merge pm_hg_artifacts %s: %w", r.ArtifactID, err)
+		}
+		if tag.RowsAffected() > 0 {
+			st.ArtifactsAdded++
+		}
+	}
+	for _, r := range b.HGHyperedges {
+		_, err := tx.Exec(ctx, `INSERT INTO pm_hg_hyperedges (scope, session_id, edge_id, step_idx)
+			VALUES ($1,$2,$3,$4) ON CONFLICT (scope, session_id, edge_id) DO NOTHING`,
+			scope, r.SessionID, r.EdgeID, r.StepIdx)
+		if err != nil {
+			return st, fmt.Errorf("merge pm_hg_hyperedges: %w", err)
+		}
+	}
+	for _, r := range b.HGVis {
+		_, _ = tx.Exec(ctx, `INSERT INTO pm_hg_vis (scope, session_id, edge_id, artifact_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+			scope, r.SessionID, r.EdgeID, r.ArtifactID)
+	}
+	for _, r := range b.HGOut {
+		_, _ = tx.Exec(ctx, `INSERT INTO pm_hg_out (scope, session_id, edge_id, artifact_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+			scope, r.SessionID, r.EdgeID, r.ArtifactID)
+	}
+	for _, r := range b.HGFnEdges {
+		_, _ = tx.Exec(ctx, `INSERT INTO pm_hg_fn_edges (scope, session_id, edge_id, call_id, return_id) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
+			scope, r.SessionID, r.EdgeID, r.CallID, r.ReturnID)
+	}
+
+	// 3. Layer D (insert revisions first — note pm_documents is updated by trigger or upsert!)
+	for _, r := range b.Revisions {
+		_, err := tx.Exec(ctx, `INSERT INTO pm_revisions (scope, doc_id, revision) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+			scope, r.DocID, r.Revision)
+		if err != nil {
+			return st, fmt.Errorf("merge pm_revisions %s@%d: %w", r.DocID, r.Revision, err)
+		}
+	}
+	for _, r := range b.Manifests {
+		_, err := tx.Exec(ctx, `INSERT INTO pm_manifest (scope, doc_id, revision, projection_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+			scope, r.DocID, r.Revision, r.ProjectionID)
+		if err != nil {
+			return st, fmt.Errorf("merge pm_manifest: %w", err)
+		}
+	}
+	for _, r := range b.Entries {
+		tag, err := tx.Exec(ctx, `INSERT INTO pm_entries (scope, doc_id, revision, eid, body, status) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
+			scope, r.DocID, r.Revision, r.EID, r.Body, r.Status)
+		if err != nil {
+			return st, fmt.Errorf("merge pm_entries %s@%d#%s: %w", r.DocID, r.Revision, r.EID, err)
+		}
+		if tag.RowsAffected() > 0 {
+			st.EntriesAdded++
+		}
+	}
+	for _, r := range b.EntryManifests {
+		_, err := tx.Exec(ctx, `INSERT INTO pm_entry_manifest (scope, doc_id, revision, eid, projection_id) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
+			scope, r.DocID, r.Revision, r.EID, r.ProjectionID)
+		if err != nil {
+			return st, fmt.Errorf("merge pm_entry_manifest: %w", err)
+		}
+	}
+	for _, r := range b.Links {
+		_, err := tx.Exec(ctx, `INSERT INTO pm_links (scope, doc_id, revision, src_eid, kind, dst_doc_id, dst_revision, dst_eid)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
+			scope, r.DocID, r.Revision, r.SrcEID, r.Kind, r.DstDocID, r.DstRevision, r.DstEID)
+		if err != nil {
+			return st, fmt.Errorf("merge pm_links: %w", err)
+		}
+	}
+	for _, r := range b.Documents {
+		_, err := tx.Exec(ctx, `INSERT INTO pm_documents (scope, doc_id, head_revision) VALUES ($1,$2,$3)
+			ON CONFLICT (scope, doc_id) DO UPDATE SET head_revision = GREATEST(pm_documents.head_revision, EXCLUDED.head_revision)`,
+			scope, r.DocID, r.HeadRevision)
+		if err != nil {
+			return st, fmt.Errorf("merge pm_documents: %w", err)
+		}
+	}
+
+	// 4. Companion sm_* (latest-wins CRDT)
+	for _, r := range b.MemoryMeta {
+		lbls := r.Labels
+		if lbls == nil {
+			lbls = []string{}
+		}
+		_, _ = tx.Exec(ctx, `INSERT INTO sm_memory_meta (scope, doc, revision, eid, title, unit_type, importance, labels, origin, favorite, thread_id, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+			ON CONFLICT (scope, doc, revision, eid) DO NOTHING`,
+			scope, r.Doc, r.Revision, r.EID, r.Title, r.UnitType, r.Importance, lbls, r.Origin, r.Favorite, r.ThreadID, r.CreatedAt)
+	}
+	for _, r := range b.Threads {
+		meta := r.Metadata
+		if len(meta) == 0 {
+			meta = []byte("{}")
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO sm_threads (scope, thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),$14)
+			ON CONFLICT (scope, thread_id) DO UPDATE SET
+				session_id=EXCLUDED.session_id, title=EXCLUDED.title, turn_count=GREATEST(sm_threads.turn_count, EXCLUDED.turn_count),
+				artifact_count=GREATEST(sm_threads.artifact_count, EXCLUDED.artifact_count), updated_at=EXCLUDED.updated_at, metadata=EXCLUDED.metadata
+			WHERE EXCLUDED.updated_at > sm_threads.updated_at`,
+			scope, r.ThreadID, r.SourceKind, r.SourceID, r.SessionID, r.Title, r.Workspace, r.SourcePath,
+			r.TurnCount, r.ArtifactCount, r.Favorite, r.StartedAt, r.UpdatedAt, meta)
+		if err == nil && tag.RowsAffected() > 0 {
+			st.ThreadsMerged++
+		}
+	}
+	for _, r := range b.Overlays {
+		tag, _ := tx.Exec(ctx, `INSERT INTO sm_overlays (scope, overlay_id, name, kind, description, enabled, color)
+			VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (scope, overlay_id) DO NOTHING`,
+			scope, r.OverlayID, r.Name, r.Kind, r.Description, r.Enabled, r.Color)
+		if tag.RowsAffected() > 0 {
+			st.OverlaysMerged++
+		}
+	}
+	for _, r := range b.OverlayNodes {
+		props := r.Properties
+		if len(props) == 0 {
+			props = []byte("{}")
+		}
+		_, _ = tx.Exec(ctx, `INSERT INTO sm_overlay_nodes (scope, overlay_id, node_id, label, node_type, anchor_layer, anchor_id, properties)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope, overlay_id, node_id) DO NOTHING`,
+			scope, r.OverlayID, r.NodeID, r.Label, r.NodeType, r.AnchorLayer, r.AnchorID, props)
+	}
+	for _, r := range b.ExtEdgeTypes {
+		_, _ = tx.Exec(ctx, `INSERT INTO sm_ext_edge_types (scope, name, description, color, propagates_closure, directed)
+			VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (scope, name) DO NOTHING`,
+			scope, r.Name, r.Description, r.Color, r.PropagatesClosure, r.Directed)
+	}
+	for _, r := range b.WorkingMemory {
+		tag, err := tx.Exec(ctx, `INSERT INTO sm_working_memory (scope, day_key, content, source, updated_at)
+			VALUES ($1,$2,$3,$4,$5)
+			ON CONFLICT (scope, day_key) DO UPDATE SET content=EXCLUDED.content, source=EXCLUDED.source, updated_at=EXCLUDED.updated_at
+			WHERE EXCLUDED.updated_at > sm_working_memory.updated_at`,
+			scope, r.DayKey, r.Content, r.Source, r.UpdatedAt)
+		if err == nil && tag.RowsAffected() > 0 {
+			st.WorkingMemoryMerged++
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return st, err
+	}
+	return st, nil
+}
+
+// SyncNow executes bidirectional sync across configured folder (iCloud/Syncthing/Git) and/or remote SmashMem peer.
+func (svc *Service) SyncNow(ctx context.Context) (SyncReport, error) {
+	start := time.Now()
+	cfg := svc.Config()
+	rep := SyncReport{
+		DeviceID:   cfg.DeviceID,
+		Mode:       cfg.Mode,
+		StartedAt:  start,
+		FolderPath: cfg.FolderPath,
+		RemoteURL:  cfg.RemoteURL,
+	}
+
+	bundle, err := svc.ExportBundle(ctx)
+	if err != nil {
+		rep.Error = err.Error()
+		return rep, err
+	}
+	gzBytes, err := encodeGzipBundle(bundle)
+	if err != nil {
+		rep.Error = err.Error()
+		return rep, err
+	}
+	rep.ExportBytes = len(gzBytes)
+
+	// 1. Folder / iCloud Drive Sync
+	if cfg.Mode == "folder" || cfg.Mode == "both" {
+		if cfg.FolderPath == "" {
+			err = errors.New("sync folder_path is empty")
+			rep.Error = err.Error()
+			return rep, err
+		}
+		if err := os.MkdirAll(cfg.FolderPath, 0o755); err != nil {
+			rep.Error = err.Error()
+			return rep, err
+		}
+		ownFile := filepath.Join(cfg.FolderPath, cfg.DeviceID+".smashsync.json.gz")
+		tmpFile := ownFile + ".tmp"
+		if err := os.WriteFile(tmpFile, gzBytes, 0o600); err != nil {
+			rep.Error = err.Error()
+			return rep, err
+		}
+		if err := os.Rename(tmpFile, ownFile); err != nil {
+			rep.Error = err.Error()
+			return rep, err
+		}
+
+		entries, err := os.ReadDir(cfg.FolderPath)
+		if err == nil {
+			ownName := filepath.Base(ownFile)
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".smashsync.json.gz") || e.Name() == ownName {
+					continue
+				}
+				rep.PeerFiles++
+				peerBundle, err := ReadGzipBundleFile(filepath.Join(cfg.FolderPath, e.Name()))
+				if err != nil {
+					continue
+				}
+				ms, err := svc.ApplyBundle(ctx, peerBundle)
+				if err == nil {
+					rep.Merged.add(ms)
+				}
+			}
+		}
+	}
+
+	// 2. Remote Peer HTTP Sync (bidirectional Push + Pull)
+	if (cfg.Mode == "remote" || cfg.Mode == "both") && strings.TrimSpace(cfg.RemoteURL) != "" {
+		base := strings.TrimRight(cfg.RemoteURL, "/")
+		// Push local bundle
+		pushReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/sync/bundle", bytes.NewReader(gzBytes))
+		pushReq.Header.Set("Content-Type", "application/json")
+		pushReq.Header.Set("Content-Encoding", "gzip")
+		if cfg.RemoteToken != "" {
+			pushReq.Header.Set("Authorization", "Bearer "+cfg.RemoteToken)
+		}
+		pushResp, err := svc.client.Do(pushReq)
+		if err != nil {
+			rep.Error = "remote push: " + err.Error()
+			return rep, err
+		}
+		pushResp.Body.Close()
+		if pushResp.StatusCode >= 300 {
+			err = fmt.Errorf("remote push HTTP %d", pushResp.StatusCode)
+			rep.Error = err.Error()
+			return rep, err
+		}
+
+		// Pull remote peer bundle
+		pullReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/sync/bundle", nil)
+		if cfg.RemoteToken != "" {
+			pullReq.Header.Set("Authorization", "Bearer "+cfg.RemoteToken)
+		}
+		pullResp, err := svc.client.Do(pullReq)
+		if err != nil {
+			rep.Error = "remote pull: " + err.Error()
+			return rep, err
+		}
+		defer pullResp.Body.Close()
+		if pullResp.StatusCode >= 300 {
+			err = fmt.Errorf("remote pull HTTP %d", pullResp.StatusCode)
+			rep.Error = err.Error()
+			return rep, err
+		}
+		peerBundle, err := DecodeBundleReader(pullResp.Body, pullResp.Header.Get("Content-Encoding") == "gzip")
+		if err != nil {
+			rep.Error = "decode remote bundle: " + err.Error()
+			return rep, err
+		}
+		ms, err := svc.ApplyBundle(ctx, peerBundle)
+		if err != nil {
+			rep.Error = "apply remote bundle: " + err.Error()
+			return rep, err
+		}
+		rep.Merged.add(ms)
+		rep.RemoteOK = true
+	}
+
+	rep.DurationMs = float64(time.Since(start).Milliseconds())
+	svc.mu.Lock()
+	repCopy := rep
+	svc.lastSync = &repCopy
+	svc.mu.Unlock()
+
+	_ = svc.store.RecordJob(ctx, store.Job{
+		Kind:   "sync",
+		Status: "done",
+		Target: cfg.Mode,
+		Summary: fmt.Sprintf("peers=%d +D:%d +E:%d +M0:%d threads:%d",
+			rep.PeerFiles, rep.Merged.EntriesAdded, rep.Merged.ArtifactsAdded, rep.Merged.SourcesAdded, rep.Merged.ThreadsMerged),
+	})
+	return rep, nil
+}
+
+func (svc *Service) ExportFile(ctx context.Context, path string) (int, error) {
+	b, err := svc.ExportBundle(ctx)
+	if err != nil {
+		return 0, err
+	}
+	gz, err := encodeGzipBundle(b)
+	if err != nil {
+		return 0, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return 0, err
+	}
+	return len(gz), os.WriteFile(path, gz, 0o600)
+}
+
+func (svc *Service) ImportFile(ctx context.Context, path string) (MergeStats, error) {
+	b, err := ReadGzipBundleFile(path)
+	if err != nil {
+		return MergeStats{}, err
+	}
+	return svc.ApplyBundle(ctx, b)
+}
+
+func encodeGzipBundle(b Bundle) ([]byte, error) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if err := json.NewEncoder(zw).Encode(b); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func ReadGzipBundleFile(path string) (Bundle, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Bundle{}, err
+	}
+	defer f.Close()
+	return DecodeBundleReader(f, strings.HasSuffix(path, ".gz"))
+}
+
+func DecodeBundleReader(r io.Reader, isGzip bool) (Bundle, error) {
+	var b Bundle
+	src := r
+	if isGzip {
+		zr, err := gzip.NewReader(r)
+		if err != nil {
+			return b, err
+		}
+		defer zr.Close()
+		src = zr
+	}
+	if err := json.NewDecoder(src).Decode(&b); err != nil {
+		return b, err
+	}
+	return b, nil
+}
+
+func (m *MergeStats) add(o MergeStats) {
+	m.SourcesAdded += o.SourcesAdded
+	m.ProjectionsAdded += o.ProjectionsAdded
+	m.ArtifactsAdded += o.ArtifactsAdded
+	m.EntriesAdded += o.EntriesAdded
+	m.ThreadsMerged += o.ThreadsMerged
+	m.OverlaysMerged += o.OverlaysMerged
+	m.WorkingMemoryMerged += o.WorkingMemoryMerged
+}

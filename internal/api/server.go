@@ -14,6 +14,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/llm"
 	"github.com/pi-dal/smashmem/internal/mcp"
 	"github.com/pi-dal/smashmem/internal/store"
+	"github.com/pi-dal/smashmem/internal/syncer"
 )
 
 // Server serves SmashMem's REST API, OpenAPI 3.1 spec, /docs Explorer, and Streamable HTTP MCP.
@@ -22,6 +23,7 @@ type Server struct {
 	store     *store.Store
 	importers *importers.Manager
 	llm       *llm.Service
+	syncer    *syncer.Service
 	mcp       *mcp.Server
 	pgVersion string
 	mux       *http.ServeMux
@@ -33,12 +35,20 @@ func New(cfg config.Config, s *store.Store, imp *importers.Manager, l *llm.Servi
 		store:     s,
 		importers: imp,
 		llm:       l,
+		syncer:    syncer.New(s, cfg.Sync),
 		mcp:       mcp.New(s, imp, l),
 		pgVersion: pgVersion,
 		mux:       http.NewServeMux(),
 	}
 	srv.routes()
 	return srv
+}
+
+// SetSyncer attaches a shared background syncer.Service managed by daemon.Instance.
+func (s *Server) SetSyncer(svc *syncer.Service) {
+	if svc != nil {
+		s.syncer = svc
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -118,6 +128,13 @@ func (s *Server) routes() {
 	})
 	s.mux.HandleFunc("PUT /api/v1/config", s.handleUpdateConfig)
 	s.mux.HandleFunc("PUT /api/v1/config/llm", s.handleUpdateLLMConfig)
+	s.mux.HandleFunc("PUT /api/v1/config/sync", s.handleUpdateSyncConfig)
+
+	// Cross-Device Memory Sync (Folder/iCloud + Remote Peer HTTP)
+	s.mux.HandleFunc("GET /api/v1/sync/status", s.handleSyncStatus)
+	s.mux.HandleFunc("POST /api/v1/sync/now", s.handleSyncNow)
+	s.mux.HandleFunc("GET /api/v1/sync/bundle", s.handleSyncExportBundle)
+	s.mux.HandleFunc("POST /api/v1/sync/bundle", s.handleSyncImportBundle)
 
 	// Memories (Layer D)
 	s.mux.HandleFunc("GET /api/v1/memories", s.handleListMemories)
@@ -216,6 +233,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"postgres_version": s.pgVersion,
 		"watching":         s.importers.IsWatching(),
 		"llm":              s.llm.Status(),
+		"sync":             s.syncer.Status(),
 		"adapters":         s.store.ListAdapterInfo(),
 		"analyzers":        s.store.ListAnalyzers(),
 		"stats":            st,
@@ -269,6 +287,89 @@ func (s *Server) handleUpdateLLMConfig(w http.ResponseWriter, r *http.Request) {
 	s.llm.UpdateConfig(in)
 	_ = config.Save(s.cfg)
 	writeJSON(w, 200, s.llm.Status())
+}
+
+func (s *Server) handleUpdateSyncConfig(w http.ResponseWriter, r *http.Request) {
+	var in config.SyncConfig
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if in.DeviceID == "" {
+		in.DeviceID = s.cfg.Sync.DeviceID
+	}
+	if in.Mode == "" {
+		in.Mode = "folder"
+	}
+	if in.FolderPath == "" {
+		in.FolderPath = config.DefaultICloudSyncDir()
+	}
+	if in.AutoIntervalSec <= 0 {
+		in.AutoIntervalSec = 300
+	}
+	if in.RemoteToken == "********" {
+		in.RemoteToken = s.cfg.Sync.RemoteToken
+	}
+	s.cfg.Sync = in
+	s.syncer.UpdateConfig(in)
+	if err := config.Save(s.cfg); err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, s.syncer.Status())
+}
+
+func (s *Server) checkSyncAuth(r *http.Request) bool {
+	tok := strings.TrimSpace(s.syncer.Config().RemoteToken)
+	if tok == "" {
+		return true
+	}
+	return r.Header.Get("Authorization") == "Bearer "+tok
+}
+
+func (s *Server) handleSyncStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, s.syncer.Status())
+}
+
+func (s *Server) handleSyncNow(w http.ResponseWriter, r *http.Request) {
+	rep, err := s.syncer.SyncNow(r.Context())
+	if err != nil {
+		writeJSON(w, 500, rep)
+		return
+	}
+	writeJSON(w, 200, rep)
+}
+
+func (s *Server) handleSyncExportBundle(w http.ResponseWriter, r *http.Request) {
+	if !s.checkSyncAuth(r) {
+		writeErr(w, 401, http.ErrNoCookie)
+		return
+	}
+	b, err := s.syncer.ExportBundle(r.Context())
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, b)
+}
+
+func (s *Server) handleSyncImportBundle(w http.ResponseWriter, r *http.Request) {
+	if !s.checkSyncAuth(r) {
+		writeErr(w, 401, http.ErrNoCookie)
+		return
+	}
+	defer r.Body.Close()
+	b, err := syncer.DecodeBundleReader(io.LimitReader(r.Body, 64*1024*1024), r.Header.Get("Content-Encoding") == "gzip")
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	ms, err := s.syncer.ApplyBundle(r.Context(), b)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, ms)
 }
 
 func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {

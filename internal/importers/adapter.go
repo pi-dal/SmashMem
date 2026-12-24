@@ -242,13 +242,7 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 	}
 	const maxTurns = 160
 	totalTurns := len(sess.Turns)
-	selectedTurns := sess.Turns
-	if len(selectedTurns) > maxTurns {
-		// Preserve initial prompt context (first 32) plus latest work (last 128).
-		head := selectedTurns[:32]
-		tail := selectedTurns[len(selectedTurns)-(maxTurns-32):]
-		selectedTurns = append(append([]Turn(nil), head...), tail...)
-	}
+	selectedTurns := selectTurnsPreservingDialogue(sess.Turns, maxTurns)
 
 	// Build canonical M0 transcript with exact byte spans per turn so every projection hashes cleanly.
 	var buf bytes.Buffer
@@ -273,8 +267,9 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 	}
 	sess.RawBody = rawBody
 
+	revSuffix := store.SHA256Hex(rawBody)[:8]
 	sourceID := "src-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID)
-	sessionID := "sess-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID)
+	sessionID := "sess-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID) + "-" + revSuffix
 
 	// 1. M0 source (immutable byte-anchored root).
 	if err := m.store.PG().PutSource(ctx, m.store.Scope(), sourceID, rawBody); err != nil {
@@ -287,8 +282,8 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 	artCount := 0
 	for i, sp := range spans {
 		step := i + 1
-		projID := fmt.Sprintf("proj-%s-t%d", sanitizeID(sess.ThreadID), step)
-		artID := fmt.Sprintf("art-%s-t%d", sanitizeID(sess.ThreadID), step)
+		projID := fmt.Sprintf("proj-%s-%s-t%d", sanitizeID(sess.ThreadID), revSuffix, step)
+		artID := fmt.Sprintf("art-%s-%s-t%d", sanitizeID(sess.ThreadID), revSuffix, step)
 		bodySlice := string(rawBody[sp.start:sp.end])
 
 		// Projections & HG artifacts are append-only; ignore duplicate primary keys on incremental re-sync.
@@ -469,6 +464,52 @@ func sanitizeID(s string) string {
 	out := b.String()
 	if len(out) > 80 {
 		out = out[:48] + "_" + store.SHA256Hex([]byte(out))[:12]
+	}
+	return out
+}
+
+func selectTurnsPreservingDialogue(turns []Turn, maxTurns int) []Turn {
+	if len(turns) <= maxTurns {
+		return turns
+	}
+	keep := make([]bool, len(turns))
+	kept := 0
+	// 1. Always preserve user & assistant dialogue turns first (preferring earliest + latest if >maxTurns).
+	var dialogueIdx []int
+	for i, t := range turns {
+		if t.Role == "user" || t.Role == "assistant" {
+			dialogueIdx = append(dialogueIdx, i)
+		}
+	}
+	if len(dialogueIdx) <= maxTurns {
+		for _, idx := range dialogueIdx {
+			keep[idx] = true
+			kept++
+		}
+	} else {
+		headN := maxTurns / 4
+		tailN := maxTurns - headN
+		for _, idx := range dialogueIdx[:headN] {
+			keep[idx] = true
+			kept++
+		}
+		for _, idx := range dialogueIdx[len(dialogueIdx)-tailN:] {
+			keep[idx] = true
+			kept++
+		}
+	}
+	// 2. Fill remaining budget with recent tool steps so execution hypergraph E stays rich.
+	for i := len(turns) - 1; i >= 0 && kept < maxTurns; i-- {
+		if !keep[i] {
+			keep[i] = true
+			kept++
+		}
+	}
+	out := make([]Turn, 0, kept)
+	for i, t := range turns {
+		if keep[i] {
+			out = append(out, t)
+		}
 	}
 	return out
 }

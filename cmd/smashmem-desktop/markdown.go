@@ -152,7 +152,7 @@ func formatToolSummary(toolName, body string) string {
 	if strings.HasPrefix(rest, "{") {
 		var m map[string]any
 		if json.Unmarshal([]byte(rest), &m) == nil {
-			for _, key := range []string{"command", "cmd", "path", "file_path", "query", "url", "pattern", "prompt", "name"} {
+			for _, key := range []string{"CommandLine", "command", "cmd", "Path", "AbsolutePath", "TargetFile", "path", "file_path", "Query", "query", "SearchPath", "url", "pattern", "prompt", "name"} {
 				if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
 					return firstSingleLine(v, 96)
 				}
