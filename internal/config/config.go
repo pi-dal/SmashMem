@@ -158,6 +158,17 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
+// EnsureSaved creates ~/.smashmem and writes config.json if it does not already exist on disk.
+func EnsureSaved(cfg Config) error {
+	if cfg.HomeDir == "" {
+		cfg.HomeDir = DefaultHome()
+	}
+	if _, err := os.Stat(cfg.ConfigPath()); err == nil {
+		return nil
+	}
+	return Save(cfg)
+}
+
 // Save writes cfg to <HomeDir>/config.json with 0600 permissions.
 func Save(cfg Config) error {
 	if cfg.HomeDir == "" {

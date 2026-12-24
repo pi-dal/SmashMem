@@ -45,6 +45,7 @@ Commands:
   guard             Run SMASH deterministic write guard (check)
   working-memory    Daily Working Memory briefing (show|refresh|set)
   llm               Hybrid LLM operations (status|distill|suggest-links)
+  config            Show or initialize ~/.smashmem/config.json (show|init|path)
   api               Inspect HTTP API (routes|spec|logs)
   mcp               Serve MCP JSON-RPC 2.0 over stdio
 `
@@ -124,6 +125,8 @@ func main() {
 		runWorkingMemory(opts, rest)
 	case "llm":
 		runLLM(opts, rest)
+	case "config":
+		runConfig(cfg, opts, rest)
 	case "api":
 		runAPIInspect(opts, rest)
 	case "help":
@@ -410,6 +413,31 @@ func runLLM(opts cliOpts, args []string) {
 		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/llm/suggest-links/"+url.PathEscape(args[1]), map[string]any{}))
 	default:
 		fatalf("unknown llm subcommand %q", args[0])
+	}
+}
+
+func runConfig(cfg config.Config, opts cliOpts, args []string) {
+	sub := "show"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	switch sub {
+	case "path":
+		fmt.Println(cfg.ConfigPath())
+	case "init":
+		if err := config.Save(cfg); err != nil {
+			fatalf("save config: %v", err)
+		}
+		printResult(opts, map[string]any{"config_path": cfg.ConfigPath(), "saved": true})
+	case "show":
+		_ = config.EnsureSaved(cfg)
+		safe := cfg
+		if safe.LLM.APIKey != "" {
+			safe.LLM.APIKey = "********"
+		}
+		printResult(opts, map[string]any{"config_path": cfg.ConfigPath(), "config": safe})
+	default:
+		fatalf("unknown config subcommand %q (expected show|init|path)", sub)
 	}
 }
 

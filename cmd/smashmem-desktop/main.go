@@ -12,6 +12,7 @@ import (
 
 func main() {
 	cfg, _ := config.Load()
+	_ = config.EnsureSaved(cfg)
 	a := newApplication(cfg.APIBaseURL())
 	a.inShell = true
 	mygo.App.SetName("SmashMem")

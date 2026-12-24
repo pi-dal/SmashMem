@@ -13,11 +13,12 @@ var embeddedDockIconPNG []byte
 //go:embed assets/tray_icon.png
 var embeddedTrayIconPNG []byte
 
-// SmashMem Open Book with Turning Pages vector mark — used for Sidebar Vault emblem and native Menu icons.
+// SmashMem Open Book with Three Turning Pages (D / E / M0) vector mark — Sidebar Vault & native Menu icons.
 var smashBrandSVG = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M3 9.5 C5.8 8.8 9.2 9.5 12 11.5 C14.8 9.5 18.2 8.8 21 9.5 V18 C18.2 17.2 14.8 17.9 12 19.8 C9.2 17.9 5.8 17.2 3 18 Z"/>
-  <path d="M12 19.5 V11.2 C13.5 7.8 16.2 5.6 19.2 5.2 V9.2"/>
-  <path d="M11.9 19 C10.2 15.6 8.0 13.2 5.4 11.8 C6.4 8.0 8.8 5.2 11.8 4.4 C12.4 7.4 12.2 12.2 11.9 19 Z" fill="currentColor" stroke="none"/>
+  <path d="M3 17 C6.2 16.1 9.6 16.8 12 19 C14.4 16.8 17.8 16.1 21 17"/>
+  <path d="M12.2 18 C13.9 14.3 16.7 11.4 20.1 10"/>
+  <path d="M12.1 17.8 C13.0 13.0 15.0 8.6 17.8 6.1"/>
+  <path d="M11.7 18 C9.9 14.4 7.5 11.8 4.4 10.4 C5.4 7.0 7.9 4.7 11.1 3.8 C11.9 6.8 11.9 11.5 11.7 18 Z" fill="currentColor" stroke="none"/>
 </svg>`))
 
 // Bespoke vector icons for the 4 coding-agent session connectors (Pi, Codex, Claude Code, Google Antigravity).

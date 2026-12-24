@@ -116,6 +116,7 @@ func (s *Server) routes() {
 		}
 		writeJSON(w, 200, safe)
 	})
+	s.mux.HandleFunc("PUT /api/v1/config", s.handleUpdateConfig)
 	s.mux.HandleFunc("PUT /api/v1/config/llm", s.handleUpdateLLMConfig)
 
 	// Memories (Layer D)
@@ -216,6 +217,40 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"analyzers":        s.store.ListAnalyzers(),
 		"stats":            st,
 	})
+}
+
+func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
+	var in config.Config
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if in.HomeDir == "" {
+		in.HomeDir = s.cfg.HomeDir
+	}
+	if in.APIAddr == "" {
+		in.APIAddr = s.cfg.APIAddr
+	}
+	if in.PGPort <= 0 {
+		in.PGPort = s.cfg.PGPort
+	}
+	if in.Scope == "" {
+		in.Scope = s.cfg.Scope
+	}
+	if in.LLM.APIKey == "********" {
+		in.LLM.APIKey = s.cfg.LLM.APIKey
+	}
+	s.cfg = in
+	s.llm.UpdateConfig(in.LLM)
+	if err := config.Save(s.cfg); err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	safe := s.cfg
+	if safe.LLM.APIKey != "" {
+		safe.LLM.APIKey = "********"
+	}
+	writeJSON(w, 200, safe)
 }
 
 func (s *Server) handleUpdateLLMConfig(w http.ResponseWriter, r *http.Request) {

@@ -32,6 +32,9 @@ type Instance struct {
 // Start initializes PostgreSQL (managed or external DSN), runs idempotent pm_* + sm_* migrations,
 // optionally starts the session directory watcher, and serves HTTP REST + /openapi.json + /docs + /mcp.
 func Start(parentCtx context.Context, cfg config.Config, watch bool) (*Instance, error) {
+	if err := config.EnsureSaved(cfg); err != nil {
+		return nil, fmt.Errorf("init config %s: %w", cfg.ConfigPath(), err)
+	}
 	ctx, cancel := context.WithCancel(parentCtx)
 
 	pg, err := runtime.Start(ctx, cfg)

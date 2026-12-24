@@ -17,6 +17,7 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"GET", "/api/v1/stats", "system", "Detailed counts across M0, E, D, overlays, threads, and proposals"},
 		{"GET", "/api/v1/audit/requests", "system", "Recent HTTP and MCP request log ring"},
 		{"GET", "/api/v1/config", "system", "View sanitized SmashMem runtime configuration"},
+		{"PUT", "/api/v1/config", "system", "Save full SmashMem configuration to ~/.smashmem/config.json"},
 		{"PUT", "/api/v1/config/llm", "system", "Update Hybrid LLM OpenAI-compatible provider settings"},
 
 		{"GET", "/api/v1/memories", "memories", "List or SearchFTS Layer-D memories with pre-LIMIT Visible_T filtering"},
