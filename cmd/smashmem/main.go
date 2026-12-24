@@ -16,8 +16,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pi-dal/smashmem/internal/api"
 	"github.com/pi-dal/smashmem/internal/config"
+	"github.com/pi-dal/smashmem/internal/daemon"
 	"github.com/pi-dal/smashmem/internal/importers"
 	"github.com/pi-dal/smashmem/internal/llm"
 	"github.com/pi-dal/smashmem/internal/mcp"
@@ -140,43 +140,14 @@ func runServe(ctx context.Context, cfg config.Config, args []string) {
 	_ = fs.Parse(args)
 	cfg.APIAddr = *addr
 
-	pg, err := runtime.Start(ctx, cfg)
+	inst, err := daemon.Start(ctx, cfg, *watch)
 	if err != nil {
-		fatalf("start postgres: %v", err)
+		fatalf("start smashmemd: %v", err)
 	}
-	defer pg.Stop()
+	defer inst.Close()
 
-	pgVer, _ := pg.Version(ctx)
-	s := store.New(pg.Pool(), cfg.Scope)
-	if err := s.Migrate(ctx); err != nil {
-		fatalf("migrate schema: %v", err)
-	}
-	imp := importers.NewManager(s, cfg.Sources)
-	if *watch {
-		if err := imp.StartWatcher(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "warn: watcher disabled: %v\n", err)
-		}
-		defer imp.StopWatcher()
-	}
-	llmSvc := llm.New(s, cfg.LLM)
-	apiSrv := api.New(cfg, s, imp, llmSvc, pgVer)
-
-	httpServer := &http.Server{
-		Addr:              cfg.APIAddr,
-		Handler:           apiSrv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(shutCtx)
-	}()
-
-	fmt.Fprintf(os.Stderr, "smashmemd listening on http://%s (docs: http://%s/docs, pg: %s)\n", cfg.APIAddr, cfg.APIAddr, pgVer)
-	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		fatalf("http server: %v", err)
-	}
+	fmt.Fprintf(os.Stderr, "smashmemd listening on http://%s (docs: http://%s/docs, pg: %s)\n", inst.Addr, inst.Addr, inst.PGVersion)
+	<-ctx.Done()
 }
 
 func runMCP(ctx context.Context, cfg config.Config) {

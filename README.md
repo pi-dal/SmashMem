@@ -16,16 +16,16 @@ Local Three-Layer Graph Memory Workbench built in **Go + MyGo** on top of [`../S
 ## Quickstart
 
 ```bash
-# Build both binaries (CLI/Daemon/MCP + MyGo Native Desktop App)
+# Build both binaries (Desktop App with embedded engine + standalone CLI/MCP)
 mise run build
 
-# 1. Start smashmemd (auto-manages local PostgreSQL 16 at ~/.smashmem/pgdata, or honors SMASHMEM_DSN)
-./bin/smashmem serve
-
-# 2. Launch native Go + MyGo Desktop App (Main Window + Menu Bar Tray)
+# 1. Just launch SmashMem Desktop — it boots managed PostgreSQL 16 + HTTP API + /docs + /mcp automatically in-process!
 ./bin/smashmem-desktop
 
-# 3. Inspect API in browser or CLI
+# (Optional) Headless-only daemon without GUI:
+./bin/smashmem serve
+
+# 2. Inspect API in browser or CLI while Desktop (or serve) is running
 open http://127.0.0.1:14343/docs
 ./bin/smashmem api routes
 ./bin/smashmem status

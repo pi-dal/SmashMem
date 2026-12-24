@@ -2,13 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
@@ -16,6 +17,7 @@ import (
 	"github.com/oneo-me/onevra/source/components/graph"
 	"github.com/pi-dal/smashmem/internal/api"
 	"github.com/pi-dal/smashmem/internal/config"
+	"github.com/pi-dal/smashmem/internal/daemon"
 	"github.com/pi-dal/smashmem/internal/importers"
 	"github.com/pi-dal/smashmem/internal/store"
 )
@@ -60,11 +62,16 @@ type canvasHitBox struct {
 }
 
 type application struct {
+	cfg    config.Config
 	apiURL string
 	client *http.Client
 	events chan func()
 	notify func()
-	daemon *exec.Cmd
+
+	daemonMu     sync.Mutex
+	embedded     *daemon.Instance
+	embeddedMode bool
+	shuttingDown bool
 
 	// Navigation & history (< > arrows in sidebar, matching Nowledge Mem)
 	page         string
@@ -72,6 +79,7 @@ type application struct {
 	historyIndex int
 	settingsTab  string
 	connectorTab string // "AI Tools" | "MCP" | "API Explorer"
+	inShell      bool   // true when hosted in sidebar.NewShell (LeftHeader owns < >)
 
 	// Floating overlays (Search ⌘K modal + Bottom Jobs status popover)
 	searchOpen    bool
@@ -153,7 +161,9 @@ type application struct {
 }
 
 func newApplication(apiURL string) *application {
+	cfg, _ := config.Load()
 	return &application{
+		cfg:             cfg,
 		apiURL:          strings.TrimRight(apiURL, "/"),
 		client:          &http.Client{Timeout: 30 * time.Second},
 		events:          make(chan func(), 128),
@@ -199,9 +209,62 @@ func (a *application) frame(c *ui.Context) *ui.Theme {
 }
 
 func (a *application) shutdown() {
-	if a.daemon != nil && a.daemon.Process != nil {
-		_ = a.daemon.Process.Kill()
+	a.daemonMu.Lock()
+	if a.shuttingDown {
+		a.daemonMu.Unlock()
+		return
 	}
+	a.shuttingDown = true
+	inst := a.embedded
+	a.embedded = nil
+	a.daemonMu.Unlock()
+	if inst != nil {
+		inst.Close()
+	}
+}
+
+// bootOrAttach attaches to an already-running smashmemd if present; otherwise it boots the entire
+// SmashMem engine (managed PG16 + SMASH store + importers + HTTP/MCP API) IN-PROCESS so launching
+// SmashMem Desktop works standalone with zero separate daemon command.
+func (a *application) bootOrAttach(cfg config.Config) {
+	a.cfg = cfg
+	a.busy = true
+	a.noticeMsg = "Starting local SmashMem engine..."
+	go func() {
+		probe := &http.Client{Timeout: 400 * time.Millisecond}
+		if resp, err := probe.Get(a.apiURL + "/health"); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == 200 {
+				a.post(func() { a.embeddedMode = false; a.noticeMsg = ""; a.refreshAll() })
+				return
+			}
+		}
+
+		inst, err := daemon.Start(context.Background(), cfg, cfg.Sources.WatchEnabled)
+		if err != nil {
+			a.post(func() {
+				a.busy = false
+				a.online = false
+				a.errMsg = "Embedded engine failed to start: " + err.Error()
+			})
+			return
+		}
+		a.daemonMu.Lock()
+		if a.shuttingDown {
+			a.daemonMu.Unlock()
+			inst.Close()
+			return
+		}
+		a.embedded = inst
+		a.daemonMu.Unlock()
+
+		a.post(func() {
+			a.embeddedMode = true
+			a.apiURL = "http://" + inst.Addr
+			a.noticeMsg = ""
+			a.refreshAll()
+		})
+	}()
 }
 
 func (a *application) selectPage(p string) {
@@ -390,29 +453,7 @@ func (a *application) runGlobalSearch() {
 }
 
 func (a *application) startLocalDaemon() {
-	go func() {
-		bin, err := exec.LookPath("smashmem")
-		if err != nil {
-			bin = "./bin/smashmem"
-		}
-		cmd := exec.Command(bin, "serve")
-		if err := cmd.Start(); err != nil {
-			a.post(func() { a.errMsg = "Failed to start smashmem serve: " + err.Error() })
-			return
-		}
-		a.post(func() {
-			a.daemon = cmd
-			a.noticeMsg = "Starting local smashmemd..."
-		})
-		for range 25 {
-			time.Sleep(300 * time.Millisecond)
-			var h map[string]any
-			if a.getJSON("/health", &h) == nil {
-				a.refreshAll()
-				return
-			}
-		}
-	}()
+	a.bootOrAttach(a.cfg)
 }
 
 func (a *application) runImport(source string) {

@@ -50,26 +50,38 @@ func (a *application) view(c *ui.Context) {
 	})
 }
 
+func (a *application) sidebarHistoryArrows(c *ui.Context, p nmemColors) {
+	backCol := p.Tertiary
+	if a.historyIndex > 0 {
+		backCol = p.Muted
+	}
+	fwdCol := p.Tertiary
+	if a.historyIndex < len(a.history)-1 {
+		fwdCol = p.Muted
+	}
+	ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
+		ui.Box(c.Key("hist-back")).Padding(4).Radius(6).Cursor(ui.CursorPointer).OnClick(a.goBack).Children(func() {
+			components.Icon(c, lucide.ChevronLeft()).Size(15, 15).TextColor(backCol)
+		})
+		ui.Box(c.Key("hist-fwd")).Padding(4).Radius(6).Cursor(ui.CursorPointer).OnClick(a.goForward).Children(func() {
+			components.Icon(c, lucide.ChevronRight()).Size(15, 15).TextColor(fwdCol)
+		})
+	})
+}
+
 func (a *application) sidebar(c *ui.Context) {
 	p := nmemPalette(c.Theme().Dark)
-	ui.Column(c).Fill().Padding(14, 12, 12, 12).Gap(2).Children(func() {
-		// Top history navigation row (< >), mirroring Nowledge Mem's top bar
-		ui.Row(c).FillWidth().Padding(2, 4, 10, 4).AlignItems(ui.Center).Justify(ui.End).Gap(10).Children(func() {
-			backCol := p.Tertiary
-			if a.historyIndex > 0 {
-				backCol = p.Muted
-			}
-			fwdCol := p.Tertiary
-			if a.historyIndex < len(a.history)-1 {
-				fwdCol = p.Muted
-			}
-			ui.Box(c).Padding(4).Radius(6).Cursor(ui.CursorPointer).OnClick(a.goBack).Children(func() {
-				components.Icon(c, lucide.ChevronLeft()).Size(15, 15).TextColor(backCol)
+	topPad := float32(14)
+	if a.inShell {
+		topPad = 6
+	}
+	ui.Column(c).Fill().Padding(topPad, 12, 12, 12).Gap(2).Children(func() {
+		// In standalone/headless view, render < > history arrows at top; in macOS Shell, LeftHeader hosts them inline with traffic lights.
+		if !a.inShell {
+			ui.Row(c).FillWidth().Padding(2, 4, 10, 4).AlignItems(ui.Center).Justify(ui.End).Children(func() {
+				a.sidebarHistoryArrows(c, p)
 			})
-			ui.Box(c).Padding(4).Radius(6).Cursor(ui.CursorPointer).OnClick(a.goForward).Children(func() {
-				components.Icon(c, lucide.ChevronRight()).Size(15, 15).TextColor(fwdCol)
-			})
-		})
+		}
 
 		// Search ⌘K row (1:1 Nowledge Mem)
 		ui.Row(c.Key("nav-search")).FillWidth().Padding(7, 10).Radius(8).
@@ -129,16 +141,16 @@ func (a *application) sidebar(c *ui.Context) {
 			ui.Text(c, statusLabel).FontSize(12).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")
 		})
 
-		// Bottom Vault row (1:1 Nowledge Mem "Mem Vault / Local workspace" + sync icon)
+		// Bottom Vault row (1:1 Nowledge Mem "Mem Vault / Local workspace" + bespoke 3-layer icon + sync button)
 		ui.Row(c).FillWidth().Padding(10, 8, 2, 8).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(10).MinWidth(0).Grow(1).Children(func() {
 				ui.Row(c).Size(28, 28).Radius(7).Background(p.Card).Border(0.5, p.Border).
 					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-					components.Icon(c, lucide.Laptop()).Size(14, 14).TextColor(p.Muted)
+					components.Icon(c, smashBrandSVG).Size(15, 15).TextColor(p.Ink)
 				})
 				ui.Column(c).MinWidth(0).Gap(1).Children(func() {
 					ui.Text(c, "SmashMem").FontSize(13).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")
-					sub := "Local workspace"
+					sub := "Embedded engine"
 					if a.status.PostgresVersion != "" {
 						sub = "PostgreSQL " + shortPGVer(a.status.PostgresVersion)
 					}

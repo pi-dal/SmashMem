@@ -5,6 +5,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/oneo-me/onevra/source/icons/lucide"
 	"github.com/oneo-me/onevra/source/shells/sidebar"
 	"github.com/pi-dal/smashmem/internal/config"
 )
@@ -12,9 +13,13 @@ import (
 func main() {
 	cfg, _ := config.Load()
 	a := newApplication(cfg.APIBaseURL())
+	a.inShell = true
 	mygo.App.SetName("SmashMem")
 
 	mygo.App.WhenReady(func() {
+		// Set bespoke 3-layer obsidian Dock icon on macOS.
+		_ = mygo.App.Dock.SetIcon(dockIconPNG())
+
 		shell := sidebar.NewShell(sidebar.ShellOptions{
 			Title:        "SmashMem",
 			Width:        1360,
@@ -26,6 +31,9 @@ func main() {
 			LeftMinWidth: 196,
 			LeftMaxWidth: 260,
 			Theme:        a.frame,
+			LeftHeader: func(c *ui.Context) {
+				a.sidebarHistoryArrows(c, nmemPalette(c.Theme().Dark))
+			},
 			Left: func(c *ui.Context) {
 				ui.Column(c).Fill().Padding(sidebar.HeaderHeight(c), 0, 0, 0).Children(func() { a.sidebar(c) })
 			},
@@ -45,22 +53,69 @@ func main() {
 		a.notify = win.Invalidate
 		win.OnClose(func(*mygo.CloseEvent) { a.shutdown() })
 
-		// Menu bar tray icon
+		// Crisp template Menu Bar tray icon (zero "SM" text; native macOS light/dark tint + SVG menu icons).
 		menu := mygo.NewMenu([]*mygo.MenuItem{
-			{Label: "Open SmashMem", Click: func(*mygo.MenuItem, *mygo.Window) { win.Show() }},
-			{Label: "Sync Agent Sessions (pi/codex/claude/agy)", Click: func(*mygo.MenuItem, *mygo.Window) { a.runImport("all") }},
-			{Label: "Open API Docs (/docs)", Click: func(*mygo.MenuItem, *mygo.Window) { openURL(a.apiURL + "/docs") }},
+			{
+				Label:    "SmashMem · Local Engine",
+				Subtitle: cfg.APIAddr + " (PG 16)",
+				Disabled: true,
+				Icon:     menuIcon(smashBrandSVG),
+			},
 			mygo.Separator(),
-			{Label: "Quit SmashMem", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
+			{
+				Label:       "Open SmashMem",
+				Accelerator: "CmdOrCtrl+O",
+				Icon:        menuIcon(lucide.House()),
+				Click:       func(*mygo.MenuItem, *mygo.Window) { win.Show() },
+			},
+			{
+				Label:       "Quick Search",
+				Accelerator: "CmdOrCtrl+K",
+				Icon:        menuIcon(lucide.Search()),
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					win.Show()
+					a.post(func() {
+						a.searchOpen = true
+						a.runGlobalSearch()
+					})
+				},
+			},
+			{
+				Label: "Three-Layer Graph",
+				Icon:  menuIcon(lucide.GitGraph()),
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					win.Show()
+					a.post(func() { a.selectPage(pageGraph) })
+				},
+			},
+			mygo.Separator(),
+			{
+				Label: "Sync Agent Sessions",
+				Icon:  menuIcon(lucide.Download()),
+				Click: func(*mygo.MenuItem, *mygo.Window) { a.runImport("all") },
+			},
+			{
+				Label: "Open API Docs (/docs)",
+				Icon:  menuIcon(lucide.ExternalLink()),
+				Click: func(*mygo.MenuItem, *mygo.Window) { openURL(a.apiURL + "/docs") },
+			},
+			mygo.Separator(),
+			{
+				Label:       "Quit SmashMem",
+				Accelerator: "CmdOrCtrl+Q",
+				Click:       func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() },
+			},
 		})
 		_, _ = mygo.NewTray(mygo.TrayOptions{
-			ID:      "smashmem-tray",
-			Title:   "SM",
-			ToolTip: "SmashMem Three-Layer Graph Memory",
-			Menu:    menu,
+			ID:             "smashmem-tray",
+			Icon:           trayTemplateIconPNG(),
+			IconIsTemplate: true,
+			ToolTip:        "SmashMem — Three-Layer Graph Memory",
+			Menu:           menu,
 		})
 
-		a.refreshAll()
+		// Boot SmashMem engine directly in-process (or attach if headless smashmemd is already running).
+		a.bootOrAttach(cfg)
 	})
 
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { a.shutdown() })

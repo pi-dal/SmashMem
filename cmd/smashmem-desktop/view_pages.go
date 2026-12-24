@@ -616,8 +616,11 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p nmemColors) {
 			ui.Column(c.Key("conn-"+r.key)).FillWidth().Padding(16, 18).Gap(10).
 				BorderWidth(topBorder, 0, 0, 0).BorderColor(p.Border).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-						components.Icon(c, lucide.Terminal()).Size(15, 15).TextColor(p.Ink)
+					ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
+						ui.Row(c).Size(26, 26).Radius(7).Background(p.PillSelected).Border(0.5, p.Border).
+							AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+							components.Icon(c, connectorIcon(r.key)).Size(15, 15).TextColor(p.Ink)
+						})
 						ui.Text(c, r.name).FontSize(14).FontWeight(500).TextColor(p.Ink)
 						softTag(c, p, "neutral", r.badge)
 						softTag(c, p, "ok", fmt.Sprintf("%d synced", r.count))

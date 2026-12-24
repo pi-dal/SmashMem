@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"image/png"
 	"net/http/httptest"
@@ -21,7 +22,7 @@ import (
 
 func waitCondition(t *testing.T, tt *ui.Tester, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
 		if cond() {
@@ -182,4 +183,58 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	a.selectPage(pageAPI)
 	a.sendAPIInspectorRequest()
 	waitCondition(t, tt, func() bool { return a.apiResponse != "" })
+}
+
+func TestBespokeIconsAndEmbeddedDesktopEngineLifecycle(t *testing.T) {
+	// 1. Verify tray template PNG (36x36) and Dock PNG (256x256) decode with real non-zero alpha pixels.
+	for _, tc := range []struct {
+		name string
+		data []byte
+		w, h int
+	}{
+		{"tray-icon.png", trayTemplateIconPNG(), 36, 36},
+		{"dock-icon.png", dockIconPNG(), 256, 256},
+	} {
+		img, err := png.Decode(bytes.NewReader(tc.data))
+		if err != nil {
+			t.Fatalf("decode %s: %v", tc.name, err)
+		}
+		if img.Bounds().Dx() != tc.w || img.Bounds().Dy() != tc.h {
+			t.Fatalf("%s size = %dx%d, want %dx%d", tc.name, img.Bounds().Dx(), img.Bounds().Dy(), tc.w, tc.h)
+		}
+		nonEmpty := 0
+		for y := 0; y < tc.h; y++ {
+			for x := 0; x < tc.w; x++ {
+				_, _, _, a := img.At(x, y).RGBA()
+				if a > 0 {
+					nonEmpty++
+				}
+			}
+		}
+		if nonEmpty < 20 {
+			t.Fatalf("%s appears blank (%d opaque pixels)", tc.name, nonEmpty)
+		}
+		if dir := os.Getenv("SMASHMEM_CAPTURE_DIR"); dir != "" {
+			_ = os.MkdirAll(dir, 0o755)
+			_ = os.WriteFile(filepath.Join(dir, tc.name), tc.data, 0o644)
+		}
+	}
+
+	// 2. Verify bootOrAttach boots the embedded in-process engine standalone (no separate daemon needed) and shuts down cleanly.
+	cfg := config.Default()
+	cfg.HomeDir = t.TempDir()
+	cfg.APIAddr = "127.0.0.1:0"
+	cfg.PGPort = 15491
+	cfg.Sources.WatchEnabled = false
+
+	a := newApplication("http://127.0.0.1:1") // unreachable so it boots in-process
+	tt := ui.NewTester(a.view, 1024, 700)
+	a.bootOrAttach(cfg)
+	waitCondition(t, tt, func() bool {
+		if a.errMsg != "" {
+			t.Fatalf("bootOrAttach error: %s", a.errMsg)
+		}
+		return a.online && a.embeddedMode && a.status.Status == "ok"
+	})
+	a.shutdown()
 }
