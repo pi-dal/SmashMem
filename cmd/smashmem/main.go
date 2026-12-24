@@ -23,6 +23,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/mcp"
 	"github.com/pi-dal/smashmem/internal/runtime"
 	"github.com/pi-dal/smashmem/internal/store"
+	"github.com/pi-dal/smashmem/internal/tui"
 )
 
 const usageText = `SmashMem CLI — Three-Layer Graph Memory System (M0 / E / D) built on SMASH.
@@ -35,6 +36,7 @@ Global flags:
   --json            Emit raw JSON output
 
 Commands:
+  tui               Launch interactive terminal UI (auto-starts embedded PG16 if daemon offline)
   serve             Run smashmemd (managed PostgreSQL 16 + REST + /openapi.json + /docs + HTTP MCP)
   status            Show daemon health, PostgreSQL version, and 3-layer counts
   doctor            Verify PostgreSQL, daemon reachability, and pi/codex/claude/agy paths
@@ -103,6 +105,14 @@ func main() {
 	defer stop()
 
 	switch cmd {
+	case "tui":
+		override := ""
+		if opts.apiURL != cfg.APIBaseURL() {
+			override = opts.apiURL
+		}
+		if err := tui.Run(ctx, cfg, override); err != nil {
+			fatalf("tui: %v", err)
+		}
 	case "serve":
 		runServe(ctx, cfg, rest)
 	case "mcp":

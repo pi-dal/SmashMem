@@ -17,5 +17,8 @@ go build -o bin/smashmem-desktop ./cmd/smashmem-desktop
 [tasks.serve]
 run = "go run ./cmd/smashmem serve"
 
+[tasks.tui]
+run = "go run ./cmd/smashmem tui"
+
 [tasks.desktop]
 run = "go run ./cmd/smashmem-desktop"

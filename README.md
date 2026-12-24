@@ -22,6 +22,9 @@ mise run build
 # 1. Just launch SmashMem Desktop — it boots managed PostgreSQL 16 + HTTP API + /docs + /mcp automatically in-process!
 ./bin/smashmem-desktop
 
+# Or launch the interactive TUI (also auto-boots embedded engine if Desktop/serve isn't running):
+./bin/smashmem tui
+
 # (Optional) Headless-only daemon without GUI:
 ./bin/smashmem serve
 
