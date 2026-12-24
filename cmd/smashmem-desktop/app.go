@@ -126,6 +126,7 @@ type application struct {
 	memSearch      string
 	memTypeFilter  string
 	memComposer    bool
+	memLinkOpen    bool
 	memTitleInput  string
 	memBodyInput   string
 	memLabelsInput string
@@ -137,6 +138,7 @@ type application struct {
 	threadListSearch string
 	threadMsgSearch  string
 	threadShowTools  bool
+	threadShowProv   bool
 	expandedTools    map[string]bool
 	selectedThread   *store.Thread
 	threadArtifacts  []pgstore.HGArtifact
@@ -152,6 +154,8 @@ type application struct {
 	// API Inspector
 	endpoints    []api.EndpointDoc
 	auditLogs    []store.APIAuditEntry
+	apiSearch    string
+	apiTagFilter string
 	apiPathInput string
 	apiBodyInput string
 	apiMethod    string

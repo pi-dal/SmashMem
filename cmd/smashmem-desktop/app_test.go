@@ -74,7 +74,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	line1 := "[user step=1] Build SmashMem with a three-layer extensible graph and 1:1 Nowledge Mem UI.\n"
 	line2 := "[tool_call step=2] bash {\"cmd\":\"go test -race ./pgstore\"}\n"
 	line3 := "[tool_return step=3] ok github.com/buildsense-ai/pledge-mem/pgstore 1.42s (0 leaks / 34 cells)\n"
-	line4 := "[assistant step=4] Verified REPEATABLE READ closure reproof on PostgreSQL 16. All 34 cross-track leak cells passed with zero partial node leaks, and M0 byte projections are anchored.\n"
+	line4 := "[assistant step=4] ## Closure Verification\n- Verified **REPEATABLE READ** snapshot isolation on `PostgreSQL 16`.\n- All **34 / 34** cross-track gate cells passed with `0 leaks`.\n\n```bash\nPGSTORE_REQUIRE_PG=1 go test -race ./pgstore\n```\n"
 	raw := []byte(line1 + line2 + line3 + line4)
 	_ = s.PG().PutSource(ctx, s.Scope(), "src-pi-demo", raw)
 	off1 := len(line1)
@@ -95,7 +95,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		ID: "art-pi-3", Kind: pgstore.HGToolReturn, Step: 3, Body: "ok github.com/buildsense-ai/pledge-mem/pgstore 1.42s (0 leaks / 34 cells)", ProjectionID: "proj-pi-demo-3",
 	})
 	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-demo", pgstore.HGArtifact{
-		ID: "art-pi-4", Kind: pgstore.HGMessage, Step: 4, Body: "Verified REPEATABLE READ closure reproof on PostgreSQL 16. All 34 cross-track leak cells passed with zero partial node leaks, and M0 byte projections are anchored.", ProjectionID: "proj-pi-demo-4",
+		ID: "art-pi-4", Kind: pgstore.HGMessage, Step: 4, Body: "## Closure Verification\n- Verified **REPEATABLE READ** snapshot isolation on `PostgreSQL 16`.\n- All **34 / 34** cross-track gate cells passed with `0 leaks`.\n\n```bash\nPGSTORE_REQUIRE_PG=1 go test -race ./pgstore\n```", ProjectionID: "proj-pi-demo-4",
 	})
 	_ = s.PG().AppendHyperedge(ctx, s.Scope(), "sess-pi-demo", pgstore.Hyperedge{
 		ID: "he-demo-1", Step: 2, Vis: []string{"art-pi-1"}, Out: []string{"art-pi-2"},

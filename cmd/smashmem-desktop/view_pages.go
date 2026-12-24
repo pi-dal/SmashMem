@@ -12,12 +12,13 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/oneo-me/onevra/source/components"
 	"github.com/oneo-me/onevra/source/icons/lucide"
+	"github.com/pi-dal/smashmem/internal/api"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/llm"
 	"github.com/pi-dal/smashmem/internal/store"
 )
 
-// Home — 1:1 Nowledge Mem calm editorial Working Memory + Pending Proposals review feed.
+// Home — 1:1 Nowledge Mem calm editorial Working Memory (with rich Markdown!) + Pending Proposals.
 func (a *application) viewHome(c *ui.Context, p nmemColors) {
 	components.ScrollView(c, components.ScrollViewOptions{}).Fill().Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(820).Padding(36, 44).Gap(22).Children(func() {
@@ -25,7 +26,7 @@ func (a *application) viewHome(c *ui.Context, p nmemColors) {
 			ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Children(func() {
 				ui.Column(c).Gap(6).Children(func() {
 					serifPageTitle(c, p, "Home")
-					ui.Text(c, fmt.Sprintf("Working Memory · %s · %d memories across %d imported sessions",
+					ui.Text(c, fmt.Sprintf("Working Memory · %s · %d memories across %d sessions",
 						a.wm.DayKey, a.status.Stats.MemoriesD, a.status.Stats.Threads)).FontSize(13.5).TextColor(p.Muted)
 				})
 				ui.Row(c).Gap(8).Children(func() {
@@ -53,17 +54,50 @@ func (a *application) viewHome(c *ui.Context, p nmemColors) {
 				})
 			})
 
-			// Calm Working Memory card
-			nmemCard(c, p).Padding(20, 22).Children(func() {
-				ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "Daily Working Memory").FontSize(14).FontWeight(600).TextColor(p.Ink)
+			// Calm 3-Layer Overview Strip (single 14px card with hairline vertical dividers)
+			ui.Row(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+				type statCell struct {
+					k, v  string
+					color ui.Color
+					page  string
+				}
+				cells := []statCell{
+					{"Layer D · Memories", fmt.Sprintf("%d active", a.status.Stats.MemoriesD), p.LayerD, pageMemories},
+					{"Layer E · Hypergraph", fmt.Sprintf("%d artifacts", a.status.Stats.HGArtifactsE), p.LayerE, pageGraph},
+					{"Layer M0 · Sources", fmt.Sprintf("%d anchored", a.status.Stats.SourcesM0), p.LayerM0, pageThreads},
+				}
+				for i, cell := range cells {
+					cell := cell
+					leftB := float32(0)
+					if i > 0 {
+						leftB = 0.5
+					}
+					ui.Column(c.Key("hm-stat-"+cell.k)).Grow(1).MinWidth(0).Padding(14, 18).Gap(4).
+						BorderWidth(0, 0, 0, leftB).BorderColor(p.Border).Cursor(ui.CursorPointer).
+						OnClick(func() { a.selectPage(cell.page) }).Children(func() {
+						ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+							ui.Box(c).Size(6, 6).Radius(999).Background(cell.color)
+							ui.Text(c, cell.k).FontSize(12).TextColor(p.Muted)
+						})
+						ui.Text(c, cell.v).FontSize(15).FontWeight(600).TextColor(p.Ink)
+					})
+				}
+			})
+
+			// Calm Working Memory Editorial Card (TRUE native Markdown rendering!)
+			ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+				ui.Row(c).FillWidth().Padding(14, 22).BorderWidth(0, 0, 0.5, 0).BorderColor(p.Border).
+					Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "Daily Working Memory").FontSize(13.5).FontWeight(600).TextColor(p.Ink)
 					softTag(c, p, "neutral", a.wm.Source)
 				})
-				if a.wmEditing {
-					components.TextBox(c, &a.wmEditor, components.TextBoxOptions{Multiline: true}).FillWidth().Height(260)
-				} else {
-					ui.Text(c, a.wm.Content).FontSize(13.5).TextColor(p.Ink).Selectable()
-				}
+				ui.Column(c).FillWidth().Padding(18, 22, 22, 22).Children(func() {
+					if a.wmEditing {
+						components.TextBox(c, &a.wmEditor, components.TextBoxOptions{Multiline: true}).FillWidth().Height(260)
+					} else {
+						renderMarkdown(c, p, a.wm.Content)
+					}
+				})
 			})
 
 			// Pending LLM Proposals review cards
@@ -106,15 +140,15 @@ func (a *application) viewHome(c *ui.Context, p nmemColors) {
 	})
 }
 
-// Memories — 1:1 Nowledge Mem editorial list + reading pane (creation drawer collapsed until clicked).
+// Memories — 1:1 Nowledge Mem grouped list + serene Markdown reading pane.
 func (a *application) viewMemories(c *ui.Context, p nmemColors) {
 	ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
 		// Left reading list
 		ui.Column(c).Grow(1).MinWidth(0).FillHeight().MinHeight(0).Padding(28, 32, 16, 32).Gap(16).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Children(func() {
-				ui.Column(c).Gap(4).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Gap(12).Children(func() {
+				ui.Column(c).Gap(4).MinWidth(0).Grow(1).Children(func() {
 					serifPageTitle(c, p, "Memories")
-					ui.Text(c, "Layer-D memories anchored to immutable M0 projections with zero-embedding FTS.").FontSize(13).TextColor(p.Muted)
+					ui.Text(c, "Layer-D memories anchored to immutable M0 byte projections.").FontSize(13).TextColor(p.Muted).SingleLine().Ellipsis("…")
 				})
 				primaryPillBtn(c, p, "+ New Memory", func() { a.memComposer = !a.memComposer })
 			})
@@ -130,7 +164,7 @@ func (a *application) viewMemories(c *ui.Context, p nmemColors) {
 						})
 					}
 				})
-				ui.Row(c).Width(240).Children(func() {
+				ui.Row(c).Width(220).Children(func() {
 					components.TextBox(c, &a.memSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
 						Placeholder("Search memories").Radius(999).OnSubmit(func() { a.refreshCurrentPage() })
 				})
@@ -152,25 +186,29 @@ func (a *application) viewMemories(c *ui.Context, p nmemColors) {
 				})
 			}
 
+			// Single grouped 14px rounded card with 0.5px internal hairline dividers (1:1 AI Models / Connectors craft)
 			components.ScrollView(c, components.ScrollViewOptions{}).Grow(1).FillWidth().MinHeight(0).Children(func() {
-				ui.Column(c).FillWidth().Gap(8).Children(func() {
-					if len(a.memories) == 0 {
-						nmemCard(c, p).Children(func() {
-							ui.Text(c, "No Layer-D memories yet. Click '+ New Memory' or distill an imported session.").FontSize(13).TextColor(p.Muted)
-						})
-						return
-					}
-					for _, m := range a.memories {
+				if len(a.memories) == 0 {
+					nmemCard(c, p).Children(func() {
+						ui.Text(c, "No Layer-D memories yet. Click '+ New Memory' or distill an imported session.").FontSize(13).TextColor(p.Muted)
+					})
+					return
+				}
+				ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+					for idx, m := range a.memories {
 						m := m
 						sel := a.selectedMemory != nil && a.selectedMemory.Doc == m.Doc
-						bg := p.Card
-						bc := p.Border
+						rowBG := ui.RGBA(0, 0, 0, 0)
 						if sel {
-							bg = p.PillSelected
-							bc = p.BorderStrong
+							rowBG = p.PillSelected
 						}
-						ui.Column(c.Key("mem-"+m.Doc)).FillWidth().Padding(14, 16).Gap(6).Radius(12).
-							Background(bg).Border(0.5, bc).Cursor(ui.CursorPointer).OnClick(func() {
+						topB := float32(0)
+						if idx > 0 {
+							topB = 0.5
+						}
+						ui.Column(c.Key("mem-"+m.Doc)).FillWidth().Padding(14, 18).Gap(6).
+							Background(rowBG).BorderWidth(topB, 0, 0, 0).BorderColor(p.Border).
+							Cursor(ui.CursorPointer).OnClick(func() {
 							copyM := m
 							a.selectedMemory = &copyM
 							go func() {
@@ -183,7 +221,7 @@ func (a *application) viewMemories(c *ui.Context, p nmemColors) {
 							}()
 						}).Children(func() {
 							ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(8).Children(func() {
-								ui.Text(c, m.Title).FontSize(14).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1)
+								ui.Text(c, m.Title).FontSize(14).FontWeight(weightIf(sel, 600, 500)).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1)
 								softTag(c, p, "type", m.UnitType)
 								if m.Visible {
 									softTag(c, p, "ok", fmt.Sprintf("rev %d", m.Revision))
@@ -191,7 +229,7 @@ func (a *application) viewMemories(c *ui.Context, p nmemColors) {
 									softTag(c, p, "warn", m.WithheldWhy)
 								}
 							})
-							ui.Text(c, m.Body).FontSize(13).TextColor(p.Muted).SingleLine().Ellipsis("…")
+							ui.Text(c, firstSingleLine(m.Body, 110)).FontSize(12.5).TextColor(p.Muted).SingleLine().Ellipsis("…")
 							if len(m.Labels) > 0 {
 								ui.Row(c).Gap(6).Children(func() {
 									for _, lbl := range m.Labels {
@@ -224,9 +262,10 @@ func (a *application) viewMemories(c *ui.Context, p nmemColors) {
 					})
 					serifSectionTitle(c, p, m.Title)
 					ui.Text(c, m.ID).FontSize(12).TextColor(p.Tertiary).Selectable()
-					ui.Text(c, m.Body).FontSize(13.5).TextColor(p.Ink).Selectable()
 
-					ui.Row(c).Gap(8).Children(func() {
+					renderMarkdown(c, p, m.Body)
+
+					ui.Row(c).Gap(8).Padding(4, 0, 0, 0).Children(func() {
 						primaryPillBtn(c, p, "Trace in Graph", func() {
 							a.selectedNodeID = "D:" + m.Doc
 							a.selectPage(pageGraph)
@@ -238,13 +277,13 @@ func (a *application) viewMemories(c *ui.Context, p nmemColors) {
 								a.post(func() { a.noticeMsg = "Link proposals added to Home" })
 							}()
 						})
+						quietPillBtn(c, p, lucide.Link(), "Link", func() { a.memLinkOpen = !a.memLinkOpen })
 					})
 
-					ui.Column(c).FillWidth().Gap(8).Padding(14, 0, 0, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Children(func() {
-						ui.Text(c, "Add SMASH requires link").FontSize(12).FontWeight(500).TextColor(p.Muted)
+					if a.memLinkOpen {
 						ui.Row(c).FillWidth().Gap(6).Children(func() {
-							components.TextBox(c, &a.memLinkDst, components.TextBoxOptions{}).Placeholder("Target doc ID").Grow(1)
-							quietPillBtn(c, p, nil, "Link", func() {
+							components.TextBox(c, &a.memLinkDst, components.TextBoxOptions{}).Placeholder("Target doc ID (requires)").Grow(1)
+							primaryPillBtn(c, p, "Add", func() {
 								dst := strings.TrimSpace(a.memLinkDst)
 								if dst == "" {
 									return
@@ -252,18 +291,22 @@ func (a *application) viewMemories(c *ui.Context, p nmemColors) {
 								go func() {
 									var updated store.Memory
 									if err := a.postJSON("/api/v1/memories/"+url.PathEscape(m.Doc)+"/links", map[string]any{"kind": "requires", "dst_doc": dst}, &updated); err == nil {
-										a.post(func() { a.selectedMemory = &updated; a.memLinkDst = "" })
+										a.post(func() { a.selectedMemory = &updated; a.memLinkDst = ""; a.memLinkOpen = false })
 										a.refreshCurrentPage()
 									}
 								}()
 							})
 						})
-					})
+					}
 
-					ui.Column(c).FillWidth().Gap(6).Padding(12, 0, 0, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Children(func() {
+					ui.Column(c).FillWidth().Gap(8).Padding(14, 0, 0, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Children(func() {
 						ui.Text(c, fmt.Sprintf("M0 Byte Projections (%d)", len(m.Projections))).FontSize(12).FontWeight(500).TextColor(p.Muted)
 						for _, pid := range m.Projections {
-							ui.Text(c, pid).FontSize(12).TextColor(p.Ink).Selectable()
+							ui.Row(c).Padding(6, 10).Radius(8).Background(p.Card).Border(0.5, p.Border).
+								AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+								ui.Text(c, pid).Font("SF Mono").FontSize(11.5).TextColor(p.Ink).Selectable()
+								softTag(c, p, "neutral", "M0")
+							})
 						}
 					})
 					if len(a.memHistory) > 0 {
@@ -399,26 +442,35 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 					})
 				})
 
-				// Conversation filter bar: in-thread search + Show/Hide tools pill
+				// Conversation filter bar: in-thread search + Tools toggle + optional Provenance toggle
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
-					ui.Row(c).Width(260).Children(func() {
+					ui.Row(c).Width(250).Children(func() {
 						components.TextBox(c, &a.threadMsgSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
-							Placeholder("Filter messages in thread...").Radius(999)
+							Placeholder("Search in conversation...").Radius(999)
 					})
-					toolLbl := "Tools hidden"
-					if a.threadShowTools {
-						toolLbl = fmt.Sprintf("Tools shown (%d)", toolCount)
-					}
-					quietPillBtn(c, p, lucide.Terminal(), toolLbl, func() {
-						a.threadShowTools = !a.threadShowTools
+					ui.Row(c).Gap(6).Children(func() {
+						provLbl := "Anchors"
+						if a.threadShowProv {
+							provLbl = "Anchors on"
+						}
+						quietPillBtn(c, p, lucide.Shield(), provLbl, func() {
+							a.threadShowProv = !a.threadShowProv
+						})
+						toolLbl := "Tools hidden"
+						if a.threadShowTools {
+							toolLbl = fmt.Sprintf("Tools (%d)", toolCount)
+						}
+						quietPillBtn(c, p, lucide.Terminal(), toolLbl, func() {
+							a.threadShowTools = !a.threadShowTools
+						})
 					})
 				})
 			})
 
-			// Scrollable Conversation Transcript (1:1 Nowledge Mem message bubbles + collapsible tool pills)
+			// Scrollable Conversation Transcript (1:1 Nowledge Mem chat bubbles + Markdown Assistant + clean tool pills)
 			qMsg := strings.ToLower(strings.TrimSpace(a.threadMsgSearch))
 			components.ScrollView(c, components.ScrollViewOptions{}).Grow(1).FillWidth().MinHeight(0).Children(func() {
-				ui.Column(c).FillWidth().MaxWidth(820).Padding(20, 34, 32, 34).Gap(14).Children(func() {
+				ui.Column(c).FillWidth().MaxWidth(800).Padding(22, 34, 36, 34).Gap(16).Children(func() {
 					if len(a.threadSteps) == 0 {
 						ui.Text(c, "Loading conversation turns...").FontSize(13).TextColor(p.Muted)
 						return
@@ -432,8 +484,8 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 						if qMsg != "" && !strings.Contains(strings.ToLower(st.Body+" "+st.ToolName+" "+st.Role), qMsg) {
 							continue
 						}
-						anchorMeta := fmt.Sprintf("#%d", st.Step)
-						if st.ByteEnd > st.ByteStart {
+						anchorMeta := ""
+						if a.threadShowProv && st.ByteEnd > st.ByteStart {
 							anchorMeta = fmt.Sprintf("#%d · %d..%dB", st.Step, st.ByteStart, st.ByteEnd)
 							if st.Digest != "" {
 								anchorMeta += " · " + st.Digest
@@ -442,70 +494,72 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 
 						switch st.Role {
 						case "user":
-							// User message: Nowledge Mem tinted conversation bubble
-							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(14, 18).Gap(6).Radius(14).
-								Background(p.UserBubble).Border(0.5, p.Border).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-										ui.Box(c).Size(6, 6).Radius(999).Background(p.Ok)
-										ui.Text(c, "You").FontSize(12).FontWeight(600).TextColor(p.Ink)
-									})
-									ui.Text(c, anchorMeta).FontSize(11).TextColor(p.Tertiary)
+							// User message: right-aligned soft Nowledge Mem chat bubble (20px radius, max 78% width)
+							ui.Row(c.Key("step-"+st.ID)).FillWidth().Justify(ui.End).Children(func() {
+								ui.Column(c).MaxWidth(600).Padding(12, 18).Gap(6).Radius(18).
+									Background(p.UserBubble).Border(0.5, p.Border).Children(func() {
+									ui.Text(c, st.Body).FontSize(13.5).TextColor(p.Ink).Selectable()
+									if anchorMeta != "" {
+										ui.Text(c, anchorMeta).Font("SF Mono").FontSize(11).TextColor(p.Tertiary)
+									}
 								})
-								ui.Text(c, st.Body).FontSize(13.5).TextColor(p.Ink).Selectable()
 							})
 
 						case "tool_call", "tool_return":
-							// Compact collapsible tool execution row (prevents tool noise from drowning dialogue)
+							// Human-formatted collapsible tool strip (no ugly raw JSON in collapsed preview!)
 							expanded := a.expandedTools[st.ID]
-							roleLabel := "Tool Call"
-							dotColor := p.LayerE
-							if st.Role == "tool_return" {
-								roleLabel = "Tool Output"
-								dotColor = p.LayerM0
-							}
-							if st.ToolName != "" {
+							roleLabel := "Tool Output"
+							dotColor := p.LayerM0
+							summary := firstSingleLine(st.Body, 86)
+							if st.Role == "tool_call" {
+								dotColor = p.LayerE
 								roleLabel = st.ToolName
+								if roleLabel == "" {
+									roleLabel = "Tool"
+								}
+								summary = formatToolSummary(st.ToolName, st.Body)
 							}
-							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(9, 13).Gap(6).Radius(10).
+							chev := lucide.ChevronRight()
+							if expanded {
+								chev = lucide.ChevronDown()
+							}
+							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(8, 12).Gap(6).Radius(10).
 								Background(p.ToolSurface).Border(0.5, p.Border).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
 									Cursor(ui.CursorPointer).OnClick(func() {
 									a.expandedTools[st.ID] = !a.expandedTools[st.ID]
 								}).Children(func() {
 									ui.Row(c).AlignItems(ui.Center).Gap(7).MinWidth(0).Grow(1).Children(func() {
+										components.Icon(c, chev).Size(13, 13).TextColor(p.Tertiary)
 										ui.Box(c).Size(6, 6).Radius(999).Background(dotColor).Shrink(0)
-										ui.Text(c, roleLabel).FontSize(12).FontWeight(600).TextColor(p.Ink).Shrink(0)
+										ui.Text(c, roleLabel).Font("SF Mono").FontSize(12).FontWeight(600).TextColor(p.Ink).Shrink(0)
 										if !expanded {
-											ui.Text(c, firstSingleLine(st.Body, 84)).FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").Grow(1)
+											ui.Text(c, summary).Font("SF Mono").FontSize(11.5).TextColor(p.Muted).SingleLine().Ellipsis("…").Grow(1)
 										}
 									})
-									ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
-										ui.Text(c, anchorMeta).FontSize(11).TextColor(p.Tertiary)
-										toggleTxt := "Expand"
-										if expanded {
-											toggleTxt = "Hide"
-										}
-										ui.Text(c, toggleTxt).FontSize(11.5).FontWeight(500).TextColor(p.Muted)
-									})
+									if anchorMeta != "" {
+										ui.Text(c, anchorMeta).Font("SF Mono").FontSize(11).TextColor(p.Tertiary).Shrink(0)
+									}
 								})
 								if expanded {
-									ui.Text(c, st.Body).FontSize(12).TextColor(p.Muted).Selectable().
-										Padding(6, 0, 2, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border)
+									ui.Text(c, st.Body).Font("SF Mono").FontSize(12).TextColor(p.Muted).Selectable().
+										Padding(8, 2, 2, 20).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border)
 								}
 							})
 
 						default:
-							// Assistant message: serene editorial reading block (no heavy card chrome)
-							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(6, 4, 10, 4).Gap(6).Children(func() {
+							// Assistant message: serene Nowledge Mem editorial Markdown prose
+							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(4, 2, 10, 2).Gap(8).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 									ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
 										components.Icon(c, connectorIcon(t.SourceKind)).Size(13, 13).TextColor(p.Muted)
-										ui.Text(c, "Assistant").FontSize(12).FontWeight(600).TextColor(p.Muted)
+										ui.Text(c, "Assistant").FontSize(12).FontWeight(500).TextColor(p.Muted)
 									})
-									ui.Text(c, anchorMeta).FontSize(11).TextColor(p.Tertiary)
+									if anchorMeta != "" {
+										ui.Text(c, anchorMeta).Font("SF Mono").FontSize(11).TextColor(p.Tertiary)
+									}
 								})
-								ui.Text(c, st.Body).FontSize(13.5).TextColor(p.Ink).Selectable()
+								renderMarkdown(c, p, st.Body)
 							})
 						}
 					}
@@ -553,22 +607,73 @@ func firstSingleLine(s string, maxRunes int) string {
 	return string(rs[:maxRunes-1]) + "…"
 }
 
-// Write Guard — calm editorial SMASH pledge-guard & W↑ tester.
+// Write Guard — calm editorial SMASH pledge-guard & W↑ posture + labelled verifier.
 func (a *application) viewGuard(c *ui.Context, p nmemColors) {
 	components.ScrollView(c, components.ScrollViewOptions{}).Fill().Children(func() {
-		ui.Column(c).FillWidth().MaxWidth(780).Padding(36, 44).Gap(20).Children(func() {
+		ui.Column(c).FillWidth().MaxWidth(800).Padding(36, 44).Gap(22).Children(func() {
 			ui.Column(c).Gap(6).Children(func() {
 				serifPageTitle(c, p, "Write Guard")
-				ui.Text(c, "Deterministic tool-boundary check (pledge-guard) blocking mutating calls backed by drifted or withdrawn closures W*.").FontSize(13.5).TextColor(p.Muted)
+				ui.Text(c, "Deterministic tool-boundary verifier (pledge-guard) blocking mutating calls backed by drifted closures W*.").FontSize(13.5).TextColor(p.Muted)
 			})
 
-			nmemCard(c, p).Padding(20, 22).Gap(14).Children(func() {
-				ui.Row(c).FillWidth().Gap(10).Children(func() {
-					components.TextBox(c, &a.guardToolInput, components.TextBoxOptions{}).Placeholder("Tool (e.g. restore_snapshot)").Grow(1)
-					components.TextBox(c, &a.guardArgInput, components.TextBoxOptions{}).Placeholder("Args (cluster=db1)").Grow(1)
-					components.TextBox(c, &a.guardIdentInput, components.TextBoxOptions{}).Placeholder("Ident args").Width(140)
+			// Live SMASH Guard Posture Strip
+			withheldCount := a.status.Stats.MemoriesD - a.status.Stats.ClosureVisibleD
+			if withheldCount < 0 {
+				withheldCount = 0
+			}
+			ui.Row(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+				ui.Column(c).Grow(1).Padding(14, 18).Gap(4).Children(func() {
+					ui.Text(c, "Active Layer-D Records").FontSize(12).TextColor(p.Muted)
+					ui.Text(c, fmt.Sprintf("%d verified", a.status.Stats.ClosureVisibleD)).FontSize(15).FontWeight(600).TextColor(p.Ink)
 				})
-				ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+				ui.Column(c).Grow(1).Padding(14, 18).Gap(4).BorderWidth(0, 0, 0, 0.5).BorderColor(p.Border).Children(func() {
+					ui.Text(c, "Withheld in W*").FontSize(12).TextColor(p.Muted)
+					col := p.Ok
+					if withheldCount > 0 {
+						col = p.Warn
+					}
+					ui.Text(c, fmt.Sprintf("%d isolated", withheldCount)).FontSize(15).FontWeight(600).TextColor(col)
+				})
+				ui.Column(c).Grow(1).Padding(14, 18).Gap(4).BorderWidth(0, 0, 0, 0.5).BorderColor(p.Border).Children(func() {
+					ui.Text(c, "Guard Scope").FontSize(12).TextColor(p.Muted)
+					ui.Text(c, "Task (W* fail-closed)").FontSize(15).FontWeight(600).TextColor(p.Ink)
+				})
+			})
+
+			// Labelled Tool-Call Evaluator Card
+			nmemCard(c, p).Padding(22, 24).Gap(14).Children(func() {
+				ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "Simulate Mutating Tool Call").FontSize(14).FontWeight(600).TextColor(p.Ink)
+					ui.Row(c).Gap(6).Children(func() {
+						quietPillBtn(c, p, nil, "restore_snapshot db1", func() {
+							a.guardToolInput = "restore_snapshot"
+							a.guardArgInput = "cluster=db1"
+							a.guardIdentInput = "cluster"
+							a.runGuardCheckAction()
+						})
+						quietPillBtn(c, p, nil, "deploy_service prod", func() {
+							a.guardToolInput = "deploy_service"
+							a.guardArgInput = "env=prod"
+							a.guardIdentInput = "env"
+							a.runGuardCheckAction()
+						})
+					})
+				})
+				ui.Row(c).FillWidth().Gap(12).Children(func() {
+					ui.Column(c).Grow(1).Gap(5).Children(func() {
+						ui.Text(c, "Tool name").FontSize(12).FontWeight(500).TextColor(p.Muted)
+						components.TextBox(c, &a.guardToolInput, components.TextBoxOptions{}).Placeholder("restore_snapshot").FillWidth()
+					})
+					ui.Column(c).Grow(1).Gap(5).Children(func() {
+						ui.Text(c, "Arguments (k=v)").FontSize(12).FontWeight(500).TextColor(p.Muted)
+						components.TextBox(c, &a.guardArgInput, components.TextBoxOptions{}).Placeholder("cluster=db1").FillWidth()
+					})
+					ui.Column(c).Width(160).Gap(5).Children(func() {
+						ui.Text(c, "Identity keys").FontSize(12).FontWeight(500).TextColor(p.Muted)
+						components.TextBox(c, &a.guardIdentInput, components.TextBoxOptions{}).Placeholder("cluster").FillWidth()
+					})
+				})
+				ui.Row(c).FillWidth().Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {
 					primaryPillBtn(c, p, "Evaluate Write Guard", a.runGuardCheckAction)
 				})
 			})
@@ -587,10 +692,10 @@ func (a *application) viewGuard(c *ui.Context, p nmemColors) {
 					})
 					for _, blk := range res.Blocks {
 						ui.Text(c, fmt.Sprintf("Call #%d blocked by triggers: %s", blk.Call, strings.Join(blk.Triggers, ", "))).
-							FontSize(12.5).TextColor(p.Danger).Selectable()
+							Font("SF Mono").FontSize(12).TextColor(p.Danger).Selectable()
 					}
 					for _, wid := range res.Withheld {
-						ui.Text(c, "Withheld in W*: "+wid).FontSize(12.5).TextColor(p.Warn)
+						ui.Text(c, "Withheld in W*: "+wid).Font("SF Mono").FontSize(12).TextColor(p.Warn)
 					}
 				})
 			}
@@ -598,28 +703,61 @@ func (a *application) viewGuard(c *ui.Context, p nmemColors) {
 	})
 }
 
-// API & MCP Inspector — calm monochrome OpenAPI 3.1 + Live Audit + Try-It.
+// API & MCP Inspector — calm monochrome grouped route list + Try-It + Live Audit.
 func (a *application) viewAPIInspector(c *ui.Context, p nmemColors) {
 	ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-		ui.Column(c).Width(410).FillHeight().MinHeight(0).Padding(28, 22, 16, 26).Gap(14).BorderWidth(0, 0.5, 0, 0).BorderColor(p.Border).Children(func() {
+		// Left grouped OpenAPI 3.1 route directory (matching AI Models & Connectors card craft)
+		ui.Column(c).Width(410).FillHeight().MinHeight(0).Padding(24, 20, 16, 24).Gap(12).
+			Background(p.Sidebar.Alpha(0.5)).BorderWidth(0, 0.5, 0, 0).BorderColor(p.Border).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Children(func() {
 				serifPageTitle(c, p, "API & MCP")
 				quietPillBtn(c, p, lucide.ExternalLink(), "View Docs", func() { openURL(a.apiURL + "/docs") })
 			})
-			ui.Text(c, fmt.Sprintf("OpenAPI 3.1 (%d endpoints) · Streamable HTTP /mcp", len(a.endpoints))).FontSize(12.5).TextColor(p.Muted)
+
+			components.TextBox(c, &a.apiSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
+				Placeholder(fmt.Sprintf("Search %d endpoints...", len(a.endpoints))).Radius(999).FillWidth()
+
+			ui.Row(c).FillWidth().Gap(2).Children(func() {
+				for _, tag := range []struct{ k, lbl string }{{"", "All"}, {"memories", "Memories"}, {"threads", "Threads"}, {"three-layer-graph", "Graph"}, {"llm", "LLM"}} {
+					tag := tag
+					pillTab(c, p, tag.lbl, a.apiTagFilter == tag.k, func() { a.apiTagFilter = tag.k })
+				}
+			})
+
+			qAPI := strings.ToLower(strings.TrimSpace(a.apiSearch))
+			var filtered []api.EndpointDoc
+			for _, ep := range a.endpoints {
+				if a.apiTagFilter != "" && ep.Tag != a.apiTagFilter {
+					continue
+				}
+				if qAPI != "" && !strings.Contains(strings.ToLower(ep.Method+" "+ep.Path+" "+ep.Summary), qAPI) {
+					continue
+				}
+				filtered = append(filtered, ep)
+			}
 
 			components.ScrollView(c, components.ScrollViewOptions{}).Grow(1).FillWidth().MinHeight(0).Children(func() {
-				ui.Column(c).FillWidth().Gap(5).Children(func() {
-					for _, ep := range a.endpoints {
+				ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+					for idx, ep := range filtered {
 						ep := ep
-						ui.Column(c.Key(ep.Method+"-"+ep.Path)).FillWidth().Padding(9, 12).Gap(3).Radius(8).
-							Background(p.Card).Border(0.5, p.Border).Cursor(ui.CursorPointer).OnClick(func() {
+						active := a.apiMethod == ep.Method && a.apiPathInput == ep.Path
+						rowBG := ui.RGBA(0, 0, 0, 0)
+						if active {
+							rowBG = p.PillSelected
+						}
+						topB := float32(0)
+						if idx > 0 {
+							topB = 0.5
+						}
+						ui.Column(c.Key(ep.Method+"-"+ep.Path)).FillWidth().Padding(10, 14).Gap(3).
+							Background(rowBG).BorderWidth(topB, 0, 0, 0).BorderColor(p.Border).
+							Cursor(ui.CursorPointer).OnClick(func() {
 							a.apiMethod = ep.Method
 							a.apiPathInput = ep.Path
 						}).Children(func() {
 							ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
 								softTag(c, p, methodTagKind(ep.Method), ep.Method)
-								ui.Text(c, ep.Path).FontSize(12.5).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")
+								ui.Text(c, ep.Path).Font("SF Mono").FontSize(12).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")
 							})
 							ui.Text(c, ep.Summary).FontSize(11.5).TextColor(p.Muted).SingleLine().Ellipsis("…")
 						})
@@ -628,40 +766,57 @@ func (a *application) viewAPIInspector(c *ui.Context, p nmemColors) {
 			})
 		})
 
-		ui.Column(c).Grow(1).MinWidth(0).FillHeight().MinHeight(0).Padding(28, 32, 16, 32).Gap(16).Children(func() {
-			nmemCard(c, p).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-					for _, m := range []string{"GET", "POST", "PUT", "DELETE"} {
-						m := m
-						pillTab(c, p, m, a.apiMethod == m, func() { a.apiMethod = m })
-					}
-					components.TextBox(c, &a.apiPathInput, components.TextBoxOptions{}).Placeholder("/status").Grow(1)
-					primaryPillBtn(c, p, "Send", a.sendAPIInspectorRequest)
+		// Right Interactive Runner + Live Audit Log
+		components.ScrollView(c, components.ScrollViewOptions{}).Grow(1).FillHeight().MinWidth(0).Children(func() {
+			ui.Column(c).FillWidth().Padding(28, 32).Gap(16).Children(func() {
+				nmemCard(c, p).Padding(18, 20).Gap(12).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+						for _, m := range []string{"GET", "POST", "PUT", "DELETE"} {
+							m := m
+							pillTab(c, p, m, a.apiMethod == m, func() { a.apiMethod = m })
+						}
+						components.TextBox(c, &a.apiPathInput, components.TextBoxOptions{}).Placeholder("/status").Grow(1)
+						primaryPillBtn(c, p, "Send", a.sendAPIInspectorRequest)
+					})
+					components.TextBox(c, &a.apiBodyInput, components.TextBoxOptions{}).Placeholder("Optional JSON body for POST/PUT").FillWidth()
 				})
-				components.TextBox(c, &a.apiBodyInput, components.TextBoxOptions{}).Placeholder("Optional JSON body").FillWidth()
-			})
 
-			if a.apiResponse != "" {
-				nmemCard(c, p).Children(func() {
-					ui.Text(c, "Response").FontSize(12).FontWeight(500).TextColor(p.Muted)
-					ui.Text(c, a.apiResponse).FontSize(12).TextColor(p.Ink).Selectable()
-				})
-			}
-
-			nmemCard(c, p).Children(func() {
-				ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, fmt.Sprintf("Recent HTTP & MCP Requests (%d)", len(a.auditLogs))).FontSize(13.5).FontWeight(600).TextColor(p.Ink)
-					quietPillBtn(c, p, lucide.RefreshCw(), "Refresh", a.refreshCurrentPage)
-				})
-				for i, entry := range a.auditLogs {
-					if i >= 10 {
-						break
-					}
-					ui.Row(c.Key(fmt.Sprintf("aud-%d", entry.ID))).FillWidth().Padding(4, 0).Justify(ui.SpaceBetween).Children(func() {
-						ui.Text(c, fmt.Sprintf("[%s] %s %s", entry.Transport, entry.Method, entry.Path)).FontSize(12.5).TextColor(p.Ink)
-						ui.Text(c, fmt.Sprintf("%d · %.1f ms", entry.StatusCode, entry.DurationMs)).FontSize(12).TextColor(p.Tertiary)
+				if a.apiResponse != "" {
+					ui.Column(c).FillWidth().Padding(14, 16).Gap(6).Radius(12).
+						Background(p.ToolSurface).Border(0.5, p.Border).Children(func() {
+						ui.Text(c, "Response").FontSize(12).FontWeight(500).TextColor(p.Muted)
+						ui.Text(c, a.apiResponse).Font("SF Mono").FontSize(12).TextColor(p.Ink).Selectable()
 					})
 				}
+
+				ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+					ui.Row(c).FillWidth().Padding(14, 18).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, fmt.Sprintf("Live HTTP & MCP Request Audit (%d)", len(a.auditLogs))).FontSize(13.5).FontWeight(600).TextColor(p.Ink)
+						quietPillBtn(c, p, lucide.RefreshCw(), "Refresh", a.refreshCurrentPage)
+					})
+					for i, entry := range a.auditLogs {
+						if i >= 12 {
+							break
+						}
+						stKind := "ok"
+						if entry.StatusCode >= 400 {
+							stKind = "danger"
+						}
+						ui.Row(c.Key(fmt.Sprintf("aud-%d", entry.ID))).FillWidth().Padding(9, 18).
+							BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).
+							AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+							ui.Row(c).AlignItems(ui.Center).Gap(8).MinWidth(0).Grow(1).Children(func() {
+								softTag(c, p, "neutral", strings.ToUpper(entry.Transport))
+								softTag(c, p, methodTagKind(entry.Method), entry.Method)
+								ui.Text(c, entry.Path).Font("SF Mono").FontSize(12).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1)
+							})
+							ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
+								softTag(c, p, stKind, fmt.Sprintf("%d", entry.StatusCode))
+								ui.Text(c, fmt.Sprintf("%.1f ms", entry.DurationMs)).Font("SF Mono").FontSize(11.5).TextColor(p.Tertiary)
+							})
+						})
+					}
+				})
 			})
 		})
 	})

@@ -195,12 +195,9 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 		if li > 0 {
 			paint.Line(r.X+padX, ly, r.X+r.W-padX, ly, 0.5, p.Border)
 		}
-		// Quiet layer caption
-		paint.Text(r.X+padX, ly+12, ls.title, 10.5, ls.color.Alpha(0.85))
 
 		nCount := len(ls.nodes)
 		if nCount == 0 {
-			paint.Text(r.X+padX, ly+laneH*0.52, "No nodes in this layer", 12, p.Tertiary)
 			continue
 		}
 		visibleN := min(nCount, 5)
@@ -282,13 +279,13 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 			if dySpan < 0 {
 				dySpan = -dySpan
 			}
-			// Multi-lane skip edges (e.g. OVERLAY -> D) sweep gently along the outer margin instead of cutting through middle cards
+			// Multi-lane skip edges (e.g. OVERLAY -> D) sweep cleanly outside node cards along the outer edge
 			if dySpan > laneH*1.5 {
-				bowX := r.X + padX + 12
+				bowX := r.X + 8
 				if sx+dx > r.X*2+r.W {
-					bowX = r.X + r.W - padX - 12
+					bowX = r.X + r.W - 8
 				}
-				path.CubeTo(bowX, sy+(dy-sy)*0.28, bowX, sy+(dy-sy)*0.72, dx, dy)
+				path.CubeTo(bowX, sy+(dy-sy)*0.25, bowX, sy+(dy-sy)*0.75, dx, dy)
 			} else {
 				midY := (sy + dy) * 0.5
 				path.CubeTo(sx, midY, dx, midY, dx, dy)
@@ -300,7 +297,18 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 		paint.StrokePath(&path, width, edgeCol)
 	}
 
-	// 2. Draw crisp rounded Node cards on top of edges
+	// 2. Paint lane captions on top of edges with clean canvas backing so curves never cross text
+	for li, ls := range lanes {
+		ly := r.Y + padY + float32(li)*laneH
+		pillW := float32(len(ls.title))*6.6 + 12
+		paint.Fill(ui.Rect{X: r.X + padX - 4, Y: ly + 8, W: pillW, H: 18}, p.GraphCanvas.Alpha(0.92), 4)
+		paint.Text(r.X+padX, ly+11, ls.title, 10.5, ls.color.Alpha(0.88))
+		if len(ls.nodes) == 0 {
+			paint.Text(r.X+padX, ly+laneH*0.52, "No nodes in this layer", 12, p.Tertiary)
+		}
+	}
+
+	// 3. Draw crisp rounded Node cards on top of edges
 	for _, ls := range lanes {
 		for _, n := range ls.nodes {
 			rect, ok := nodeRects[n.ID]
