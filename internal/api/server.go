@@ -1,0 +1,575 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pi-dal/smashmem/internal/config"
+	"github.com/pi-dal/smashmem/internal/importers"
+	"github.com/pi-dal/smashmem/internal/llm"
+	"github.com/pi-dal/smashmem/internal/mcp"
+	"github.com/pi-dal/smashmem/internal/store"
+)
+
+// Server serves SmashMem's REST API, OpenAPI 3.1 spec, /docs Explorer, and Streamable HTTP MCP.
+type Server struct {
+	cfg       config.Config
+	store     *store.Store
+	importers *importers.Manager
+	llm       *llm.Service
+	mcp       *mcp.Server
+	pgVersion string
+	mux       *http.ServeMux
+}
+
+func New(cfg config.Config, s *store.Store, imp *importers.Manager, l *llm.Service, pgVersion string) *Server {
+	srv := &Server{
+		cfg:       cfg,
+		store:     s,
+		importers: imp,
+		llm:       l,
+		mcp:       mcp.New(s, imp, l),
+		pgVersion: pgVersion,
+		mux:       http.NewServeMux(),
+	}
+	srv.routes()
+	return srv
+}
+
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: 200}
+		s.mux.ServeHTTP(rec, r)
+		// Avoid self-auditing the audit polling endpoint itself.
+		if r.URL.Path != "/api/v1/audit/requests" && r.URL.Path != "/health" {
+			s.store.RecordAudit(context.Background(), store.APIAuditEntry{
+				Transport:  "http",
+				Method:     r.Method,
+				Path:       r.URL.Path,
+				StatusCode: rec.status,
+				DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+			})
+		}
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (s *Server) routes() {
+	// System & Inspectable API
+	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"status": "ok", "service": "smashmemd", "version": "0.1.0"})
+	})
+	s.mux.HandleFunc("GET /status", s.handleStatus)
+	s.mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, OpenAPISpec(s.cfg.APIBaseURL()))
+	})
+	s.mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, docsHTML)
+	})
+	s.mux.HandleFunc("GET /api/v1/endpoints", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"endpoints": RegisteredEndpoints()})
+	})
+	s.mux.HandleFunc("GET /api/v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		st, err := s.store.Stats(r.Context())
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, st)
+	})
+	s.mux.HandleFunc("GET /api/v1/audit/requests", func(w http.ResponseWriter, r *http.Request) {
+		lim := queryInt(r, "limit", 60)
+		items, err := s.store.ListAudit(r.Context(), lim)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"requests": items})
+	})
+	s.mux.HandleFunc("GET /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
+		safe := s.cfg
+		if safe.LLM.APIKey != "" {
+			safe.LLM.APIKey = "********"
+		}
+		writeJSON(w, 200, safe)
+	})
+	s.mux.HandleFunc("PUT /api/v1/config/llm", s.handleUpdateLLMConfig)
+
+	// Memories (Layer D)
+	s.mux.HandleFunc("GET /api/v1/memories", s.handleListMemories)
+	s.mux.HandleFunc("POST /api/v1/memories", s.handleAddMemory)
+	s.mux.HandleFunc("GET /api/v1/memories/{doc}", s.handleGetMemory)
+	s.mux.HandleFunc("GET /api/v1/memories/{doc}/history", s.handleMemoryHistory)
+	s.mux.HandleFunc("POST /api/v1/memories/{doc}/links", s.handleLinkMemory)
+	s.mux.HandleFunc("DELETE /api/v1/memories/{doc}", s.handleWithdrawMemory)
+
+	// Threads & Session Importers (M0 + E)
+	s.mux.HandleFunc("GET /api/v1/threads", s.handleListThreads)
+	s.mux.HandleFunc("GET /api/v1/threads/{id}", s.handleGetThread)
+	s.mux.HandleFunc("POST /api/v1/import", s.handleImport)
+	s.mux.HandleFunc("GET /api/v1/adapters", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"adapters": s.store.ListAdapterInfo(), "watching": s.importers.IsWatching()})
+	})
+
+	// Three-Layer Extensible Graph
+	s.mux.HandleFunc("GET /api/v1/graph/layers", s.handleThreeLayerGraph)
+	s.mux.HandleFunc("POST /api/v1/graph/closure", s.handleClosure)
+	s.mux.HandleFunc("GET /api/v1/graph/overlays", func(w http.ResponseWriter, r *http.Request) {
+		ovs, err := s.store.ListOverlays(r.Context())
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"overlays": ovs})
+	})
+	s.mux.HandleFunc("POST /api/v1/graph/overlays", s.handleUpsertOverlay)
+	s.mux.HandleFunc("POST /api/v1/graph/overlays/{overlay_id}/nodes", s.handleUpsertOverlayNode)
+	s.mux.HandleFunc("GET /api/v1/graph/edge-types", func(w http.ResponseWriter, r *http.Request) {
+		ets, err := s.store.ListEdgeTypes(r.Context())
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"edge_types": ets})
+	})
+	s.mux.HandleFunc("POST /api/v1/graph/edge-types", s.handleUpsertEdgeType)
+	s.mux.HandleFunc("POST /api/v1/graph/ext-links", s.handleAddExtLink)
+	s.mux.HandleFunc("GET /api/v1/graph/analyzers", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"analyzers": s.store.ListAnalyzers()})
+	})
+	s.mux.HandleFunc("POST /api/v1/graph/analyzers/{name}/run", s.handleRunAnalyzer)
+
+	// Write Guard (pledge-guard)
+	s.mux.HandleFunc("POST /api/v1/guard/check", s.handleGuardCheck)
+
+	// Working Memory
+	s.mux.HandleFunc("GET /api/v1/working-memory", s.handleGetWM)
+	s.mux.HandleFunc("PUT /api/v1/working-memory", s.handlePutWM)
+	s.mux.HandleFunc("POST /api/v1/working-memory/refresh", s.handleRefreshWM)
+
+	// Hybrid LLM Jobs & Proposals
+	s.mux.HandleFunc("GET /api/v1/jobs", func(w http.ResponseWriter, r *http.Request) {
+		jobs, err := s.store.ListJobs(r.Context(), queryInt(r, "limit", 30))
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"jobs": jobs})
+	})
+	s.mux.HandleFunc("GET /api/v1/proposals", func(w http.ResponseWriter, r *http.Request) {
+		props, err := s.store.ListProposals(r.Context(), r.URL.Query().Get("status"), queryInt(r, "limit", 50))
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"proposals": props})
+	})
+	s.mux.HandleFunc("POST /api/v1/proposals/{id}/resolve", s.handleResolveProposal)
+	s.mux.HandleFunc("POST /api/v1/llm/distill/{thread_id}", s.handleDistillThread)
+	s.mux.HandleFunc("POST /api/v1/llm/suggest-links/{doc}", s.handleSuggestLinks)
+
+	// Streamable HTTP MCP
+	s.mux.HandleFunc("POST /mcp", s.mcp.HandleHTTP)
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	st, err := s.store.Stats(r.Context())
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"status":           "ok",
+		"service":          "smashmemd",
+		"version":          "0.1.0",
+		"api_url":          s.cfg.APIBaseURL(),
+		"docs_url":         s.cfg.APIBaseURL() + "/docs",
+		"openapi_url":      s.cfg.APIBaseURL() + "/openapi.json",
+		"mcp_http_url":     s.cfg.APIBaseURL() + "/mcp",
+		"postgres_version": s.pgVersion,
+		"watching":         s.importers.IsWatching(),
+		"llm":              s.llm.Status(),
+		"adapters":         s.store.ListAdapterInfo(),
+		"analyzers":        s.store.ListAnalyzers(),
+		"stats":            st,
+	})
+}
+
+func (s *Server) handleUpdateLLMConfig(w http.ResponseWriter, r *http.Request) {
+	var in config.LLMConfig
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if in.APIKey == "********" {
+		in.APIKey = s.cfg.LLM.APIKey
+	}
+	s.cfg.LLM = in
+	s.llm.UpdateConfig(in)
+	_ = config.Save(s.cfg)
+	writeJSON(w, 200, s.llm.Status())
+}
+
+func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	mems, err := s.store.ListMemories(r.Context(), q.Get("q"), q.Get("unit_type"), q.Get("label"), queryInt(r, "limit", 50))
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"memories": mems, "total": len(mems)})
+}
+
+func (s *Server) handleAddMemory(w http.ResponseWriter, r *http.Request) {
+	var in store.AddMemoryInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	m, err := s.store.AddMemory(r.Context(), in)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 201, m)
+}
+
+func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request) {
+	doc := r.PathValue("doc")
+	m, err := s.store.GetMemory(r.Context(), doc, 0, "e1")
+	if err != nil {
+		writeErr(w, 404, err)
+		return
+	}
+	writeJSON(w, 200, m)
+}
+
+func (s *Server) handleMemoryHistory(w http.ResponseWriter, r *http.Request) {
+	doc := r.PathValue("doc")
+	hist, err := s.store.MemoryHistory(r.Context(), doc)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"doc": doc, "revisions": hist})
+}
+
+func (s *Server) handleLinkMemory(w http.ResponseWriter, r *http.Request) {
+	doc := r.PathValue("doc")
+	var in struct {
+		Kind   string `json:"kind"`
+		DstDoc string `json:"dst_doc"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	m, err := s.store.LinkMemories(r.Context(), doc, in.Kind, in.DstDoc)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, m)
+}
+
+func (s *Server) handleWithdrawMemory(w http.ResponseWriter, r *http.Request) {
+	doc := r.PathValue("doc")
+	rev, err := s.store.WithdrawMemory(r.Context(), doc)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"doc": doc, "withdrawn_revision": rev})
+}
+
+func (s *Server) handleListThreads(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	items, err := s.store.ListThreads(r.Context(), q.Get("source"), q.Get("q"), queryInt(r, "limit", 50))
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"threads": items, "total": len(items)})
+}
+
+func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	t, arts, err := s.store.GetThread(r.Context(), id)
+	if err != nil {
+		writeErr(w, 404, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"thread": t, "artifacts": arts})
+}
+
+func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Source string `json:"source"`
+		Limit  int    `json:"limit"`
+	}
+	_ = decodeJSON(r, &in)
+	if in.Source == "" {
+		in.Source = "all"
+	}
+	if in.Limit <= 0 {
+		in.Limit = 25
+	}
+	rep, err := s.importers.Import(r.Context(), in.Source, in.Limit)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, rep)
+}
+
+func (s *Server) handleThreeLayerGraph(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	opt := store.DefaultGraphOptions()
+	opt.Query = q.Get("q")
+	opt.LimitPerLayer = queryInt(r, "limit", 40)
+	if v := q.Get("d"); v != "" {
+		opt.IncludeD = v != "0" && v != "false"
+	}
+	if v := q.Get("e"); v != "" {
+		opt.IncludeE = v != "0" && v != "false"
+	}
+	if v := q.Get("m0"); v != "" {
+		opt.IncludeM0 = v != "0" && v != "false"
+	}
+	if ovs := q.Get("overlays"); ovs != "" {
+		if ovs == "none" {
+			opt.IncludeOverlays = []string{"__none__"}
+		} else {
+			opt.IncludeOverlays = strings.Split(ovs, ",")
+		}
+	}
+	g, err := s.store.BuildThreeLayerGraph(r.Context(), opt)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, g)
+}
+
+func (s *Server) handleClosure(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Docs []string `json:"docs"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	del, err := s.store.ReadDelivery(r.Context(), in.Docs)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, del)
+}
+
+func (s *Server) handleUpsertOverlay(w http.ResponseWriter, r *http.Request) {
+	var in store.OverlayDef
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	ov, err := s.store.UpsertOverlay(r.Context(), in)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, ov)
+}
+
+func (s *Server) handleUpsertOverlayNode(w http.ResponseWriter, r *http.Request) {
+	var in store.OverlayNode
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	in.OverlayID = r.PathValue("overlay_id")
+	if err := s.store.UpsertOverlayNode(r.Context(), in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, in)
+}
+
+func (s *Server) handleUpsertEdgeType(w http.ResponseWriter, r *http.Request) {
+	var in store.EdgeTypeDef
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	et, err := s.store.UpsertEdgeType(r.Context(), in)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, et)
+}
+
+func (s *Server) handleAddExtLink(w http.ResponseWriter, r *http.Request) {
+	var in store.ExtLink
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	l, err := s.store.AddExtLink(r.Context(), in)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 201, l)
+}
+
+func (s *Server) handleRunAnalyzer(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var req store.AnalysisRequest
+	_ = decodeJSON(r, &req)
+	res, err := s.store.RunAnalyzer(r.Context(), name, req)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) handleGuardCheck(w http.ResponseWriter, r *http.Request) {
+	var req store.GuardCheckRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	res, err := s.store.EvaluateWriteGuard(r.Context(), req)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) handleGetWM(w http.ResponseWriter, r *http.Request) {
+	wm, err := s.store.GetWorkingMemory(r.Context(), r.URL.Query().Get("day"))
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, wm)
+}
+
+func (s *Server) handlePutWM(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		DayKey  string `json:"day_key"`
+		Content string `json:"content"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	wm, err := s.store.PutWorkingMemory(r.Context(), in.DayKey, in.Content, "manual")
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, wm)
+}
+
+func (s *Server) handleRefreshWM(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		DayKey string `json:"day_key"`
+	}
+	_ = decodeJSON(r, &in)
+	wm, err := s.llm.RefreshWorkingMemory(r.Context(), in.DayKey)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, wm)
+}
+
+func (s *Server) handleResolveProposal(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var in struct {
+		Approve bool `json:"approve"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	p, mem, err := s.store.ResolveProposal(r.Context(), id, in.Approve)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"proposal": p, "memory": mem})
+}
+
+func (s *Server) handleDistillThread(w http.ResponseWriter, r *http.Request) {
+	tid := r.PathValue("thread_id")
+	props, err := s.llm.DistillThread(r.Context(), tid)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"proposals": props})
+}
+
+func (s *Server) handleSuggestLinks(w http.ResponseWriter, r *http.Request) {
+	doc := r.PathValue("doc")
+	props, err := s.llm.SuggestLinks(r.Context(), doc)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"proposals": props})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(dst)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, map[string]any{"error": err.Error()})
+}
+
+func queryInt(r *http.Request, key string, def int) int {
+	raw := r.URL.Query().Get(key)
+	if raw == "" {
+		return def
+	}
+	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+		return n
+	}
+	return def
+}

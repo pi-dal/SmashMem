@@ -1,0 +1,521 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/pi-dal/smashmem/internal/api"
+	"github.com/pi-dal/smashmem/internal/config"
+	"github.com/pi-dal/smashmem/internal/importers"
+	"github.com/pi-dal/smashmem/internal/llm"
+	"github.com/pi-dal/smashmem/internal/mcp"
+	"github.com/pi-dal/smashmem/internal/runtime"
+	"github.com/pi-dal/smashmem/internal/store"
+)
+
+const usageText = `SmashMem CLI — Three-Layer Graph Memory System (M0 / E / D) built on SMASH.
+
+Usage:
+  smashmem [global flags] <command> [args]
+
+Global flags:
+  --api-url <url>   Override smashmemd API URL (default http://127.0.0.1:14343)
+  --json            Emit raw JSON output
+
+Commands:
+  serve             Run smashmemd (managed PostgreSQL 16 + REST + /openapi.json + /docs + HTTP MCP)
+  status            Show daemon health, PostgreSQL version, and 3-layer counts
+  doctor            Verify PostgreSQL, daemon reachability, and pi/codex/claude/agy paths
+  import            Import agent sessions (all|pi|codex|claude|agy)
+  memories          Memory operations (list|search|add|show|history|link|withdraw)
+  threads           Imported session operations (list|show)
+  graph             Three-layer graph (layers|closure|backtrace|blast|drift|overlays|edge-types)
+  guard             Run SMASH deterministic write guard (check)
+  working-memory    Daily Working Memory briefing (show|refresh|set)
+  llm               Hybrid LLM operations (status|distill|suggest-links)
+  api               Inspect HTTP API (routes|spec|logs)
+  mcp               Serve MCP JSON-RPC 2.0 over stdio
+`
+
+type cliOpts struct {
+	apiURL  string
+	rawJSON bool
+}
+
+func main() {
+	cfg, err := config.Load()
+	if err != nil {
+		fatalf("load config: %v", err)
+	}
+	opts := cliOpts{apiURL: cfg.APIBaseURL()}
+
+	args := os.Args[1:]
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		switch {
+		case args[0] == "-h" || args[0] == "--help":
+			fmt.Print(usageText)
+			return
+		case args[0] == "--json" || args[0] == "-j":
+			opts.rawJSON = true
+			args = args[1:]
+		case args[0] == "--api-url" && len(args) >= 2:
+			opts.apiURL = args[1]
+			args = args[2:]
+		case strings.HasPrefix(args[0], "--api-url="):
+			opts.apiURL = strings.TrimPrefix(args[0], "--api-url=")
+			args = args[1:]
+		default:
+			fatalf("unknown global flag %q", args[0])
+		}
+	}
+	if len(args) == 0 {
+		fmt.Print(usageText)
+		return
+	}
+
+	cmd := args[0]
+	rest := args[1:]
+	// Allow trailing --json flag on subcommands too.
+	filtered := make([]string, 0, len(rest))
+	for _, a := range rest {
+		if a == "--json" || a == "-j" {
+			opts.rawJSON = true
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	rest = filtered
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	switch cmd {
+	case "serve":
+		runServe(ctx, cfg, rest)
+	case "mcp":
+		runMCP(ctx, cfg)
+	case "status":
+		printResult(opts, mustAPI(opts, http.MethodGet, "/status", nil))
+	case "doctor":
+		runDoctor(cfg, opts)
+	case "import":
+		runImport(opts, rest)
+	case "memories", "m":
+		runMemories(opts, rest)
+	case "threads", "t":
+		runThreads(opts, rest)
+	case "graph", "g":
+		runGraph(opts, rest)
+	case "guard":
+		runGuard(opts, rest)
+	case "working-memory", "wm":
+		runWorkingMemory(opts, rest)
+	case "llm":
+		runLLM(opts, rest)
+	case "api":
+		runAPIInspect(opts, rest)
+	case "help":
+		fmt.Print(usageText)
+	default:
+		fatalf("unknown command %q (run 'smashmem --help')", cmd)
+	}
+}
+
+func runServe(ctx context.Context, cfg config.Config, args []string) {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	addr := fs.String("addr", cfg.APIAddr, "HTTP listen address")
+	watch := fs.Bool("watch", cfg.Sources.WatchEnabled, "Enable background session directory watcher")
+	_ = fs.Parse(args)
+	cfg.APIAddr = *addr
+
+	pg, err := runtime.Start(ctx, cfg)
+	if err != nil {
+		fatalf("start postgres: %v", err)
+	}
+	defer pg.Stop()
+
+	pgVer, _ := pg.Version(ctx)
+	s := store.New(pg.Pool(), cfg.Scope)
+	if err := s.Migrate(ctx); err != nil {
+		fatalf("migrate schema: %v", err)
+	}
+	imp := importers.NewManager(s, cfg.Sources)
+	if *watch {
+		if err := imp.StartWatcher(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "warn: watcher disabled: %v\n", err)
+		}
+		defer imp.StopWatcher()
+	}
+	llmSvc := llm.New(s, cfg.LLM)
+	apiSrv := api.New(cfg, s, imp, llmSvc, pgVer)
+
+	httpServer := &http.Server{
+		Addr:              cfg.APIAddr,
+		Handler:           apiSrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutCtx)
+	}()
+
+	fmt.Fprintf(os.Stderr, "smashmemd listening on http://%s (docs: http://%s/docs, pg: %s)\n", cfg.APIAddr, cfg.APIAddr, pgVer)
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		fatalf("http server: %v", err)
+	}
+}
+
+func runMCP(ctx context.Context, cfg config.Config) {
+	pg, err := runtime.Start(ctx, cfg)
+	if err != nil {
+		fatalf("mcp postgres: %v", err)
+	}
+	defer pg.Stop()
+
+	s := store.New(pg.Pool(), cfg.Scope)
+	if err := s.Migrate(ctx); err != nil {
+		fatalf("mcp migrate: %v", err)
+	}
+	imp := importers.NewManager(s, cfg.Sources)
+	llmSvc := llm.New(s, cfg.LLM)
+	srv := mcp.New(s, imp, llmSvc)
+	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
+		fatalf("mcp stdio: %v", err)
+	}
+}
+
+func runDoctor(cfg config.Config, opts cliOpts) {
+	checks := map[string]any{
+		"home_dir": cfg.HomeDir,
+		"api_url":  opts.apiURL,
+		"sources": map[string]bool{
+			"pi":     pathExists(cfg.Sources.PiDir),
+			"codex":  pathExists(cfg.Sources.CodexDir),
+			"claude": pathExists(cfg.Sources.ClaudeDir),
+			"agy":    pathExists(cfg.Sources.AgyDir),
+		},
+	}
+	if resp, err := callAPI(opts, http.MethodGet, "/status", nil); err == nil {
+		checks["daemon_reachable"] = true
+		checks["daemon_status"] = resp
+	} else {
+		checks["daemon_reachable"] = false
+		checks["daemon_error"] = err.Error()
+	}
+	printResult(opts, checks)
+}
+
+func runImport(opts cliOpts, args []string) {
+	limit := 25
+	src := "all"
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--limit" && i+1 < len(args):
+			_, _ = fmt.Sscanf(args[i+1], "%d", &limit)
+			i++
+		case strings.HasPrefix(args[i], "--limit="):
+			_, _ = fmt.Sscanf(strings.TrimPrefix(args[i], "--limit="), "%d", &limit)
+		case !strings.HasPrefix(args[i], "-"):
+			src = args[i]
+		}
+	}
+	printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/import", map[string]any{
+		"source": src,
+		"limit":  limit,
+	}))
+}
+
+func runMemories(opts cliOpts, args []string) {
+	if len(args) == 0 {
+		args = []string{"list"}
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("memories list", flag.ExitOnError)
+		limit := fs.Int("limit", 30, "Limit")
+		unitType := fs.String("type", "", "Filter unit_type")
+		label := fs.String("label", "", "Filter label")
+		_ = fs.Parse(rest)
+		q := fmt.Sprintf("/api/v1/memories?limit=%d&unit_type=%s&label=%s", *limit, url.QueryEscape(*unitType), url.QueryEscape(*label))
+		printResult(opts, mustAPI(opts, http.MethodGet, q, nil))
+	case "search":
+		if len(rest) == 0 {
+			fatalf("usage: smashmem memories search <query>")
+		}
+		q := "/api/v1/memories?q=" + url.QueryEscape(strings.Join(rest, " "))
+		printResult(opts, mustAPI(opts, http.MethodGet, q, nil))
+	case "add":
+		fs := flag.NewFlagSet("memories add", flag.ExitOnError)
+		title := fs.String("title", "", "Title")
+		unitType := fs.String("type", "fact", "Unit type")
+		labels := fs.String("labels", "", "Comma-separated labels")
+		doc := fs.String("doc", "", "Optional explicit doc ID")
+		_ = fs.Parse(rest)
+		body := strings.TrimSpace(strings.Join(fs.Args(), " "))
+		if body == "" {
+			fatalf("usage: smashmem memories add [--title T] [--type decision] [--labels a,b] <body>")
+		}
+		var lbls []string
+		if *labels != "" {
+			for _, l := range strings.Split(*labels, ",") {
+				if l = strings.TrimSpace(l); l != "" {
+					lbls = append(lbls, l)
+				}
+			}
+		}
+		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/memories", map[string]any{
+			"doc": *doc, "title": *title, "body": body, "unit_type": *unitType, "labels": lbls, "origin": "cli",
+		}))
+	case "show":
+		if len(rest) == 0 {
+			fatalf("usage: smashmem memories show <doc>")
+		}
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/memories/"+url.PathEscape(rest[0]), nil))
+	case "history":
+		if len(rest) == 0 {
+			fatalf("usage: smashmem memories history <doc>")
+		}
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/memories/"+url.PathEscape(rest[0])+"/history", nil))
+	case "link":
+		if len(rest) < 3 {
+			fatalf("usage: smashmem memories link <src_doc> <requires|corrects|supplements|supersedes|related> <dst_doc>")
+		}
+		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/memories/"+url.PathEscape(rest[0])+"/links", map[string]any{
+			"kind": rest[1], "dst_doc": rest[2],
+		}))
+	case "withdraw":
+		if len(rest) == 0 {
+			fatalf("usage: smashmem memories withdraw <doc>")
+		}
+		printResult(opts, mustAPI(opts, http.MethodDelete, "/api/v1/memories/"+url.PathEscape(rest[0]), nil))
+	default:
+		fatalf("unknown memories subcommand %q", sub)
+	}
+}
+
+func runThreads(opts cliOpts, args []string) {
+	if len(args) == 0 {
+		args = []string{"list"}
+	}
+	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("threads list", flag.ExitOnError)
+		src := fs.String("source", "", "Filter pi|codex|claude|agy")
+		q := fs.String("q", "", "Search query")
+		limit := fs.Int("limit", 30, "Limit")
+		_ = fs.Parse(args[1:])
+		p := fmt.Sprintf("/api/v1/threads?source=%s&q=%s&limit=%d", url.QueryEscape(*src), url.QueryEscape(*q), *limit)
+		printResult(opts, mustAPI(opts, http.MethodGet, p, nil))
+	case "show":
+		if len(args) < 2 {
+			fatalf("usage: smashmem threads show <thread_id>")
+		}
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/threads/"+url.PathEscape(args[1]), nil))
+	default:
+		fatalf("unknown threads subcommand %q", args[0])
+	}
+}
+
+func runGraph(opts cliOpts, args []string) {
+	if len(args) == 0 {
+		args = []string{"layers"}
+	}
+	switch args[0] {
+	case "layers":
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/graph/layers", nil))
+	case "closure":
+		if len(args) < 2 {
+			fatalf("usage: smashmem graph closure <doc1> [doc2...]")
+		}
+		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/graph/closure", map[string]any{"docs": args[1:]}))
+	case "backtrace":
+		if len(args) < 2 {
+			fatalf("usage: smashmem graph backtrace <node_id>")
+		}
+		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/graph/analyzers/backtrace/run", map[string]any{"node_id": args[1]}))
+	case "blast":
+		if len(args) < 2 {
+			fatalf("usage: smashmem graph blast <node_id>")
+		}
+		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/graph/analyzers/blast_radius/run", map[string]any{"node_id": args[1]}))
+	case "drift":
+		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/graph/analyzers/drift_audit/run", map[string]any{}))
+	case "overlays":
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/graph/overlays", nil))
+	case "edge-types":
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/graph/edge-types", nil))
+	default:
+		fatalf("unknown graph subcommand %q", args[0])
+	}
+}
+
+func runGuard(opts cliOpts, args []string) {
+	if len(args) == 0 || args[0] != "check" {
+		fatalf("usage: smashmem guard check --tool <name> [--arg k=v] [--ident k]")
+	}
+	fs := flag.NewFlagSet("guard check", flag.ExitOnError)
+	tool := fs.String("tool", "", "Tool name")
+	argKV := fs.String("arg", "", "Comma-separated key=value arguments")
+	idents := fs.String("ident", "", "Comma-separated identifier arg keys")
+	_ = fs.Parse(args[1:])
+	if *tool == "" {
+		fatalf("--tool is required")
+	}
+	callArgs := map[string]any{}
+	if *argKV != "" {
+		for _, pair := range strings.Split(*argKV, ",") {
+			if k, v, ok := strings.Cut(pair, "="); ok {
+				callArgs[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			}
+		}
+	}
+	var identList []string
+	if *idents != "" {
+		for _, k := range strings.Split(*idents, ",") {
+			if k = strings.TrimSpace(k); k != "" {
+				identList = append(identList, k)
+			}
+		}
+	}
+	printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/guard/check", map[string]any{
+		"tools":      map[string]string{*tool: "write"},
+		"ident_args": identList,
+		"calls":      []map[string]any{{"tool": *tool, "args": callArgs}},
+	}))
+}
+
+func runWorkingMemory(opts cliOpts, args []string) {
+	if len(args) == 0 || args[0] == "show" {
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/working-memory", nil))
+		return
+	}
+	switch args[0] {
+	case "refresh":
+		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/working-memory/refresh", map[string]any{}))
+	case "set":
+		content := strings.Join(args[1:], " ")
+		printResult(opts, mustAPI(opts, http.MethodPut, "/api/v1/working-memory", map[string]any{"content": content}))
+	default:
+		fatalf("unknown working-memory subcommand %q", args[0])
+	}
+}
+
+func runLLM(opts cliOpts, args []string) {
+	if len(args) == 0 || args[0] == "status" {
+		st := mustAPI(opts, http.MethodGet, "/status", nil)
+		if m, ok := st.(map[string]any); ok {
+			printResult(opts, m["llm"])
+			return
+		}
+		printResult(opts, st)
+		return
+	}
+	switch args[0] {
+	case "distill":
+		if len(args) < 2 {
+			fatalf("usage: smashmem llm distill <thread_id>")
+		}
+		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/llm/distill/"+url.PathEscape(args[1]), map[string]any{}))
+	case "suggest-links":
+		if len(args) < 2 {
+			fatalf("usage: smashmem llm suggest-links <doc>")
+		}
+		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/llm/suggest-links/"+url.PathEscape(args[1]), map[string]any{}))
+	default:
+		fatalf("unknown llm subcommand %q", args[0])
+	}
+}
+
+func runAPIInspect(opts cliOpts, args []string) {
+	if len(args) == 0 || args[0] == "routes" {
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/endpoints", nil))
+		return
+	}
+	switch args[0] {
+	case "spec":
+		printResult(opts, mustAPI(opts, http.MethodGet, "/openapi.json", nil))
+	case "logs":
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/audit/requests", nil))
+	default:
+		fatalf("unknown api subcommand %q (expected routes|spec|logs)", args[0])
+	}
+}
+
+func mustAPI(opts cliOpts, method, path string, body any) any {
+	out, err := callAPI(opts, method, path, body)
+	if err != nil {
+		fatalf("%s %s: %v", method, path, err)
+	}
+	return out
+}
+
+func callAPI(opts cliOpts, method, path string, body any) (any, error) {
+	var rdr io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, strings.TrimRight(opts.apiURL, "/")+path, rdr)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("cannot reach smashmemd at %s (start with 'smashmem serve'): %w", opts.apiURL, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		if resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(raw))
+		}
+		return string(raw), nil
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(raw))
+	}
+	return parsed, nil
+}
+
+func printResult(_ cliOpts, v any) {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
+
+func pathExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func fatalf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "smashmem: "+format+"\n", args...)
+	os.Exit(1)
+}

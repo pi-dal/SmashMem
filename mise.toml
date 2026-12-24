@@ -1,0 +1,21 @@
+[tools]
+go = "1.27.5"
+
+[tasks.test]
+run = "go test -race ./..."
+
+[tasks.vet]
+run = "go vet ./..."
+
+[tasks.build]
+run = """
+mkdir -p bin
+go build -o bin/smashmem ./cmd/smashmem
+go build -o bin/smashmem-desktop ./cmd/smashmem-desktop
+"""
+
+[tasks.serve]
+run = "go run ./cmd/smashmem serve"
+
+[tasks.desktop]
+run = "go run ./cmd/smashmem-desktop"

@@ -1,0 +1,178 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+)
+
+const (
+	DefaultAPIAddr = "127.0.0.1:14343"
+	DefaultPGPort  = 14344
+	DefaultScope   = "default"
+)
+
+// LLMConfig configures the optional OpenAI-compatible Hybrid LLM distiller.
+type LLMConfig struct {
+	Enabled bool   `json:"enabled"`
+	BaseURL string `json:"base_url"`
+	APIKey  string `json:"api_key"`
+	Model   string `json:"model"`
+}
+
+// SourcesConfig holds default discovery directories for agent session importers.
+type SourcesConfig struct {
+	PiDir             string   `json:"pi_dir"`
+	CodexDir          string   `json:"codex_dir"`
+	ClaudeDir         string   `json:"claude_dir"`
+	AgyDir            string   `json:"agy_dir"`
+	WatchEnabled      bool     `json:"watch_enabled"`
+	ExcludeWorkspaces []string `json:"exclude_workspaces,omitempty"`
+}
+
+// Config is the persistent SmashMem configuration stored at ~/.smashmem/config.json.
+type Config struct {
+	HomeDir string        `json:"home_dir"`
+	APIAddr string        `json:"api_addr"`
+	DSN     string        `json:"dsn,omitempty"`
+	PGPort  int           `json:"pg_port"`
+	Scope   string        `json:"scope"`
+	Sources SourcesConfig `json:"sources"`
+	LLM     LLMConfig     `json:"llm"`
+}
+
+// DefaultHome returns ~/.smashmem (or SMASHMEM_HOME when set).
+func DefaultHome() string {
+	if env := os.Getenv("SMASHMEM_HOME"); env != "" {
+		return env
+	}
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return ".smashmem"
+	}
+	return filepath.Join(h, ".smashmem")
+}
+
+// Default returns a Config populated with sensible local defaults.
+func Default() Config {
+	userHome, _ := os.UserHomeDir()
+	home := DefaultHome()
+	return Config{
+		HomeDir: home,
+		APIAddr: DefaultAPIAddr,
+		PGPort:  DefaultPGPort,
+		Scope:   DefaultScope,
+		Sources: SourcesConfig{
+			PiDir:        filepath.Join(userHome, ".pi", "agent", "sessions"),
+			CodexDir:     filepath.Join(userHome, ".codex", "sessions"),
+			ClaudeDir:    filepath.Join(userHome, ".claude", "projects"),
+			AgyDir:       filepath.Join(userHome, ".gemini", "antigravity-cli"),
+			WatchEnabled: true,
+		},
+		LLM: LLMConfig{
+			Enabled: false,
+			BaseURL: "https://openrouter.ai/api/v1",
+			Model:   "openai/gpt-4o-mini",
+		},
+	}
+}
+
+// APIBaseURL returns http://<APIAddr> or SMASHMEM_API_URL if overridden.
+func (c Config) APIBaseURL() string {
+	if env := os.Getenv("SMASHMEM_API_URL"); env != "" {
+		return env
+	}
+	if c.APIAddr == "" {
+		return "http://" + DefaultAPIAddr
+	}
+	return "http://" + c.APIAddr
+}
+
+// ConfigPath returns <HomeDir>/config.json.
+func (c Config) ConfigPath() string {
+	return filepath.Join(c.HomeDir, "config.json")
+}
+
+// PGDataDir returns <HomeDir>/pgdata.
+func (c Config) PGDataDir() string {
+	return filepath.Join(c.HomeDir, "pgdata")
+}
+
+// Load reads ~/.smashmem/config.json, overlays env vars, and fills missing defaults.
+func Load() (Config, error) {
+	cfg := Default()
+	path := cfg.ConfigPath()
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return cfg, err
+	}
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.HomeDir == "" {
+		cfg.HomeDir = DefaultHome()
+	}
+	if cfg.APIAddr == "" {
+		cfg.APIAddr = DefaultAPIAddr
+	}
+	if cfg.PGPort <= 0 {
+		cfg.PGPort = DefaultPGPort
+	}
+	if cfg.Scope == "" {
+		cfg.Scope = DefaultScope
+	}
+	userHome, _ := os.UserHomeDir()
+	if cfg.Sources.PiDir == "" {
+		cfg.Sources.PiDir = filepath.Join(userHome, ".pi", "agent", "sessions")
+	}
+	if cfg.Sources.CodexDir == "" {
+		cfg.Sources.CodexDir = filepath.Join(userHome, ".codex", "sessions")
+	}
+	if cfg.Sources.ClaudeDir == "" {
+		cfg.Sources.ClaudeDir = filepath.Join(userHome, ".claude", "projects")
+	}
+	if cfg.Sources.AgyDir == "" {
+		cfg.Sources.AgyDir = filepath.Join(userHome, ".gemini", "antigravity-cli")
+	}
+	if env := os.Getenv("SMASHMEM_DSN"); env != "" {
+		cfg.DSN = env
+	} else if env := os.Getenv("PGSTORE_DSN"); env != "" {
+		cfg.DSN = env
+	}
+	if env := os.Getenv("SMASHMEM_API_ADDR"); env != "" {
+		cfg.APIAddr = env
+	}
+	if env := os.Getenv("SMASHMEM_LLM_API_KEY"); env != "" {
+		cfg.LLM.APIKey = env
+		cfg.LLM.Enabled = true
+	}
+	if env := os.Getenv("SMASHMEM_LLM_BASE_URL"); env != "" {
+		cfg.LLM.BaseURL = env
+	}
+	if env := os.Getenv("SMASHMEM_LLM_MODEL"); env != "" {
+		cfg.LLM.Model = env
+	}
+	return cfg, nil
+}
+
+// Save writes cfg to <HomeDir>/config.json with 0600 permissions.
+func Save(cfg Config) error {
+	if cfg.HomeDir == "" {
+		cfg.HomeDir = DefaultHome()
+	}
+	if err := os.MkdirAll(cfg.HomeDir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := cfg.ConfigPath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, cfg.ConfigPath())
+}

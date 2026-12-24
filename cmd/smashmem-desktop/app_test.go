@@ -1,0 +1,176 @@
+package main
+
+import (
+	"context"
+	"image/png"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/buildsense-ai/pledge-mem/pgstore/pgtest"
+	"github.com/egoist/mygo/ui"
+	"github.com/pi-dal/smashmem/internal/api"
+	"github.com/pi-dal/smashmem/internal/config"
+	"github.com/pi-dal/smashmem/internal/importers"
+	"github.com/pi-dal/smashmem/internal/llm"
+	"github.com/pi-dal/smashmem/internal/store"
+)
+
+func waitCondition(t *testing.T, tt *ui.Tester, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for UI condition")
+}
+
+func savePNG(t *testing.T, dir, name string, tt *ui.Tester) {
+	t.Helper()
+	if dir == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir capture dir: %v", err)
+	}
+	f, err := os.Create(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatalf("create png: %v", err)
+	}
+	defer f.Close()
+	if err := png.Encode(f, tt.Image()); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+}
+
+func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "desktop-test")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	// Seed realistic 3-layer data: M0 + E + D + Overlay
+	raw := []byte("[user step=1] Build SmashMem with 3-layer graph\n[assistant step=2] Verified REPEATABLE READ closure on PG16\n")
+	_ = s.PG().PutSource(ctx, s.Scope(), "src-pi-demo", raw)
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{
+		ID: "proj-pi-demo-1", Source: "src-pi-demo", Start: 0, End: len(raw), Body: string(raw),
+	})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-demo", pgstore.HGArtifact{
+		ID: "art-pi-1", Kind: pgstore.HGMessage, Step: 1, Body: "Build SmashMem with 3-layer graph", ProjectionID: "proj-pi-demo-1",
+	})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-demo", pgstore.HGArtifact{
+		ID: "art-pi-2", Kind: pgstore.HGToolCall, Step: 2, Body: "go test -race ./pgstore", ProjectionID: "proj-pi-demo-1",
+	})
+	_ = s.PG().AppendHyperedge(ctx, s.Scope(), "sess-pi-demo", pgstore.Hyperedge{
+		ID: "he-demo-1", Step: 2, Vis: []string{"art-pi-1"}, Out: []string{"art-pi-2"},
+	})
+	_ = s.UpsertThread(ctx, store.Thread{
+		ThreadID: "pi:demo-1", SourceKind: "pi", SourceID: "src-pi-demo", SessionID: "sess-pi-demo",
+		Title: "Build SmashMem 3-Layer Graph", Workspace: "/Users/pi-dal/Developer/SmashMem", TurnCount: 2, ArtifactCount: 2,
+	})
+	m2, err := s.AddMemory(ctx, store.AddMemoryInput{
+		Doc: "mem-rr", Title: "REPEATABLE READ Closure Snapshot", Body: "Run closure reproof inside a single REPEATABLE READ transaction.",
+		UnitType: "decision", Labels: []string{"smash", "postgres"}, ProjectionID: "proj-pi-demo-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, err := s.AddMemory(ctx, store.AddMemoryInput{
+		Doc: "mem-arch", Title: "SmashMem Three-Layer Extensible Graph", Body: "Decouple immutable M0/E/D from pluggable overlays and analyzers.",
+		UnitType: "decision", Labels: []string{"smash", "graph"}, ProjectionID: "proj-pi-demo-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.LinkMemories(ctx, m1.Doc, pgstore.Requires, m2.Doc)
+	_ = s.UpsertOverlayNode(ctx, store.OverlayNode{
+		OverlayID: "entities", NodeID: "ent-pgstore", Label: "SMASH/pgstore", NodeType: "component", AnchorLayer: "D", AnchorID: m2.Doc,
+	})
+
+	cfg := config.Default()
+	imp := importers.NewManager(s, cfg.Sources)
+	llmSvc := llm.New(s, cfg.LLM)
+	_, _ = llmSvc.RefreshWorkingMemory(ctx, "")
+	httpSrv := api.New(cfg, s, imp, llmSvc, "16.15")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	a := newApplication(ts.URL)
+	tt := ui.NewTester(a.view, 1440, 900)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	a.refreshAll()
+
+	waitCondition(t, tt, func() bool {
+		return a.online && len(a.graphData.Nodes) >= 4
+	})
+
+	captureDir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+	tt.Frame()
+	savePNG(t, captureDir, "01-graph-layered-light.png", tt)
+
+	// Capture Dark mode as well
+	tt.SetDark(true)
+	tt.Frame()
+	savePNG(t, captureDir, "01b-graph-layered-dark.png", tt)
+	tt.SetDark(false)
+	tt.Frame()
+
+	// Switch to Force Network view on Three-Layer Graph
+	a.graphMode = "force"
+	tt.Frame()
+	tt.Advance(150 * time.Millisecond)
+	tt.Frame()
+	savePNG(t, captureDir, "02-graph-force-light.png", tt)
+
+	// Trigger Backtrace analyzer
+	a.graphMode = "layered"
+	a.runAnalyzer("backtrace", "D:mem-arch")
+	waitCondition(t, tt, func() bool { return a.analysisResult != nil && len(a.highlightNodes) >= 3 })
+	tt.Frame()
+	savePNG(t, captureDir, "03-graph-backtrace-light.png", tt)
+
+	// Navigate through all remaining Nowledge Mem 1:1 pages
+	pages := []struct {
+		name  string
+		ready func() bool
+		shot  string
+	}{
+		{pageWorkingMemory, func() bool { return a.wm.Content != "" }, "04-working-memory.png"},
+		{pageMemories, func() bool { return len(a.memories) >= 2 }, "05-memories.png"},
+		{pageThreads, func() bool { return len(a.threads) >= 1 }, "06-threads.png"},
+		{pageGuard, func() bool { return true }, "07-guard.png"},
+		{pageAPI, func() bool { return len(a.endpoints) >= 20 }, "08-api-inspector.png"},
+		{pageSettings, func() bool { return a.cfgView.APIAddr != "" }, "09-settings.png"},
+	}
+	for _, pg := range pages {
+		a.selectPage(pg.name)
+		waitCondition(t, tt, pg.ready)
+		tt.Frame()
+		savePNG(t, captureDir, pg.shot, tt)
+	}
+
+	// Verify API Inspector live Try-It execution
+	a.selectPage(pageAPI)
+	a.sendAPIInspectorRequest()
+	waitCondition(t, tt, func() bool { return a.apiResponse != "" })
+}

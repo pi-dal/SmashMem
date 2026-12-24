@@ -1,0 +1,425 @@
+package mcp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/buildsense-ai/pledge-mem/core/guard"
+	"github.com/pi-dal/smashmem/internal/importers"
+	"github.com/pi-dal/smashmem/internal/llm"
+	"github.com/pi-dal/smashmem/internal/store"
+)
+
+const ProtocolVersion = "2024-11-05"
+
+// Server exposes SmashMem over MCP JSON-RPC 2.0 (both stdio and Streamable HTTP).
+type Server struct {
+	store     *store.Store
+	importers *importers.Manager
+	llm       *llm.Service
+}
+
+func New(s *store.Store, imp *importers.Manager, l *llm.Service) *Server {
+	return &Server{store: s, importers: imp, llm: l}
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcResponse struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      any       `json:"id,omitempty"`
+	Result  any       `json:"result,omitempty"`
+	Error   *rpcError `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+// ServeStdio reads newline-delimited JSON-RPC requests from r and writes responses to w.
+func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	enc := json.NewEncoder(w)
+	for sc.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var req rpcRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			_ = enc.Encode(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
+			continue
+		}
+		resp, send := s.dispatch(ctx, req)
+		if send {
+			if err := enc.Encode(resp); err != nil {
+				return err
+			}
+		}
+	}
+	return sc.Err()
+}
+
+// HandleHTTP serves Streamable HTTP MCP JSON-RPC requests at POST /mcp.
+func (s *Server) HandleHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required for MCP JSON-RPC", http.StatusMethodNotAllowed)
+		return
+	}
+	var req rpcRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&req); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: err.Error()}})
+		return
+	}
+	resp, send := s.dispatch(r.Context(), req)
+	if !send {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) dispatch(ctx context.Context, req rpcRequest) (rpcResponse, bool) {
+	start := time.Now()
+	switch req.Method {
+	case "initialize":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": ProtocolVersion,
+				"capabilities": map[string]any{
+					"tools": map[string]any{"listChanged": false},
+				},
+				"serverInfo": map[string]any{
+					"name":    "smashmem",
+					"version": "0.1.0",
+				},
+			},
+		}, true
+	case "notifications/initialized":
+		return rpcResponse{}, false
+	case "ping":
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}, true
+	case "tools/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"tools": s.toolSchemas()},
+		}, true
+	case "tools/call":
+		var params struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: err.Error()}}, true
+		}
+		out, err := s.callTool(ctx, params.Name, params.Arguments)
+		status := 200
+		if err != nil {
+			status = 500
+		}
+		s.store.RecordAudit(ctx, store.APIAuditEntry{
+			Transport:  "mcp",
+			Method:     "CALL",
+			Path:       "mcp://" + params.Name,
+			StatusCode: status,
+			DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+		})
+		if err != nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"isError": true,
+					"content": []map[string]any{{"type": "text", "text": err.Error()}},
+				},
+			}, true
+		}
+		raw, _ := json.MarshalIndent(out, "", "  ")
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"content": []map[string]any{{"type": "text", "text": string(raw)}},
+			},
+		}, true
+	default:
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &rpcError{Code: -32601, Message: "method not found: " + req.Method},
+		}, true
+	}
+}
+
+func (s *Server) toolSchemas() []map[string]any {
+	t := func(name, desc string, props map[string]any, req ...string) map[string]any {
+		schema := map[string]any{"type": "object", "properties": props}
+		if len(req) > 0 {
+			schema["required"] = req
+		}
+		return map[string]any{"name": name, "description": desc, "inputSchema": schema}
+	}
+	str := func(d string) map[string]any { return map[string]any{"type": "string", "description": d} }
+	num := func(d string) map[string]any { return map[string]any{"type": "integer", "description": d} }
+	arr := func(d string) map[string]any { return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": d} }
+	bl := func(d string) map[string]any { return map[string]any{"type": "boolean", "description": d} }
+
+	return []map[string]any{
+		t("memory_search", "Search SMASH Layer-D memories using zero-embedding GIN FTS with pre-LIMIT Visible_T filtering, or list recent memories.", map[string]any{
+			"query": str("Optional FTS query"), "unit_type": str("Filter unit_type"), "label": str("Filter label"), "limit": num("Max results"),
+		}),
+		t("memory_add", "Save a Layer-D memory anchored to an immutable M0 projection.", map[string]any{
+			"title": str("Short title"), "body": str("Memory content"), "unit_type": str("decision|fact|preference|procedure|insight|event|plan|context"),
+			"labels": arr("Tags"), "projection_id": str("Optional existing M0 projection ID"), "thread_id": str("Optional thread ID"),
+		}, "body"),
+		t("memory_get", "Fetch full Layer-D memory details including M0 projections and SMASH links.", map[string]any{"doc": str("Memory doc ID")}, "doc"),
+		t("memory_history", "Return full immutable EVOLVES revision chain for a memory document.", map[string]any{"doc": str("Memory doc ID")}, "doc"),
+		t("memory_link", "Create a typed SMASH edge (requires/corrects/supplements/supersedes/related) between two Layer-D memories.", map[string]any{
+			"src_doc": str("Source memory doc ID"), "kind": str("requires|corrects|supplements|supersedes|related"), "dst_doc": str("Target memory doc ID"),
+		}, "src_doc", "kind", "dst_doc"),
+		t("memory_withdraw", "Withdraw a Layer-D memory append-only (preserving full audit history).", map[string]any{"doc": str("Memory doc ID")}, "doc"),
+		t("thread_list", "List imported agent sessions (pi, codex, claude, agy) stored in M0 + E.", map[string]any{
+			"source_kind": str("pi|codex|claude|agy"), "query": str("Keyword filter"), "limit": num("Max threads"),
+		}),
+		t("thread_show", "Fetch thread metadata and ordered Layer-E execution hypergraph artifacts.", map[string]any{"thread_id": str("Thread ID")}, "thread_id"),
+		t("import_sessions", "Run incremental session import across pi, codex, claude, agy.", map[string]any{
+			"source": str("all|pi|codex|claude|agy"), "limit": num("Max sessions per source"),
+		}),
+		t("read_working_memory", "Read today's (or specified day's) Working Memory briefing.", map[string]any{"day_key": str("YYYY-MM-DD")}),
+		t("update_working_memory", "Write or refresh Working Memory briefing.", map[string]any{"day_key": str("YYYY-MM-DD"), "content": str("Markdown content; omit with refresh=true to synthesize"), "refresh": bl("Synthesize via Hybrid LLM / deterministic brief")}),
+		t("graph_three_layer", "Query SmashMem's unified Three-Layer Extensible Graph (M0 / E / D + active Overlays).", map[string]any{
+			"query": str("Optional filter"), "include_d": bl("Include Layer D"), "include_e": bl("Include Layer E"), "include_m0": bl("Include Layer M0"), "limit_per_layer": num("Node cap per layer"),
+		}),
+		t("graph_closure", "Compute SMASH all-or-nothing dependency closure Cl_T(S) and fail-closed withheld reasons.", map[string]any{
+			"docs": arr("Seed memory doc IDs or anchors"),
+		}, "docs"),
+		t("graph_analyze", "Run a registered Three-Layer Graph analyzer (backtrace, blast_radius, drift_audit).", map[string]any{
+			"analyzer": str("backtrace|blast_radius|drift_audit"), "node_id": str("Prefixed node ID e.g. D:mem-1 or M0:src-1"),
+		}, "analyzer"),
+		t("graph_overlay_upsert", "Register or add a node to an extensible Graph Overlay without mutating immutable M0/E/D tables.", map[string]any{
+			"overlay_id": str("Overlay namespace"), "node_id": str("Node ID"), "label": str("Display label"), "anchor_layer": str("D|E|M0"), "anchor_id": str("Anchored core ID"),
+		}, "overlay_id"),
+		t("graph_edge_type_register", "Register a custom edge type in SmashMem's extensible edge vocabulary.", map[string]any{
+			"name": str("Edge type name"), "description": str("Description"), "color": str("Hex color"), "propagates_closure": bl("Whether closure follows this edge"),
+		}, "name"),
+		t("guard_check", "Run SMASH deterministic tool-boundary write guard (pledge-guard) against live Layer-D memory state.", map[string]any{
+			"tool": str("Write tool name"), "args": map[string]any{"type": "object", "description": "Tool arguments"}, "ident_args": arr("Identifier argument keys"),
+		}, "tool"),
+		t("stats", "Return SmashMem counts across M0, E, D, overlays, threads, and pending proposals.", map[string]any{}),
+	}
+}
+
+func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage) (any, error) {
+	switch name {
+	case "stats":
+		return s.store.Stats(ctx)
+	case "memory_search":
+		var a struct {
+			Query    string `json:"query"`
+			UnitType string `json:"unit_type"`
+			Label    string `json:"label"`
+			Limit    int    `json:"limit"`
+		}
+		_ = json.Unmarshal(raw, &a)
+		return s.store.ListMemories(ctx, a.Query, a.UnitType, a.Label, a.Limit)
+	case "memory_add":
+		var in store.AddMemoryInput
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		if in.Origin == "" {
+			in.Origin = "mcp"
+		}
+		return s.store.AddMemory(ctx, in)
+	case "memory_get":
+		var a struct {
+			Doc string `json:"doc"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, err
+		}
+		return s.store.GetMemory(ctx, a.Doc, 0, "e1")
+	case "memory_history":
+		var a struct {
+			Doc string `json:"doc"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, err
+		}
+		return s.store.MemoryHistory(ctx, a.Doc)
+	case "memory_link":
+		var a struct {
+			SrcDoc string `json:"src_doc"`
+			Kind   string `json:"kind"`
+			DstDoc string `json:"dst_doc"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, err
+		}
+		return s.store.LinkMemories(ctx, a.SrcDoc, a.Kind, a.DstDoc)
+	case "memory_withdraw":
+		var a struct {
+			Doc string `json:"doc"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, err
+		}
+		rev, err := s.store.WithdrawMemory(ctx, a.Doc)
+		return map[string]any{"doc": a.Doc, "withdrawn_revision": rev}, err
+	case "thread_list":
+		var a struct {
+			SourceKind string `json:"source_kind"`
+			Query      string `json:"query"`
+			Limit      int    `json:"limit"`
+		}
+		_ = json.Unmarshal(raw, &a)
+		return s.store.ListThreads(ctx, a.SourceKind, a.Query, a.Limit)
+	case "thread_show":
+		var a struct {
+			ThreadID string `json:"thread_id"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, err
+		}
+		t, arts, err := s.store.GetThread(ctx, a.ThreadID)
+		return map[string]any{"thread": t, "artifacts": arts}, err
+	case "import_sessions":
+		var a struct {
+			Source string `json:"source"`
+			Limit  int    `json:"limit"`
+		}
+		_ = json.Unmarshal(raw, &a)
+		if a.Source == "" {
+			a.Source = "all"
+		}
+		if a.Limit <= 0 {
+			a.Limit = 25
+		}
+		return s.importers.Import(ctx, a.Source, a.Limit)
+	case "read_working_memory":
+		var a struct {
+			DayKey string `json:"day_key"`
+		}
+		_ = json.Unmarshal(raw, &a)
+		return s.store.GetWorkingMemory(ctx, a.DayKey)
+	case "update_working_memory":
+		var a struct {
+			DayKey  string `json:"day_key"`
+			Content string `json:"content"`
+			Refresh bool   `json:"refresh"`
+		}
+		_ = json.Unmarshal(raw, &a)
+		if a.Refresh || a.Content == "" {
+			return s.llm.RefreshWorkingMemory(ctx, a.DayKey)
+		}
+		return s.store.PutWorkingMemory(ctx, a.DayKey, a.Content, "mcp")
+	case "graph_three_layer":
+		opt := store.DefaultGraphOptions()
+		var a struct {
+			Query         string `json:"query"`
+			IncludeD      *bool  `json:"include_d"`
+			IncludeE      *bool  `json:"include_e"`
+			IncludeM0     *bool  `json:"include_m0"`
+			LimitPerLayer int    `json:"limit_per_layer"`
+		}
+		_ = json.Unmarshal(raw, &a)
+		opt.Query = a.Query
+		if a.IncludeD != nil {
+			opt.IncludeD = *a.IncludeD
+		}
+		if a.IncludeE != nil {
+			opt.IncludeE = *a.IncludeE
+		}
+		if a.IncludeM0 != nil {
+			opt.IncludeM0 = *a.IncludeM0
+		}
+		if a.LimitPerLayer > 0 {
+			opt.LimitPerLayer = a.LimitPerLayer
+		}
+		return s.store.BuildThreeLayerGraph(ctx, opt)
+	case "graph_closure":
+		var a struct {
+			Docs []string `json:"docs"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, err
+		}
+		return s.store.ReadDelivery(ctx, a.Docs)
+	case "graph_analyze":
+		var a struct {
+			Analyzer string `json:"analyzer"`
+			NodeID   string `json:"node_id"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, err
+		}
+		return s.store.RunAnalyzer(ctx, a.Analyzer, store.AnalysisRequest{NodeID: a.NodeID})
+	case "graph_overlay_upsert":
+		var a struct {
+			OverlayID   string `json:"overlay_id"`
+			Name        string `json:"name"`
+			NodeID      string `json:"node_id"`
+			Label       string `json:"label"`
+			AnchorLayer string `json:"anchor_layer"`
+			AnchorID    string `json:"anchor_id"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, err
+		}
+		ov, err := s.store.UpsertOverlay(ctx, store.OverlayDef{OverlayID: a.OverlayID, Name: a.Name, Enabled: true})
+		if err != nil {
+			return nil, err
+		}
+		if a.NodeID != "" {
+			if err := s.store.UpsertOverlayNode(ctx, store.OverlayNode{
+				OverlayID: a.OverlayID, NodeID: a.NodeID, Label: a.Label, AnchorLayer: a.AnchorLayer, AnchorID: a.AnchorID,
+			}); err != nil {
+				return nil, err
+			}
+		}
+		return ov, nil
+	case "graph_edge_type_register":
+		var e store.EdgeTypeDef
+		if err := json.Unmarshal(raw, &e); err != nil {
+			return nil, err
+		}
+		return s.store.UpsertEdgeType(ctx, e)
+	case "guard_check":
+		var a struct {
+			Tool      string         `json:"tool"`
+			Args      map[string]any `json:"args"`
+			IdentArgs []string       `json:"ident_args"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, err
+		}
+		return s.store.EvaluateWriteGuard(ctx, store.GuardCheckRequest{
+			Tools:     map[string]guard.Mode{a.Tool: guard.Write},
+			IdentArgs: a.IdentArgs,
+			Calls:     []guard.Call{{Tool: a.Tool, Args: a.Args}},
+		})
+	default:
+		return nil, fmt.Errorf("unknown tool %q", name)
+	}
+}

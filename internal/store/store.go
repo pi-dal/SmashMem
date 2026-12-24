@@ -1,0 +1,1076 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/buildsense-ai/pledge-mem/core/guard"
+	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed sm_schema.sql
+var smSchemaSQL string
+
+// Store is the unified SmashMem storage layer built directly on SMASH/pgstore (pm_*)
+// plus companion SmashMem tables (sm_*) and the four three-layer graph extension registries.
+type Store struct {
+	db    *pgxpool.Pool
+	pg    *pgstore.Store
+	scope string
+
+	mu        sync.RWMutex
+	analyzers map[string]GraphAnalyzer
+	adapters  map[string]AdapterInfo
+}
+
+// New wraps an open pgxpool.Pool with SMASH/pgstore and SmashMem companion capabilities.
+func New(db *pgxpool.Pool, scope string) *Store {
+	if scope == "" {
+		scope = "default"
+	}
+	s := &Store{
+		db:        db,
+		pg:        pgstore.New(db),
+		scope:     scope,
+		analyzers: map[string]GraphAnalyzer{},
+		adapters:  map[string]AdapterInfo{},
+	}
+	s.registerBuiltinAnalyzers()
+	return s
+}
+
+// PG returns the underlying SMASH pgstore.Store for direct invariant operations.
+func (s *Store) PG() *pgstore.Store { return s.pg }
+
+// DB returns the underlying PostgreSQL connection pool.
+func (s *Store) DB() *pgxpool.Pool { return s.db }
+
+// Scope returns the active memory scope.
+func (s *Store) Scope() string { return s.scope }
+
+// Migrate runs SMASH/pgstore's immutable pm_* schema (idempotently) and SmashMem's sm_* companion schema.
+func (s *Store) Migrate(ctx context.Context) error {
+	var pmExists bool
+	if err := s.db.QueryRow(ctx, `SELECT to_regclass('pm_sources') IS NOT NULL`).Scan(&pmExists); err != nil {
+		return fmt.Errorf("check pm_sources: %w", err)
+	}
+	if !pmExists {
+		if err := s.pg.Migrate(ctx); err != nil {
+			return fmt.Errorf("migrate pm_* schema: %w", err)
+		}
+	}
+	if _, err := s.db.Exec(ctx, smSchemaSQL); err != nil {
+		return fmt.Errorf("migrate sm_* schema: %w", err)
+	}
+	return s.seedBuiltinExtensions(ctx)
+}
+
+func (s *Store) seedBuiltinExtensions(ctx context.Context) error {
+	overlays := []OverlayDef{
+		{OverlayID: "entities", Name: "Entities", Kind: "entities", Description: "Extracted named entities anchored to D/E nodes", Enabled: true, Color: "#0c6c86"},
+		{OverlayID: "communities", Name: "Communities", Kind: "communities", Description: "Topic clusters across sessions and memories", Enabled: true, Color: "#3451b2"},
+		{OverlayID: "labels", Name: "Labels", Kind: "labels", Description: "User and agent taxonomy tags", Enabled: true, Color: "#1d764e"},
+		{OverlayID: "working_memory", Name: "Working Memory", Kind: "working_memory", Description: "Daily focus items anchored to active memories", Enabled: true, Color: "#945700"},
+	}
+	for _, ov := range overlays {
+		_, err := s.db.Exec(ctx, `INSERT INTO sm_overlays (scope, overlay_id, name, kind, description, enabled, color)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
+			ON CONFLICT (scope, overlay_id) DO NOTHING`,
+			s.scope, ov.OverlayID, ov.Name, ov.Kind, ov.Description, ov.Enabled, ov.Color)
+		if err != nil {
+			return err
+		}
+	}
+	edgeTypes := []EdgeTypeDef{
+		{Name: "requires", Description: "SMASH core: target required in dependency closure", Color: "#3451b2", PropagatesClosure: true, Directed: true},
+		{Name: "corrects", Description: "SMASH core: source corrects target", Color: "#945700", PropagatesClosure: true, Directed: true},
+		{Name: "supplements", Description: "SMASH core: source adds mandatory context to target", Color: "#0c6c86", PropagatesClosure: true, Directed: true},
+		{Name: "supersedes", Description: "SMASH core: source replaces target in frontier", Color: "#c6282e", PropagatesClosure: true, Directed: true},
+		{Name: "related", Description: "SMASH core: weak association (never enters closure)", Color: "#5a5e66", PropagatesClosure: false, Directed: false},
+		{Name: "distilled_from", Description: "Extension: D memory distilled from M0/E session", Color: "#1d764e", PropagatesClosure: false, Directed: true},
+		{Name: "mentions", Description: "Extension: node mentions an overlay entity", Color: "#6d4aff", PropagatesClosure: false, Directed: true},
+	}
+	for _, et := range edgeTypes {
+		_, err := s.db.Exec(ctx, `INSERT INTO sm_ext_edge_types (scope, name, description, color, propagates_closure, directed)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (scope, name) DO NOTHING`,
+			s.scope, et.Name, et.Description, et.Color, et.PropagatesClosure, et.Directed)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// NewID generates a short URL-safe random hex ID with prefix.
+func NewID(prefix string) string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	if prefix == "" {
+		return hex.EncodeToString(b[:])
+	}
+	return prefix + "-" + hex.EncodeToString(b[:])
+}
+
+// Stats summarizes database counts across all three SMASH layers and companion tables.
+type Stats struct {
+	Scope             string         `json:"scope"`
+	SourcesM0         int            `json:"sources_m0"`
+	ProjectionsM0     int            `json:"projections_m0"`
+	HGArtifactsE      int            `json:"hg_artifacts_e"`
+	HGHyperedgesE     int            `json:"hg_hyperedges_e"`
+	MemoriesD         int            `json:"memories_d"`
+	ClosureVisibleD   int            `json:"closure_visible_d"`
+	LinksD            int            `json:"links_d"`
+	ExtLinks          int            `json:"ext_links"`
+	Threads           int            `json:"threads"`
+	ThreadsBySource   map[string]int `json:"threads_by_source"`
+	Overlays          int            `json:"overlays"`
+	OverlayNodes      int            `json:"overlay_nodes"`
+	PendingProposals  int            `json:"pending_proposals"`
+	WorkingMemoryDays int            `json:"working_memory_days"`
+}
+
+// Stats returns live counts across M0, E, D, overlays, threads, and proposals.
+func (s *Store) Stats(ctx context.Context) (Stats, error) {
+	st := Stats{
+		Scope:           s.scope,
+		ThreadsBySource: map[string]int{},
+	}
+	queries := []struct {
+		sql  string
+		dest *int
+	}{
+		{`SELECT COUNT(*) FROM pm_sources WHERE scope=$1`, &st.SourcesM0},
+		{`SELECT COUNT(*) FROM pm_projections WHERE scope=$1`, &st.ProjectionsM0},
+		{`SELECT COUNT(*) FROM pm_hg_artifacts WHERE scope=$1`, &st.HGArtifactsE},
+		{`SELECT COUNT(*) FROM pm_hg_hyperedges WHERE scope=$1`, &st.HGHyperedgesE},
+		{`SELECT COUNT(*) FROM pm_documents d JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision WHERE d.scope=$1 AND e.status='active'`, &st.MemoriesD},
+		{`SELECT COUNT(*) FROM pm_links l JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision WHERE l.scope=$1`, &st.LinksD},
+		{`SELECT COUNT(*) FROM sm_ext_links WHERE scope=$1`, &st.ExtLinks},
+		{`SELECT COUNT(*) FROM sm_threads WHERE scope=$1`, &st.Threads},
+		{`SELECT COUNT(*) FROM sm_overlays WHERE scope=$1`, &st.Overlays},
+		{`SELECT COUNT(*) FROM sm_overlay_nodes WHERE scope=$1`, &st.OverlayNodes},
+		{`SELECT COUNT(*) FROM sm_proposals WHERE scope=$1 AND status='pending'`, &st.PendingProposals},
+		{`SELECT COUNT(*) FROM sm_working_memory WHERE scope=$1`, &st.WorkingMemoryDays},
+	}
+	for _, q := range queries {
+		if err := s.db.QueryRow(ctx, q.sql, s.scope).Scan(q.dest); err != nil {
+			return st, err
+		}
+	}
+	if cnt, err := s.pg.CountClosureAware(ctx, s.scope, ""); err == nil {
+		st.ClosureVisibleD = cnt
+	}
+	rows, err := s.db.Query(ctx, `SELECT source_kind, COUNT(*) FROM sm_threads WHERE scope=$1 GROUP BY source_kind`, s.scope)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var k string
+			var n int
+			if rows.Scan(&k, &n) == nil {
+				st.ThreadsBySource[k] = n
+			}
+		}
+	}
+	return st, nil
+}
+
+// Memory represents a Layer-D memory entry with its SMASH anchor, revision, and metadata.
+type Memory struct {
+	ID            string         `json:"id"` // Anchor string: doc@rev#eid
+	Doc           string         `json:"doc"`
+	Revision      int            `json:"revision"`
+	EID           string         `json:"eid"`
+	Title         string         `json:"title"`
+	Body          string         `json:"body"`
+	Status        string         `json:"status"`
+	UnitType      string         `json:"unit_type"`
+	Importance    float64        `json:"importance"`
+	Labels        []string       `json:"labels"`
+	Origin        string         `json:"origin"`
+	ThreadID      string         `json:"thread_id,omitempty"`
+	Projections   []string       `json:"projections"`
+	Links         []pgstore.Link `json:"links,omitempty"`
+	Visible       bool           `json:"visible"`
+	WithheldWhy   string         `json:"withheld_reason,omitempty"`
+	CreatedAt     time.Time      `json:"created_at"`
+}
+
+// AddMemoryInput creates a new Layer-D memory anchored to M0 projections.
+type AddMemoryInput struct {
+	Doc          string         `json:"doc,omitempty"`
+	Title        string         `json:"title"`
+	Body         string         `json:"body"`
+	UnitType     string         `json:"unit_type,omitempty"`
+	Importance   float64        `json:"importance,omitempty"`
+	Labels       []string       `json:"labels,omitempty"`
+	Origin       string         `json:"origin,omitempty"`
+	ThreadID     string         `json:"thread_id,omitempty"`
+	ProjectionID string         `json:"projection_id,omitempty"`
+	Manifest     []string       `json:"manifest,omitempty"`
+	Links        []pgstore.Link `json:"links,omitempty"`
+}
+
+// AddMemory writes an M0-anchored Layer-D memory using SMASH CommitEntries.
+func (s *Store) AddMemory(ctx context.Context, in AddMemoryInput) (Memory, error) {
+	if strings.TrimSpace(in.Body) == "" {
+		return Memory{}, errors.New("memory body is required")
+	}
+	doc := strings.TrimSpace(in.Doc)
+	if doc == "" {
+		doc = NewID("mem")
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = firstLine(in.Body, 80)
+	}
+	unitType := strings.TrimSpace(in.UnitType)
+	if unitType == "" {
+		unitType = "fact"
+	}
+	importance := in.Importance
+	if importance <= 0 {
+		importance = 0.6
+	}
+	origin := strings.TrimSpace(in.Origin)
+	if origin == "" {
+		origin = "manual"
+	}
+
+	manifest := append([]string(nil), in.Manifest...)
+	if in.ProjectionID != "" {
+		manifest = append(manifest, in.ProjectionID)
+	}
+	if len(manifest) == 0 {
+		// Create an immutable M0 source + byte-anchored projection for standalone authored memories.
+		srcID := NewID("src-mem")
+		projID := NewID("proj-mem")
+		raw := []byte(in.Body)
+		if err := s.pg.PutSource(ctx, s.scope, srcID, raw); err != nil {
+			return Memory{}, fmt.Errorf("put source: %w", err)
+		}
+		if err := s.pg.PutProjection(ctx, s.scope, pgstore.Projection{
+			ID:     projID,
+			Source: srcID,
+			Start:  0,
+			End:    len(raw),
+			Body:   in.Body,
+		}); err != nil {
+			return Memory{}, fmt.Errorf("put projection: %w", err)
+		}
+		manifest = []string{projID}
+	}
+
+	eid := "e1"
+	rev, err := s.pg.CommitEntries(ctx, s.scope, doc, []pgstore.EntrySpec{{
+		EID:      eid,
+		Body:     in.Body,
+		Status:   "active",
+		Manifest: manifest,
+	}}, in.Links)
+	if err != nil {
+		return Memory{}, fmt.Errorf("commit memory entry: %w", err)
+	}
+
+	labels := normalizeLabels(in.Labels)
+	_, err = s.db.Exec(ctx, `INSERT INTO sm_memory_meta (scope, doc, revision, eid, title, unit_type, importance, labels, origin, thread_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		ON CONFLICT (scope, doc, revision, eid) DO UPDATE SET
+			title=EXCLUDED.title, unit_type=EXCLUDED.unit_type, importance=EXCLUDED.importance,
+			labels=EXCLUDED.labels, origin=EXCLUDED.origin, thread_id=EXCLUDED.thread_id`,
+		s.scope, doc, rev, eid, title, unitType, importance, labels, origin, in.ThreadID)
+	if err != nil {
+		return Memory{}, fmt.Errorf("save memory meta: %w", err)
+	}
+
+	// Automatically anchor label overlay nodes when labels exist.
+	anchorStr := pgstore.Anchor{Doc: doc, Revision: rev, EID: eid}.String()
+	for _, lbl := range labels {
+		_, _ = s.db.Exec(ctx, `INSERT INTO sm_overlay_nodes (scope, overlay_id, node_id, label, node_type, anchor_layer, anchor_id)
+			VALUES ($1,'labels',$2,$3,'label','D',$4)
+			ON CONFLICT (scope, overlay_id, node_id) DO NOTHING`,
+			s.scope, "lbl:"+lbl, lbl, anchorStr)
+	}
+	return s.GetMemory(ctx, doc, rev, eid)
+}
+
+// GetMemory fetches one Layer-D memory by doc (latest head if rev<=0) and eid (default "e1").
+func (s *Store) GetMemory(ctx context.Context, doc string, rev int, eid string) (Memory, error) {
+	if eid == "" {
+		eid = "e1"
+	}
+	if rev <= 0 {
+		if err := s.db.QueryRow(ctx, `SELECT head_revision FROM pm_documents WHERE scope=$1 AND doc_id=$2`, s.scope, doc).Scan(&rev); err != nil {
+			return Memory{}, err
+		}
+	}
+	var m Memory
+	m.Doc, m.Revision, m.EID = doc, rev, eid
+	m.ID = pgstore.Anchor{Doc: doc, Revision: rev, EID: eid}.String()
+	var reason *string
+	err := s.db.QueryRow(ctx, `
+		SELECT e.body, e.status,
+			COALESCE(mm.title, ''), COALESCE(mm.unit_type, 'fact'), COALESCE(mm.importance, 0.6),
+			COALESCE(mm.labels, '{}'), COALESCE(mm.origin, 'manual'), COALESCE(mm.thread_id, ''),
+			COALESCE(mm.created_at, now()),
+			pm_entry_reason($1, e.doc_id, e.revision, e.eid)
+		FROM pm_entries e
+		LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
+		WHERE e.scope=$1 AND e.doc_id=$2 AND e.revision=$3 AND e.eid=$4`,
+		s.scope, doc, rev, eid).Scan(
+		&m.Body, &m.Status, &m.Title, &m.UnitType, &m.Importance,
+		&m.Labels, &m.Origin, &m.ThreadID, &m.CreatedAt, &reason)
+	if err != nil {
+		return Memory{}, err
+	}
+	if m.Title == "" {
+		m.Title = firstLine(m.Body, 80)
+	}
+	if reason == nil {
+		m.Visible = true
+	} else {
+		m.Visible = false
+		m.WithheldWhy = *reason
+	}
+	// Projections
+	prows, err := s.db.Query(ctx, `SELECT projection_id FROM pm_entry_manifest WHERE scope=$1 AND doc_id=$2 AND revision=$3 AND eid=$4 ORDER BY projection_id`, s.scope, doc, rev, eid)
+	if err == nil {
+		defer prows.Close()
+		for prows.Next() {
+			var p string
+			if prows.Scan(&p) == nil {
+				m.Projections = append(m.Projections, p)
+			}
+		}
+	}
+	// Links
+	lrows, err := s.db.Query(ctx, `SELECT src_eid, kind, dst_doc_id, dst_revision, dst_eid FROM pm_links WHERE scope=$1 AND doc_id=$2 AND revision=$3 AND src_eid=$4`, s.scope, doc, rev, eid)
+	if err == nil {
+		defer lrows.Close()
+		for lrows.Next() {
+			var l pgstore.Link
+			if lrows.Scan(&l.Src, &l.Kind, &l.Dst.Doc, &l.Dst.Revision, &l.Dst.EID) == nil {
+				m.Links = append(m.Links, l)
+			}
+		}
+	}
+	return m, nil
+}
+
+// ListMemories returns active head Layer-D memories (optionally filtered by query via SMASH SearchFTS or label/unit_type).
+func (s *Store) ListMemories(ctx context.Context, query, unitType, label string, limit int) ([]Memory, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if strings.TrimSpace(query) != "" {
+		page, err := s.pg.SearchFTS(ctx, s.scope, query, limit, "", pgstore.FilterBeforeLimit)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]Memory, 0, len(page.Hits))
+		for _, h := range page.Hits {
+			m, err := s.GetMemory(ctx, h.Anchor.Doc, h.Anchor.Revision, h.Anchor.EID)
+			if err != nil {
+				continue
+			}
+			if unitType != "" && m.UnitType != unitType {
+				continue
+			}
+			if label != "" && !containsString(m.Labels, label) {
+				continue
+			}
+			out = append(out, m)
+		}
+		return out, nil
+	}
+
+	rows, err := s.db.Query(ctx, `
+		SELECT d.doc_id, d.head_revision, e.eid
+		FROM pm_documents d
+		JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+		LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
+		WHERE d.scope=$1 AND e.status='active'
+			AND ($2 = '' OR COALESCE(mm.unit_type, 'fact') = $2)
+			AND ($3 = '' OR $3 = ANY(COALESCE(mm.labels, '{}')))
+		ORDER BY COALESCE(mm.created_at, now()) DESC, d.doc_id DESC
+		LIMIT $4`, s.scope, unitType, label, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var anchors []pgstore.Anchor
+	for rows.Next() {
+		var a pgstore.Anchor
+		if err := rows.Scan(&a.Doc, &a.Revision, &a.EID); err != nil {
+			return nil, err
+		}
+		anchors = append(anchors, a)
+	}
+	out := make([]Memory, 0, len(anchors))
+	for _, a := range anchors {
+		if m, err := s.GetMemory(ctx, a.Doc, a.Revision, a.EID); err == nil {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+// MemoryHistory returns all immutable revisions (EVOLVES chain) of a memory document.
+func (s *Store) MemoryHistory(ctx context.Context, doc string) ([]Memory, error) {
+	rows, err := s.db.Query(ctx, `SELECT revision, eid FROM pm_entries WHERE scope=$1 AND doc_id=$2 ORDER BY revision DESC, eid ASC`, s.scope, doc)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type pair struct {
+		rev int
+		eid string
+	}
+	var pairs []pair
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.rev, &p.eid); err != nil {
+			return nil, err
+		}
+		pairs = append(pairs, p)
+	}
+	out := make([]Memory, 0, len(pairs))
+	for _, p := range pairs {
+		if m, err := s.GetMemory(ctx, doc, p.rev, p.eid); err == nil {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+// LinkMemories appends a new revision of srcDoc adding a typed SMASH link (requires/corrects/supplements/supersedes/related) to dstDoc.
+func (s *Store) LinkMemories(ctx context.Context, srcDoc, kind, dstDoc string) (Memory, error) {
+	src, err := s.GetMemory(ctx, srcDoc, 0, "e1")
+	if err != nil {
+		return Memory{}, fmt.Errorf("source memory %s: %w", srcDoc, err)
+	}
+	dst, err := s.GetMemory(ctx, dstDoc, 0, "e1")
+	if err != nil {
+		return Memory{}, fmt.Errorf("target memory %s: %w", dstDoc, err)
+	}
+	links := append([]pgstore.Link(nil), src.Links...)
+	links = append(links, pgstore.Link{
+		Src:  src.EID,
+		Kind: kind,
+		Dst:  pgstore.Anchor{Doc: dst.Doc, Revision: dst.Revision, EID: dst.EID},
+	})
+	return s.AddMemory(ctx, AddMemoryInput{
+		Doc:        src.Doc,
+		Title:      src.Title,
+		Body:       src.Body,
+		UnitType:   src.UnitType,
+		Importance: src.Importance,
+		Labels:     src.Labels,
+		Origin:     src.Origin,
+		ThreadID:   src.ThreadID,
+		Manifest:   src.Projections,
+		Links:      links,
+	})
+}
+
+// WithdrawMemory marks a Layer-D memory as withdrawn by appending an immutable revision.
+func (s *Store) WithdrawMemory(ctx context.Context, doc string) (int, error) {
+	src, err := s.GetMemory(ctx, doc, 0, "e1")
+	if err != nil {
+		return 0, err
+	}
+	manifest := src.Projections
+	if len(manifest) == 0 {
+		srcID := NewID("src-wd")
+		projID := NewID("proj-wd")
+		_ = s.pg.PutSource(ctx, s.scope, srcID, []byte("withdrawn"))
+		_ = s.pg.PutProjection(ctx, s.scope, pgstore.Projection{ID: projID, Source: srcID, Start: 0, End: 9, Body: "withdrawn"})
+		manifest = []string{projID}
+	}
+	return s.pg.CommitEntries(ctx, s.scope, doc, []pgstore.EntrySpec{{
+		EID:      src.EID,
+		Body:     src.Body,
+		Status:   "withdrawn",
+		Manifest: manifest,
+	}}, nil)
+}
+
+// ReadDelivery computes SMASH's all-or-nothing dependency closure Cl_T(S) or multi-seed delivery.
+// When every seed fails closed, pgstore returns *pgstore.WithheldError; we normalize it into Delivery.Withheld
+// with zero delivered nodes so API/CLI/MCP/UI callers always see structured fail-closed reasons.
+func (s *Store) ReadDelivery(ctx context.Context, docs []string) (pgstore.Delivery, error) {
+	seeds := make([]pgstore.Anchor, 0, len(docs))
+	for _, doc := range docs {
+		a, err := s.ParseOrResolveAnchor(ctx, doc)
+		if err != nil {
+			return pgstore.Delivery{}, err
+		}
+		seeds = append(seeds, a)
+	}
+	del, err := s.pg.ReadDelivery(ctx, s.scope, seeds, pgstore.DefaultBudgets())
+	var we *pgstore.WithheldError
+	if errors.As(err, &we) {
+		out := pgstore.Delivery{}
+		for _, a := range seeds {
+			out.Withheld = append(out.Withheld, pgstore.WithheldSeed{
+				Seed:     a,
+				Withheld: we.Withheld,
+			})
+		}
+		return out, nil
+	}
+	return del, err
+}
+
+// ParseOrResolveAnchor accepts either "doc@rev#eid" or plain "doc" (resolving to head_revision#e1).
+func (s *Store) ParseOrResolveAnchor(ctx context.Context, raw string) (pgstore.Anchor, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return pgstore.Anchor{}, errors.New("empty anchor")
+	}
+	if at := strings.Index(raw, "@"); at > 0 {
+		hash := strings.Index(raw[at+1:], "#")
+		if hash > 0 {
+			doc := raw[:at]
+			var rev int
+			_, err := fmt.Sscanf(raw[at+1:at+1+hash], "%d", &rev)
+			eid := raw[at+1+hash+1:]
+			if err == nil && rev > 0 && eid != "" {
+				return pgstore.Anchor{Doc: doc, Revision: rev, EID: eid}, nil
+			}
+		}
+	}
+	var rev int
+	err := s.db.QueryRow(ctx, `SELECT head_revision FROM pm_documents WHERE scope=$1 AND doc_id=$2`, s.scope, raw).Scan(&rev)
+	if err != nil {
+		return pgstore.Anchor{}, fmt.Errorf("resolve anchor %q: %w", raw, err)
+	}
+	return pgstore.Anchor{Doc: raw, Revision: rev, EID: "e1"}, nil
+}
+
+// Thread represents an imported agent session (M0 source + E hypergraph).
+type Thread struct {
+	ThreadID      string         `json:"thread_id"`
+	SourceKind    string         `json:"source_kind"`
+	SourceID      string         `json:"source_id"`
+	SessionID     string         `json:"session_id"`
+	Title         string         `json:"title"`
+	Workspace     string         `json:"workspace"`
+	SourcePath    string         `json:"source_path"`
+	TurnCount     int            `json:"turn_count"`
+	ArtifactCount int            `json:"artifact_count"`
+	Favorite      bool           `json:"favorite"`
+	StartedAt     time.Time      `json:"started_at"`
+	UpdatedAt     time.Time      `json:"updated_at"`
+	ImportedAt    time.Time      `json:"imported_at"`
+	Metadata      map[string]any `json:"metadata,omitempty"`
+}
+
+// UpsertThread stores or updates thread metadata linked to M0 source_id and E session_id.
+func (s *Store) UpsertThread(ctx context.Context, t Thread) error {
+	metaBytes, _ := json.Marshal(t.Metadata)
+	if len(metaBytes) == 0 {
+		metaBytes = []byte("{}")
+	}
+	_, err := s.db.Exec(ctx, `INSERT INTO sm_threads
+		(scope, thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),$14)
+		ON CONFLICT (scope, thread_id) DO UPDATE SET
+			title=EXCLUDED.title, workspace=EXCLUDED.workspace, source_path=EXCLUDED.source_path,
+			turn_count=EXCLUDED.turn_count, artifact_count=EXCLUDED.artifact_count,
+			updated_at=EXCLUDED.updated_at, imported_at=now(), metadata=EXCLUDED.metadata`,
+		s.scope, t.ThreadID, t.SourceKind, t.SourceID, t.SessionID, t.Title, t.Workspace, t.SourcePath,
+		t.TurnCount, t.ArtifactCount, t.Favorite, nonZeroTime(t.StartedAt), nonZeroTime(t.UpdatedAt), metaBytes)
+	return err
+}
+
+// ListThreads lists imported threads filtered optionally by source_kind or keyword.
+func (s *Store) ListThreads(ctx context.Context, sourceKind, query string, limit int) ([]Thread, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	qLike := ""
+	if strings.TrimSpace(query) != "" {
+		qLike = "%" + strings.TrimSpace(query) + "%"
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
+			turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata
+		FROM sm_threads
+		WHERE scope=$1
+			AND ($2 = '' OR source_kind = $2)
+			AND ($3 = '' OR title ILIKE $3 OR workspace ILIKE $3 OR thread_id ILIKE $3)
+		ORDER BY updated_at DESC
+		LIMIT $4`, s.scope, sourceKind, qLike, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Thread
+	for rows.Next() {
+		var t Thread
+		var meta []byte
+		if err := rows.Scan(&t.ThreadID, &t.SourceKind, &t.SourceID, &t.SessionID, &t.Title, &t.Workspace,
+			&t.SourcePath, &t.TurnCount, &t.ArtifactCount, &t.Favorite, &t.StartedAt, &t.UpdatedAt, &t.ImportedAt, &meta); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(meta, &t.Metadata)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// GetThread returns one thread plus its Layer-E session artifacts (ordered by step).
+func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgstore.HGArtifact, error) {
+	var t Thread
+	var meta []byte
+	err := s.db.QueryRow(ctx, `
+		SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
+			turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata
+		FROM sm_threads WHERE scope=$1 AND thread_id=$2`, s.scope, threadID).Scan(
+		&t.ThreadID, &t.SourceKind, &t.SourceID, &t.SessionID, &t.Title, &t.Workspace,
+		&t.SourcePath, &t.TurnCount, &t.ArtifactCount, &t.Favorite, &t.StartedAt, &t.UpdatedAt, &t.ImportedAt, &meta)
+	if err != nil {
+		return Thread{}, nil, err
+	}
+	_ = json.Unmarshal(meta, &t.Metadata)
+
+	rows, err := s.db.Query(ctx, `
+		SELECT artifact_id, kind, step_idx, body, entities, COALESCE(projection_id, '')
+		FROM pm_hg_artifacts WHERE scope=$1 AND session_id=$2
+		ORDER BY step_idx ASC, artifact_id ASC`, s.scope, t.SessionID)
+	if err != nil {
+		return t, nil, err
+	}
+	defer rows.Close()
+	var arts []pgstore.HGArtifact
+	for rows.Next() {
+		var a pgstore.HGArtifact
+		var kind string
+		if err := rows.Scan(&a.ID, &kind, &a.Step, &a.Body, &a.Entities, &a.ProjectionID); err != nil {
+			return t, nil, err
+		}
+		a.Kind = pgstore.HGKind(kind)
+		arts = append(arts, a)
+	}
+	return t, arts, rows.Err()
+}
+
+// SyncCursor tracks incremental file import progress.
+type SyncCursor struct {
+	SourceKind  string
+	SourceKey   string
+	MtimeNs     int64
+	ByteSize    int64
+	ContentHash string
+	StepCursor  int
+}
+
+func (s *Store) GetSyncCursor(ctx context.Context, sourceKind, sourceKey string) (SyncCursor, bool, error) {
+	var c SyncCursor
+	c.SourceKind, c.SourceKey = sourceKind, sourceKey
+	err := s.db.QueryRow(ctx, `SELECT mtime_ns, byte_size, content_hash, step_cursor
+		FROM sm_sync_cursors WHERE scope=$1 AND source_kind=$2 AND source_key=$3`,
+		s.scope, sourceKind, sourceKey).Scan(&c.MtimeNs, &c.ByteSize, &c.ContentHash, &c.StepCursor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return c, false, nil
+	}
+	return c, err == nil, err
+}
+
+func (s *Store) PutSyncCursor(ctx context.Context, c SyncCursor) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO sm_sync_cursors (scope, source_kind, source_key, mtime_ns, byte_size, content_hash, step_cursor, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,now())
+		ON CONFLICT (scope, source_kind, source_key) DO UPDATE SET
+			mtime_ns=EXCLUDED.mtime_ns, byte_size=EXCLUDED.byte_size,
+			content_hash=EXCLUDED.content_hash, step_cursor=EXCLUDED.step_cursor, updated_at=now()`,
+		s.scope, c.SourceKind, c.SourceKey, c.MtimeNs, c.ByteSize, c.ContentHash, c.StepCursor)
+	return err
+}
+
+// WorkingMemory represents one daily Working Memory briefing.
+type WorkingMemory struct {
+	DayKey    string    `json:"day_key"`
+	Content   string    `json:"content"`
+	Source    string    `json:"source"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (s *Store) GetWorkingMemory(ctx context.Context, dayKey string) (WorkingMemory, error) {
+	if dayKey == "" {
+		dayKey = time.Now().Format("2006-01-02")
+	}
+	var wm WorkingMemory
+	wm.DayKey = dayKey
+	err := s.db.QueryRow(ctx, `SELECT content, source, updated_at FROM sm_working_memory WHERE scope=$1 AND day_key=$2`, s.scope, dayKey).
+		Scan(&wm.Content, &wm.Source, &wm.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Fall back to latest available day if today is empty.
+		err2 := s.db.QueryRow(ctx, `SELECT day_key, content, source, updated_at FROM sm_working_memory WHERE scope=$1 ORDER BY day_key DESC LIMIT 1`, s.scope).
+			Scan(&wm.DayKey, &wm.Content, &wm.Source, &wm.UpdatedAt)
+		if errors.Is(err2, pgx.ErrNoRows) {
+			return WorkingMemory{
+				DayKey:  dayKey,
+				Content: "# Working Memory\n\nNo briefing recorded yet. Import agent sessions or add memories to populate today's focus.",
+				Source:  "default",
+			}, nil
+		}
+		return wm, err2
+	}
+	return wm, err
+}
+
+func (s *Store) PutWorkingMemory(ctx context.Context, dayKey, content, source string) (WorkingMemory, error) {
+	if dayKey == "" {
+		dayKey = time.Now().Format("2006-01-02")
+	}
+	if source == "" {
+		source = "manual"
+	}
+	var wm WorkingMemory
+	wm.DayKey, wm.Content, wm.Source = dayKey, content, source
+	err := s.db.QueryRow(ctx, `INSERT INTO sm_working_memory (scope, day_key, content, source, updated_at)
+		VALUES ($1,$2,$3,$4,now())
+		ON CONFLICT (scope, day_key) DO UPDATE SET content=EXCLUDED.content, source=EXCLUDED.source, updated_at=now()
+		RETURNING updated_at`, s.scope, dayKey, content, source).Scan(&wm.UpdatedAt)
+	return wm, err
+}
+
+// Job tracks background import and LLM tasks.
+type Job struct {
+	JobID     string    `json:"job_id"`
+	Kind      string    `json:"kind"`
+	Status    string    `json:"status"`
+	Target    string    `json:"target"`
+	Summary   string    `json:"summary"`
+	ErrorText string    `json:"error_text,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (s *Store) RecordJob(ctx context.Context, j Job) error {
+	if j.JobID == "" {
+		j.JobID = NewID("job")
+	}
+	_, err := s.db.Exec(ctx, `INSERT INTO sm_jobs (job_id, scope, kind, status, target, summary, error_text, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,now(),now())
+		ON CONFLICT (job_id) DO UPDATE SET status=EXCLUDED.status, summary=EXCLUDED.summary, error_text=EXCLUDED.error_text, updated_at=now()`,
+		j.JobID, s.scope, j.Kind, j.Status, j.Target, j.Summary, j.ErrorText)
+	return err
+}
+
+func (s *Store) ListJobs(ctx context.Context, limit int) ([]Job, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	rows, err := s.db.Query(ctx, `SELECT job_id, kind, status, target, summary, error_text, created_at, updated_at
+		FROM sm_jobs WHERE scope=$1 ORDER BY created_at DESC LIMIT $2`, s.scope, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Job
+	for rows.Next() {
+		var j Job
+		if err := rows.Scan(&j.JobID, &j.Kind, &j.Status, &j.Target, &j.Summary, &j.ErrorText, &j.CreatedAt, &j.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+// Proposal is a reviewable LLM suggestion (memory or link) anchored to M0/E before admission to D.
+type Proposal struct {
+	ProposalID   string     `json:"proposal_id"`
+	Kind         string     `json:"kind"`
+	Status       string     `json:"status"`
+	Title        string     `json:"title"`
+	Body         string     `json:"body"`
+	UnitType     string     `json:"unit_type"`
+	Labels       []string   `json:"labels"`
+	ProjectionID string     `json:"projection_id,omitempty"`
+	ThreadID     string     `json:"thread_id,omitempty"`
+	LinkSrc      string     `json:"link_src,omitempty"`
+	LinkKind     string     `json:"link_kind,omitempty"`
+	LinkDst      string     `json:"link_dst,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	ResolvedAt   *time.Time `json:"resolved_at,omitempty"`
+}
+
+func (s *Store) AddProposal(ctx context.Context, p Proposal) (Proposal, error) {
+	if p.ProposalID == "" {
+		p.ProposalID = NewID("prop")
+	}
+	if p.Status == "" {
+		p.Status = "pending"
+	}
+	if p.UnitType == "" {
+		p.UnitType = "insight"
+	}
+	p.Labels = normalizeLabels(p.Labels)
+	err := s.db.QueryRow(ctx, `INSERT INTO sm_proposals
+		(proposal_id, scope, kind, status, title, body, unit_type, labels, projection_id, thread_id, link_src, link_kind, link_dst)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		RETURNING created_at`,
+		p.ProposalID, s.scope, p.Kind, p.Status, p.Title, p.Body, p.UnitType, p.Labels,
+		p.ProjectionID, p.ThreadID, p.LinkSrc, p.LinkKind, p.LinkDst).Scan(&p.CreatedAt)
+	return p, err
+}
+
+func (s *Store) ListProposals(ctx context.Context, status string, limit int) ([]Proposal, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.db.Query(ctx, `SELECT proposal_id, kind, status, title, body, unit_type, labels, projection_id, thread_id, link_src, link_kind, link_dst, created_at, resolved_at
+		FROM sm_proposals WHERE scope=$1 AND ($2='' OR status=$2) ORDER BY created_at DESC LIMIT $3`, s.scope, status, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Proposal
+	for rows.Next() {
+		var p Proposal
+		if err := rows.Scan(&p.ProposalID, &p.Kind, &p.Status, &p.Title, &p.Body, &p.UnitType, &p.Labels,
+			&p.ProjectionID, &p.ThreadID, &p.LinkSrc, &p.LinkKind, &p.LinkDst, &p.CreatedAt, &p.ResolvedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ResolveProposal approves (admitting to Layer D) or rejects a pending proposal.
+func (s *Store) ResolveProposal(ctx context.Context, proposalID string, approve bool) (Proposal, *Memory, error) {
+	var p Proposal
+	err := s.db.QueryRow(ctx, `SELECT proposal_id, kind, status, title, body, unit_type, labels, projection_id, thread_id, link_src, link_kind, link_dst, created_at
+		FROM sm_proposals WHERE scope=$1 AND proposal_id=$2`, s.scope, proposalID).Scan(
+		&p.ProposalID, &p.Kind, &p.Status, &p.Title, &p.Body, &p.UnitType, &p.Labels,
+		&p.ProjectionID, &p.ThreadID, &p.LinkSrc, &p.LinkKind, &p.LinkDst, &p.CreatedAt)
+	if err != nil {
+		return Proposal{}, nil, err
+	}
+	var created *Memory
+	newStatus := "rejected"
+	if approve {
+		newStatus = "approved"
+		if p.Kind == "link" && p.LinkSrc != "" && p.LinkDst != "" && p.LinkKind != "" {
+			m, err := s.LinkMemories(ctx, p.LinkSrc, p.LinkKind, p.LinkDst)
+			if err != nil {
+				return p, nil, err
+			}
+			created = &m
+		} else {
+			m, err := s.AddMemory(ctx, AddMemoryInput{
+				Title:        p.Title,
+				Body:         p.Body,
+				UnitType:     p.UnitType,
+				Labels:       p.Labels,
+				Origin:       "llm_distill",
+				ThreadID:     p.ThreadID,
+				ProjectionID: p.ProjectionID,
+			})
+			if err != nil {
+				return p, nil, err
+			}
+			created = &m
+		}
+	}
+	now := time.Now()
+	_, err = s.db.Exec(ctx, `UPDATE sm_proposals SET status=$3, resolved_at=$4 WHERE scope=$1 AND proposal_id=$2`, s.scope, proposalID, newStatus, now)
+	p.Status = newStatus
+	p.ResolvedAt = &now
+	return p, created, err
+}
+
+// APIAuditEntry records an HTTP or MCP request for the Desktop API Inspector.
+type APIAuditEntry struct {
+	ID         int64     `json:"id"`
+	Transport  string    `json:"transport"`
+	Method     string    `json:"method"`
+	Path       string    `json:"path"`
+	StatusCode int       `json:"status_code"`
+	DurationMs float64   `json:"duration_ms"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+func (s *Store) RecordAudit(ctx context.Context, e APIAuditEntry) {
+	_, _ = s.db.Exec(ctx, `INSERT INTO sm_api_audit (scope, transport, method, path, status_code, duration_ms) VALUES ($1,$2,$3,$4,$5,$6)`,
+		s.scope, e.Transport, e.Method, e.Path, e.StatusCode, e.DurationMs)
+	// Keep audit ring bounded to latest 500 entries.
+	_, _ = s.db.Exec(ctx, `DELETE FROM sm_api_audit WHERE id IN (SELECT id FROM sm_api_audit ORDER BY id DESC OFFSET 500)`)
+}
+
+func (s *Store) ListAudit(ctx context.Context, limit int) ([]APIAuditEntry, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.Query(ctx, `SELECT id, transport, method, path, status_code, duration_ms, created_at FROM sm_api_audit ORDER BY id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []APIAuditEntry
+	for rows.Next() {
+		var e APIAuditEntry
+		if err := rows.Scan(&e.ID, &e.Transport, &e.Method, &e.Path, &e.StatusCode, &e.DurationMs, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// GuardCheckRequest runs SMASH/core/guard deterministic tool-boundary write verification against live Layer-D state.
+type GuardCheckRequest struct {
+	Tools     map[string]guard.Mode `json:"tools"`
+	IdentArgs []string              `json:"ident_args,omitempty"`
+	Calls     []guard.Call          `json:"calls"`
+	Kind      guard.Kind            `json:"kind,omitempty"`
+	Policy    guard.Policy          `json:"policy,omitempty"`
+}
+
+// GuardCheckResponse wraps SMASH guard.Verdict plus active withhold notices from live Layer-D records.
+type GuardCheckResponse struct {
+	Allowed  bool           `json:"allowed"`
+	Blocks   []guard.Block  `json:"blocks"`
+	Notices  []guard.Notice `json:"notices"`
+	Withheld []string       `json:"withheld_records"`
+	Checked  int            `json:"records_checked"`
+}
+
+// EvaluateWriteGuard projects live Layer-D active entries + typed links into SMASH/core/guard and evaluates tool calls.
+func (s *Store) EvaluateWriteGuard(ctx context.Context, req GuardCheckRequest) (GuardCheckResponse, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT d.doc_id, d.head_revision, e.eid, e.body, pm_entry_reason($1, e.doc_id, e.revision, e.eid)
+		FROM pm_documents d
+		JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+		WHERE d.scope=$1 AND e.status='active'`, s.scope)
+	if err != nil {
+		return GuardCheckResponse{}, err
+	}
+	defer rows.Close()
+
+	var gs guard.Store
+	for rows.Next() {
+		var doc, eid, body string
+		var rev int
+		var reason *string
+		if err := rows.Scan(&doc, &rev, &eid, &body, &reason); err != nil {
+			return GuardCheckResponse{}, err
+		}
+		gs.Records = append(gs.Records, guard.Record{
+			ID:    doc,
+			Text:  body,
+			Valid: reason == nil,
+		})
+	}
+	lrows, err := s.db.Query(ctx, `
+		SELECT l.doc_id, l.kind, l.dst_doc_id
+		FROM pm_links l
+		JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision
+		WHERE l.scope=$1`, s.scope)
+	if err == nil {
+		defer lrows.Close()
+		for lrows.Next() {
+			var src, kind, dst string
+			if lrows.Scan(&src, &kind, &dst) == nil {
+				gs.Links = append(gs.Links, guard.Link{Source: src, Kind: kind, Target: dst})
+			}
+		}
+	}
+
+	kind := req.Kind
+	if kind == "" {
+		kind = guard.Task
+	}
+	tools := req.Tools
+	if len(tools) == 0 {
+		tools = map[string]guard.Mode{}
+		for _, c := range req.Calls {
+			tools[c.Tool] = guard.Write
+		}
+	}
+	cfg := guard.Config{
+		Kind:      kind,
+		Tools:     tools,
+		IdentArgs: req.IdentArgs,
+		Policy:    req.Policy,
+	}
+	verdict := guard.Evaluate(gs, cfg, req.Calls)
+	notices := guard.NoticesFor(gs, tools)
+	wmap := guard.Withheld(gs)
+	var wids []string
+	for id := range wmap {
+		wids = append(wids, id)
+	}
+	return GuardCheckResponse{
+		Allowed:  !verdict.Blocked,
+		Blocks:   verdict.Blocks,
+		Notices:  notices,
+		Withheld: wids,
+		Checked:  len(gs.Records),
+	}, nil
+}
+
+// SHA256Hex returns the lowercase hex SHA-256 digest of b.
+func SHA256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func firstLine(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	runes := []rune(s)
+	if len(runes) > maxLen {
+		return string(runes[:maxLen-1]) + "…"
+	}
+	return s
+}
+
+func normalizeLabels(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, l := range in {
+		l = strings.TrimSpace(strings.ToLower(l))
+		if l != "" && !seen[l] {
+			seen[l] = true
+			out = append(out, l)
+		}
+	}
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func containsString(ss []string, target string) bool {
+	for _, s := range ss {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func nonZeroTime(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Now()
+	}
+	return t
+}

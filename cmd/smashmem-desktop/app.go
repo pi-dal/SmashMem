@@ -1,0 +1,548 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/egoist/mygo/ui"
+	"github.com/oneo-me/onevra/source/components/graph"
+	"github.com/pi-dal/smashmem/internal/api"
+	"github.com/pi-dal/smashmem/internal/config"
+	"github.com/pi-dal/smashmem/internal/importers"
+	"github.com/pi-dal/smashmem/internal/store"
+)
+
+const (
+	pageWorkingMemory = "Working Memory"
+	pageGraph         = "Three-Layer Graph"
+	pageMemories      = "Memories"
+	pageThreads       = "Threads"
+	pageGuard         = "Write Guard"
+	pageAPI           = "API Inspector"
+	pageSettings      = "Settings"
+)
+
+type statusPayload struct {
+	Status          string              `json:"status"`
+	Version         string              `json:"version"`
+	APIURL          string              `json:"api_url"`
+	DocsURL         string              `json:"docs_url"`
+	OpenAPIURL      string              `json:"openapi_url"`
+	MCPHTTPURL      string              `json:"mcp_http_url"`
+	PostgresVersion string              `json:"postgres_version"`
+	Watching        bool                `json:"watching"`
+	LLM             map[string]any      `json:"llm"`
+	Adapters        []store.AdapterInfo `json:"adapters"`
+	Analyzers       []store.AnalyzerInfo `json:"analyzers"`
+	Stats           store.Stats         `json:"stats"`
+}
+
+type application struct {
+	apiURL  string
+	client  *http.Client
+	events  chan func()
+	notify  func()
+	daemon  *exec.Cmd
+
+	page       string
+	busy       bool
+	errMsg     string
+	noticeMsg  string
+	online     bool
+	status     statusPayload
+
+	// Working Memory + Proposals
+	wm        store.WorkingMemory
+	wmEditor  string
+	proposals []store.Proposal
+
+	// Three-Layer Graph Workbench
+	graphData      store.ThreeLayerGraph
+	graphMode      string // "layered" | "force"
+	forceState     graph.State
+	showD          bool
+	showE          bool
+	showM0         bool
+	showOverlays   bool
+	graphSearch    string
+	selectedNodeID string
+	highlightNodes map[string]bool
+	analysisResult *store.AnalysisResult
+	closureResult  *pgstore.Delivery
+	newEdgeName    string
+	newOverlayName string
+
+	// Memories (Layer D)
+	memories       []store.Memory
+	selectedMemory *store.Memory
+	memHistory     []store.Memory
+	memSearch      string
+	memTitleInput  string
+	memBodyInput   string
+	memLabelsInput string
+	memLinkDst     string
+
+	// Threads (M0 + E)
+	threads          []store.Thread
+	threadFilter     string // "" | pi | codex | claude | agy
+	selectedThread   *store.Thread
+	threadArtifacts  []pgstore.HGArtifact
+	lastImportReport *importers.ImportReport
+
+	// Write Guard
+	guardToolInput  string
+	guardArgInput   string
+	guardIdentInput string
+	guardResult     *store.GuardCheckResponse
+
+	// API Inspector
+	endpoints    []api.EndpointDoc
+	auditLogs    []store.APIAuditEntry
+	apiPathInput string
+	apiBodyInput string
+	apiMethod    string
+	apiResponse  string
+
+	// Settings & LLM
+	cfgView       config.Config
+	llmBaseInput  string
+	llmModelInput string
+	llmKeyInput   string
+	llmEnabled    bool
+}
+
+func newApplication(apiURL string) *application {
+	a := &application{
+		apiURL:          strings.TrimRight(apiURL, "/"),
+		client:          &http.Client{Timeout: 30 * time.Second},
+		events:          make(chan func(), 128),
+		notify:          func() {},
+		page:            pageGraph,
+		graphMode:       "layered",
+		showD:           true,
+		showE:           true,
+		showM0:          true,
+		showOverlays:    true,
+		highlightNodes:  map[string]bool{},
+		apiMethod:       "GET",
+		guardToolInput:  "restore_snapshot",
+		guardArgInput:   "cluster=db1",
+		guardIdentInput: "cluster",
+		apiPathInput:    "/status",
+	}
+	return a
+}
+
+func (a *application) post(fn func()) {
+	select {
+	case a.events <- fn:
+		if a.notify != nil {
+			a.notify()
+		}
+	default:
+	}
+}
+
+func (a *application) frame(c *ui.Context) *ui.Theme {
+	for {
+		select {
+		case fn := <-a.events:
+			fn()
+		default:
+			return smashTheme(c)
+		}
+	}
+}
+
+func (a *application) shutdown() {
+	if a.daemon != nil && a.daemon.Process != nil {
+		_ = a.daemon.Process.Kill()
+	}
+}
+
+func (a *application) selectPage(p string) {
+	a.page = p
+	a.errMsg = ""
+	a.refreshCurrentPage()
+}
+
+func (a *application) refreshAll() {
+	a.busy = true
+	a.errMsg = ""
+	go func() {
+		var st statusPayload
+		err := a.getJSON("/status", &st)
+		if err != nil {
+			a.post(func() {
+				a.busy = false
+				a.online = false
+				a.errMsg = "Cannot reach smashmemd at " + a.apiURL + " — run 'smashmem serve' or click Start Local Daemon."
+			})
+			return
+		}
+		a.post(func() {
+			a.online = true
+			a.status = st
+			a.busy = false
+		})
+		a.loadPageData(a.page)
+	}()
+}
+
+func (a *application) refreshCurrentPage() {
+	go a.loadPageData(a.page)
+}
+
+func (a *application) loadPageData(p string) {
+	switch p {
+	case pageWorkingMemory:
+		var wm store.WorkingMemory
+		_ = a.getJSON("/api/v1/working-memory", &wm)
+		var pr struct {
+			Proposals []store.Proposal `json:"proposals"`
+		}
+		_ = a.getJSON("/api/v1/proposals?status=pending", &pr)
+		a.post(func() {
+			a.wm = wm
+			a.wmEditor = wm.Content
+			a.proposals = pr.Proposals
+		})
+	case pageGraph:
+		q := fmt.Sprintf("/api/v1/graph/layers?d=%s&e=%s&m0=%s&q=%s",
+			bool01(a.showD), bool01(a.showE), bool01(a.showM0), url.QueryEscape(a.graphSearch))
+		if !a.showOverlays {
+			q += "&overlays=none"
+		}
+		var g store.ThreeLayerGraph
+		if err := a.getJSON(q, &g); err != nil {
+			a.post(func() { a.errMsg = err.Error() })
+			return
+		}
+		a.post(func() {
+			a.graphData = g
+			if a.selectedNodeID == "" && len(g.Nodes) > 0 {
+				a.selectedNodeID = g.Nodes[0].ID
+			}
+		})
+	case pageMemories:
+		q := "/api/v1/memories?limit=60"
+		if s := strings.TrimSpace(a.memSearch); s != "" {
+			q += "&q=" + url.QueryEscape(s)
+		}
+		var out struct {
+			Memories []store.Memory `json:"memories"`
+		}
+		if err := a.getJSON(q, &out); err != nil {
+			a.post(func() { a.errMsg = err.Error() })
+			return
+		}
+		a.post(func() {
+			a.memories = out.Memories
+			if a.selectedMemory == nil && len(out.Memories) > 0 {
+				m := out.Memories[0]
+				a.selectedMemory = &m
+			}
+		})
+	case pageThreads:
+		q := "/api/v1/threads?limit=60"
+		if a.threadFilter != "" {
+			q += "&source=" + url.QueryEscape(a.threadFilter)
+		}
+		var out struct {
+			Threads []store.Thread `json:"threads"`
+		}
+		if err := a.getJSON(q, &out); err != nil {
+			a.post(func() { a.errMsg = err.Error() })
+			return
+		}
+		a.post(func() {
+			a.threads = out.Threads
+		})
+	case pageAPI:
+		var eps struct {
+			Endpoints []api.EndpointDoc `json:"endpoints"`
+		}
+		_ = a.getJSON("/api/v1/endpoints", &eps)
+		var aud struct {
+			Requests []store.APIAuditEntry `json:"requests"`
+		}
+		_ = a.getJSON("/api/v1/audit/requests?limit=40", &aud)
+		a.post(func() {
+			a.endpoints = eps.Endpoints
+			a.auditLogs = aud.Requests
+		})
+	case pageSettings:
+		var cfg config.Config
+		if err := a.getJSON("/api/v1/config", &cfg); err == nil {
+			a.post(func() {
+				a.cfgView = cfg
+				a.llmEnabled = cfg.LLM.Enabled
+				a.llmBaseInput = cfg.LLM.BaseURL
+				a.llmModelInput = cfg.LLM.Model
+				a.llmKeyInput = cfg.LLM.APIKey
+			})
+		}
+	}
+}
+
+func (a *application) startLocalDaemon() {
+	go func() {
+		bin, err := exec.LookPath("smashmem")
+		if err != nil {
+			bin = "./bin/smashmem"
+		}
+		cmd := exec.Command(bin, "serve")
+		if err := cmd.Start(); err != nil {
+			a.post(func() { a.errMsg = "Failed to start smashmem serve: " + err.Error() })
+			return
+		}
+		a.post(func() {
+			a.daemon = cmd
+			a.noticeMsg = "Started local smashmemd..."
+		})
+		for range 25 {
+			time.Sleep(300 * time.Millisecond)
+			var h map[string]any
+			if a.getJSON("/health", &h) == nil {
+				a.refreshAll()
+				return
+			}
+		}
+	}()
+}
+
+func (a *application) runImport(source string) {
+	a.busy = true
+	a.noticeMsg = "Importing " + source + " sessions..."
+	go func() {
+		var rep importers.ImportReport
+		err := a.postJSON("/api/v1/import", map[string]any{"source": source, "limit": 30}, &rep)
+		a.post(func() {
+			a.busy = false
+			if err != nil {
+				a.errMsg = err.Error()
+				return
+			}
+			a.lastImportReport = &rep
+			a.noticeMsg = fmt.Sprintf("Imported %d sessions (skipped %d, errors %d)", rep.Imported, rep.Skipped, rep.Errors)
+		})
+		a.refreshAll()
+	}()
+}
+
+func (a *application) runAnalyzer(name, nodeID string) {
+	go func() {
+		var res store.AnalysisResult
+		err := a.postJSON("/api/v1/graph/analyzers/"+url.PathEscape(name)+"/run", store.AnalysisRequest{NodeID: nodeID}, &res)
+		a.post(func() {
+			if err != nil {
+				a.errMsg = err.Error()
+				return
+			}
+			a.analysisResult = &res
+			hl := map[string]bool{}
+			for _, id := range res.HighlightNodes {
+				hl[id] = true
+			}
+			a.highlightNodes = hl
+			a.noticeMsg = res.Summary
+		})
+	}()
+}
+
+func (a *application) runClosureCheck(doc string) {
+	go func() {
+		var del pgstore.Delivery
+		err := a.postJSON("/api/v1/graph/closure", map[string]any{"docs": []string{doc}}, &del)
+		a.post(func() {
+			if err != nil {
+				a.errMsg = err.Error()
+				return
+			}
+			a.closureResult = &del
+			a.noticeMsg = fmt.Sprintf("Cl_T(%s): %d admitted nodes, %d withheld seeds", doc, len(del.Closure.Nodes), len(del.Withheld))
+		})
+	}()
+}
+
+func (a *application) addMemoryAction() {
+	body := strings.TrimSpace(a.memBodyInput)
+	if body == "" {
+		a.errMsg = "Memory body cannot be empty"
+		return
+	}
+	title := strings.TrimSpace(a.memTitleInput)
+	var labels []string
+	for _, l := range strings.Split(a.memLabelsInput, ",") {
+		if l = strings.TrimSpace(l); l != "" {
+			labels = append(labels, l)
+		}
+	}
+	go func() {
+		var m store.Memory
+		err := a.postJSON("/api/v1/memories", store.AddMemoryInput{
+			Title: title, Body: body, UnitType: "decision", Labels: labels, Origin: "desktop",
+		}, &m)
+		a.post(func() {
+			if err != nil {
+				a.errMsg = err.Error()
+				return
+			}
+			a.memTitleInput = ""
+			a.memBodyInput = ""
+			a.memLabelsInput = ""
+			a.selectedMemory = &m
+			a.noticeMsg = "Saved Layer-D memory " + m.Doc
+		})
+		a.refreshAll()
+	}()
+}
+
+func (a *application) selectThread(t store.Thread) {
+	a.selectedThread = &t
+	go func() {
+		var out struct {
+			Thread    store.Thread         `json:"thread"`
+			Artifacts []pgstore.HGArtifact `json:"artifacts"`
+		}
+		if err := a.getJSON("/api/v1/threads/"+url.PathEscape(t.ThreadID), &out); err == nil {
+			a.post(func() {
+				a.selectedThread = &out.Thread
+				a.threadArtifacts = out.Artifacts
+			})
+		}
+	}()
+}
+
+func (a *application) runGuardCheckAction() {
+	tool := strings.TrimSpace(a.guardToolInput)
+	if tool == "" {
+		return
+	}
+	callArgs := map[string]any{}
+	for _, pair := range strings.Split(a.guardArgInput, ",") {
+		if k, v, ok := strings.Cut(pair, "="); ok {
+			callArgs[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	var idents []string
+	for _, k := range strings.Split(a.guardIdentInput, ",") {
+		if k = strings.TrimSpace(k); k != "" {
+			idents = append(idents, k)
+		}
+	}
+	go func() {
+		var res store.GuardCheckResponse
+		err := a.postJSON("/api/v1/guard/check", map[string]any{
+			"tools":      map[string]string{tool: "write"},
+			"ident_args": idents,
+			"calls":      []map[string]any{{"tool": tool, "args": callArgs}},
+		}, &res)
+		a.post(func() {
+			if err != nil {
+				a.errMsg = err.Error()
+				return
+			}
+			a.guardResult = &res
+		})
+	}()
+}
+
+func (a *application) sendAPIInspectorRequest() {
+	method := a.apiMethod
+	path := strings.TrimSpace(a.apiPathInput)
+	if path == "" {
+		path = "/status"
+	}
+	body := strings.TrimSpace(a.apiBodyInput)
+	go func() {
+		var rdr io.Reader
+		if body != "" && method != "GET" && method != "DELETE" {
+			rdr = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, a.apiURL+path, rdr)
+		if err != nil {
+			a.post(func() { a.apiResponse = "Error: " + err.Error() })
+			return
+		}
+		if rdr != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		start := time.Now()
+		resp, err := a.client.Do(req)
+		if err != nil {
+			a.post(func() { a.apiResponse = "Error: " + err.Error() })
+			return
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		var pretty bytes.Buffer
+		if json.Indent(&pretty, raw, "", "  ") != nil {
+			pretty.Write(raw)
+		}
+		out := fmt.Sprintf("HTTP %d (%d ms)\n%s", resp.StatusCode, time.Since(start).Milliseconds(), pretty.String())
+		a.post(func() { a.apiResponse = out })
+		a.loadPageData(pageAPI)
+	}()
+}
+
+func (a *application) getJSON(path string, dst any) error {
+	resp, err := a.client.Get(a.apiURL + path)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return json.NewDecoder(resp.Body).Decode(dst)
+}
+
+func (a *application) postJSON(path string, body any, dst any) error {
+	return a.sendJSON(http.MethodPost, path, body, dst)
+}
+
+func (a *application) putJSON(path string, body any, dst any) error {
+	return a.sendJSON(http.MethodPut, path, body, dst)
+}
+
+func (a *application) sendJSON(method, path string, body any, dst any) error {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(method, a.apiURL+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	if dst == nil {
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(dst)
+}
+
+func bool01(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}

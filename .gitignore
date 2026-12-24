@@ -1,0 +1,6 @@
+bin/
+dist/
+*.app/
+.DS_Store
+*.log
+coverage.out

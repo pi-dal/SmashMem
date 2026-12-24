@@ -1,0 +1,177 @@
+-- SmashMem Companion Schema (sm_*)
+-- Coexists alongside SMASH/pgstore's 14 immutable pm_* tables with ZERO modifications to pm_*.
+
+CREATE TABLE IF NOT EXISTS sm_threads (
+    scope         TEXT NOT NULL,
+    thread_id     TEXT NOT NULL,
+    source_kind   TEXT NOT NULL, -- pi | codex | claude | agy | manual
+    source_id     TEXT NOT NULL, -- links to pm_sources.source_id (M0)
+    session_id    TEXT NOT NULL, -- links to pm_hg_artifacts.session_id (E)
+    title         TEXT NOT NULL DEFAULT '',
+    workspace     TEXT NOT NULL DEFAULT '',
+    source_path   TEXT NOT NULL DEFAULT '',
+    turn_count    INT NOT NULL DEFAULT 0,
+    artifact_count INT NOT NULL DEFAULT 0,
+    favorite      BOOLEAN NOT NULL DEFAULT FALSE,
+    started_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    imported_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    metadata      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    PRIMARY KEY (scope, thread_id)
+);
+CREATE INDEX IF NOT EXISTS sm_threads_source_kind_idx ON sm_threads (scope, source_kind, updated_at DESC);
+CREATE INDEX IF NOT EXISTS sm_threads_workspace_idx ON sm_threads (scope, workspace);
+
+CREATE TABLE IF NOT EXISTS sm_sync_cursors (
+    scope        TEXT NOT NULL,
+    source_kind  TEXT NOT NULL,
+    source_key   TEXT NOT NULL,
+    mtime_ns     BIGINT NOT NULL DEFAULT 0,
+    byte_size    BIGINT NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL DEFAULT '',
+    step_cursor  INT NOT NULL DEFAULT 0,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, source_kind, source_key)
+);
+
+CREATE TABLE IF NOT EXISTS sm_memory_meta (
+    scope       TEXT NOT NULL,
+    doc         TEXT NOT NULL,
+    revision    INT NOT NULL,
+    eid         TEXT NOT NULL,
+    title       TEXT NOT NULL DEFAULT '',
+    unit_type   TEXT NOT NULL DEFAULT 'fact', -- fact | decision | preference | procedure | insight | event | plan | context
+    importance  DOUBLE PRECISION NOT NULL DEFAULT 0.6,
+    labels      TEXT[] NOT NULL DEFAULT '{}',
+    origin      TEXT NOT NULL DEFAULT 'manual', -- manual | mcp | cli | llm_distill
+    favorite    BOOLEAN NOT NULL DEFAULT FALSE,
+    thread_id   TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, doc, revision, eid)
+);
+CREATE INDEX IF NOT EXISTS sm_memory_meta_labels_idx ON sm_memory_meta USING GIN (labels);
+CREATE INDEX IF NOT EXISTS sm_memory_meta_unit_type_idx ON sm_memory_meta (scope, unit_type, created_at DESC);
+
+-- Extension Point 1: Custom Edge Vocabulary beyond SMASH's 5 core link kinds.
+CREATE TABLE IF NOT EXISTS sm_ext_edge_types (
+    scope              TEXT NOT NULL,
+    name               TEXT NOT NULL,
+    description        TEXT NOT NULL DEFAULT '',
+    color              TEXT NOT NULL DEFAULT '#3e63dd',
+    propagates_closure BOOLEAN NOT NULL DEFAULT FALSE,
+    directed           BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, name)
+);
+
+CREATE TABLE IF NOT EXISTS sm_ext_links (
+    id          BIGSERIAL PRIMARY KEY,
+    scope       TEXT NOT NULL,
+    src_layer   TEXT NOT NULL, -- M0 | E | D | OVERLAY
+    src_id      TEXT NOT NULL,
+    dst_layer   TEXT NOT NULL, -- M0 | E | D | OVERLAY
+    dst_id      TEXT NOT NULL,
+    edge_type   TEXT NOT NULL,
+    weight      DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+    metadata    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sm_ext_links_src_idx ON sm_ext_links (scope, src_layer, src_id);
+CREATE INDEX IF NOT EXISTS sm_ext_links_dst_idx ON sm_ext_links (scope, dst_layer, dst_id);
+
+-- Extension Point 2: Pluggable Graph Overlays (entities, communities, labels, wiki, user overlays).
+CREATE TABLE IF NOT EXISTS sm_overlays (
+    scope       TEXT NOT NULL,
+    overlay_id  TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    kind        TEXT NOT NULL DEFAULT 'custom', -- entities | communities | labels | working_memory | custom
+    description TEXT NOT NULL DEFAULT '',
+    enabled     BOOLEAN NOT NULL DEFAULT TRUE,
+    color       TEXT NOT NULL DEFAULT '#0c6c86',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, overlay_id)
+);
+
+CREATE TABLE IF NOT EXISTS sm_overlay_nodes (
+    scope       TEXT NOT NULL,
+    overlay_id  TEXT NOT NULL,
+    node_id     TEXT NOT NULL,
+    label       TEXT NOT NULL,
+    node_type   TEXT NOT NULL DEFAULT 'entity',
+    anchor_layer TEXT NOT NULL DEFAULT 'D', -- D | E | M0
+    anchor_id   TEXT NOT NULL DEFAULT '',
+    properties  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, overlay_id, node_id),
+    FOREIGN KEY (scope, overlay_id) REFERENCES sm_overlays (scope, overlay_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS sm_overlay_edges (
+    id          BIGSERIAL PRIMARY KEY,
+    scope       TEXT NOT NULL,
+    overlay_id  TEXT NOT NULL,
+    src_node_id TEXT NOT NULL,
+    dst_node_id TEXT NOT NULL,
+    relation    TEXT NOT NULL DEFAULT 'relates_to',
+    properties  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    FOREIGN KEY (scope, overlay_id) REFERENCES sm_overlays (scope, overlay_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS sm_overlay_edges_idx ON sm_overlay_edges (scope, overlay_id);
+
+-- Working Memory daily focus surface (Nowledge Mem parity).
+CREATE TABLE IF NOT EXISTS sm_working_memory (
+    scope      TEXT NOT NULL,
+    day_key    TEXT NOT NULL,
+    content    TEXT NOT NULL,
+    source     TEXT NOT NULL DEFAULT 'manual', -- manual | llm_brief
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, day_key)
+);
+
+-- Background Jobs (session import + Hybrid LLM distillation/briefing/link suggestions).
+CREATE TABLE IF NOT EXISTS sm_jobs (
+    job_id     TEXT PRIMARY KEY,
+    scope      TEXT NOT NULL,
+    kind       TEXT NOT NULL, -- import | llm_distill | llm_brief | llm_links
+    status     TEXT NOT NULL DEFAULT 'queued', -- queued | running | done | failed | skipped
+    target     TEXT NOT NULL DEFAULT '',
+    summary    TEXT NOT NULL DEFAULT '',
+    error_text TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sm_jobs_scope_idx ON sm_jobs (scope, created_at DESC);
+
+-- LLM Proposals queue (suggested memories / links anchored to M0/E before admission into D).
+CREATE TABLE IF NOT EXISTS sm_proposals (
+    proposal_id   TEXT PRIMARY KEY,
+    scope         TEXT NOT NULL,
+    kind          TEXT NOT NULL, -- memory | link
+    status        TEXT NOT NULL DEFAULT 'pending', -- pending | approved | rejected
+    title         TEXT NOT NULL DEFAULT '',
+    body          TEXT NOT NULL DEFAULT '',
+    unit_type     TEXT NOT NULL DEFAULT 'insight',
+    labels        TEXT[] NOT NULL DEFAULT '{}',
+    projection_id TEXT NOT NULL DEFAULT '',
+    thread_id     TEXT NOT NULL DEFAULT '',
+    link_src      TEXT NOT NULL DEFAULT '',
+    link_kind     TEXT NOT NULL DEFAULT '',
+    link_dst      TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at   TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS sm_proposals_status_idx ON sm_proposals (scope, status, created_at DESC);
+
+-- API & MCP Request Audit ring (for Desktop API Inspector).
+CREATE TABLE IF NOT EXISTS sm_api_audit (
+    id          BIGSERIAL PRIMARY KEY,
+    scope       TEXT NOT NULL,
+    transport   TEXT NOT NULL DEFAULT 'http', -- http | mcp
+    method      TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    status_code INT NOT NULL,
+    duration_ms DOUBLE PRECISION NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sm_api_audit_idx ON sm_api_audit (created_at DESC);

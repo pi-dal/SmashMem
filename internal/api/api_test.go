@@ -1,0 +1,142 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/buildsense-ai/pledge-mem/pgstore/pgtest"
+	"github.com/pi-dal/smashmem/internal/api"
+	"github.com/pi-dal/smashmem/internal/config"
+	"github.com/pi-dal/smashmem/internal/importers"
+	"github.com/pi-dal/smashmem/internal/llm"
+	"github.com/pi-dal/smashmem/internal/mcp"
+	"github.com/pi-dal/smashmem/internal/store"
+)
+
+func TestHTTPAPIAndDualMCPTransports(t *testing.T) {
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "api-test")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	cfg := config.Default()
+	imp := importers.NewManager(s, cfg.Sources)
+	llmSvc := llm.New(s, cfg.LLM)
+	httpSrv := api.New(cfg, s, imp, llmSvc, "16.15")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	// 1. OpenAPI 3.1 + /docs HTML explorer
+	resp, err := http.Get(ts.URL + "/openapi.json")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /openapi.json failed: %v", err)
+	}
+	var spec map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&spec); err != nil {
+		t.Fatalf("decode openapi: %v", err)
+	}
+	resp.Body.Close()
+	if spec["openapi"] != "3.1.0" {
+		t.Fatalf("expected openapi 3.1.0, got %v", spec["openapi"])
+	}
+
+	docsResp, err := http.Get(ts.URL + "/docs")
+	if err != nil || docsResp.StatusCode != 200 {
+		t.Fatalf("GET /docs failed: %v", err)
+	}
+	docsResp.Body.Close()
+
+	// 2. Create memory via REST API
+	addBody := `{"doc":"mem-api-1","title":"API Test Memory","body":"Use SMASH three-layer graph","unit_type":"decision","labels":["smash","api"]}`
+	postResp, err := http.Post(ts.URL+"/api/v1/memories", "application/json", strings.NewReader(addBody))
+	if err != nil || postResp.StatusCode != 201 {
+		t.Fatalf("POST /api/v1/memories failed: status=%v err=%v", postResp.StatusCode, err)
+	}
+	postResp.Body.Close()
+
+	// 3. Query Three-Layer Graph via REST API
+	gResp, err := http.Get(ts.URL + "/api/v1/graph/layers")
+	if err != nil || gResp.StatusCode != 200 {
+		t.Fatalf("GET /api/v1/graph/layers failed: %v", err)
+	}
+	var g store.ThreeLayerGraph
+	if err := json.NewDecoder(gResp.Body).Decode(&g); err != nil {
+		t.Fatalf("decode graph: %v", err)
+	}
+	gResp.Body.Close()
+	if g.Counts["D"] != 1 || g.Counts["M0"] != 1 {
+		t.Fatalf("expected D=1 M0=1 in graph, got %+v", g.Counts)
+	}
+
+	// 4. Refresh Working Memory (deterministic fallback offline)
+	wmResp, err := http.Post(ts.URL+"/api/v1/working-memory/refresh", "application/json", strings.NewReader(`{}`))
+	if err != nil || wmResp.StatusCode != 200 {
+		t.Fatalf("POST /api/v1/working-memory/refresh failed: %v", err)
+	}
+	wmResp.Body.Close()
+
+	// 5. Streamable HTTP MCP (/mcp)
+	mcpReq := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+	mResp, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(mcpReq))
+	if err != nil || mResp.StatusCode != 200 {
+		t.Fatalf("POST /mcp failed: %v", err)
+	}
+	var mcpOut struct {
+		Result struct {
+			Tools []map[string]any `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(mResp.Body).Decode(&mcpOut); err != nil {
+		t.Fatalf("decode mcp: %v", err)
+	}
+	mResp.Body.Close()
+	if len(mcpOut.Result.Tools) < 15 {
+		t.Fatalf("expected >=15 MCP tools, got %d", len(mcpOut.Result.Tools))
+	}
+
+	// 6. Stdio MCP transport
+	mcpSrv := mcp.New(s, imp, llmSvc)
+	stdioIn := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_search","arguments":{"query":"three-layer"}}}`,
+	}, "\n") + "\n"
+	var stdioOut bytes.Buffer
+	if err := mcpSrv.ServeStdio(ctx, strings.NewReader(stdioIn), &stdioOut); err != nil {
+		t.Fatalf("ServeStdio: %v", err)
+	}
+	if !strings.Contains(stdioOut.String(), "mem-api-1") {
+		t.Fatalf("expected stdio MCP memory_search to return mem-api-1, got: %s", stdioOut.String())
+	}
+
+	// 7. Audit log recorded HTTP & MCP traffic
+	auditResp, err := http.Get(ts.URL + "/api/v1/audit/requests")
+	if err != nil || auditResp.StatusCode != 200 {
+		t.Fatalf("GET /api/v1/audit/requests failed: %v", err)
+	}
+	var auditData struct {
+		Requests []store.APIAuditEntry `json:"requests"`
+	}
+	_ = json.NewDecoder(auditResp.Body).Decode(&auditData)
+	auditResp.Body.Close()
+	if len(auditData.Requests) < 3 {
+		t.Fatalf("expected >=3 audited requests, got %d", len(auditData.Requests))
+	}
+}
