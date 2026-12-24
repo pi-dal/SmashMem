@@ -17,28 +17,35 @@ func main() {
 	mygo.App.WhenReady(func() {
 		shell := sidebar.NewShell(sidebar.ShellOptions{
 			Title:        "SmashMem",
-			Width:        1440,
-			Height:       920,
-			MinWidth:     1080,
-			MinHeight:    700,
-			StateKey:     "smashmem-desktop",
-			LeftWidth:    232,
-			LeftMinWidth: 200,
-			LeftMaxWidth: 300,
+			Width:        1360,
+			Height:       840,
+			MinWidth:     1040,
+			MinHeight:    680,
+			StateKey:     "smashmem-desktop-v2",
+			LeftWidth:    216,
+			LeftMinWidth: 196,
+			LeftMaxWidth: 260,
 			Theme:        a.frame,
-			ContentTitle: a.windowTitle,
 			Left: func(c *ui.Context) {
 				ui.Column(c).Fill().Padding(sidebar.HeaderHeight(c), 0, 0, 0).Children(func() { a.sidebar(c) })
 			},
 			Content: func(c *ui.Context) {
-				ui.Column(c).Fill().Padding(sidebar.HeaderHeight(c), 0, 0, 0).Children(func() { a.workspace(c) })
+				ui.Box(c).Fill().Children(func() {
+					a.workspace(c)
+					if a.jobsOpen {
+						a.renderJobsPopover(c, nmemPalette(c.Theme().Dark))
+					}
+					if a.searchOpen {
+						a.renderSearchModal(c, nmemPalette(c.Theme().Dark))
+					}
+				})
 			},
 		})
 		win := shell.Window()
 		a.notify = win.Invalidate
 		win.OnClose(func(*mygo.CloseEvent) { a.shutdown() })
 
-		// Optional menu bar tray icon (quick open, sync 4 agents, open /docs).
+		// Menu bar tray icon
 		menu := mygo.NewMenu([]*mygo.MenuItem{
 			{Label: "Open SmashMem", Click: func(*mygo.MenuItem, *mygo.Window) { win.Show() }},
 			{Label: "Sync Agent Sessions (pi/codex/claude/agy)", Click: func(*mygo.MenuItem, *mygo.Window) { a.runImport("all") }},

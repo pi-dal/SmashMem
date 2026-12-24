@@ -21,47 +21,75 @@ import (
 )
 
 const (
-	pageWorkingMemory = "Working Memory"
-	pageGraph         = "Three-Layer Graph"
-	pageMemories      = "Memories"
-	pageThreads       = "Threads"
-	pageGuard         = "Write Guard"
-	pageAPI           = "API Inspector"
-	pageSettings      = "Settings"
+	pageHome     = "Home"
+	pageMemories = "Memories"
+	pageThreads  = "Threads"
+	pageGraph    = "Graph"
+	pageGuard    = "Write Guard"
+	pageAPI      = "API & MCP"
+	pageSettings = "Settings"
+)
+
+const (
+	settingsGeneral    = "General"
+	settingsConnectors = "Connectors"
+	settingsAIModels   = "AI Models"
+	settingsExtensions = "Graph Extensions"
+	settingsData       = "Data"
+	settingsAPIDocs    = "API & Docs"
 )
 
 type statusPayload struct {
-	Status          string              `json:"status"`
-	Version         string              `json:"version"`
-	APIURL          string              `json:"api_url"`
-	DocsURL         string              `json:"docs_url"`
-	OpenAPIURL      string              `json:"openapi_url"`
-	MCPHTTPURL      string              `json:"mcp_http_url"`
-	PostgresVersion string              `json:"postgres_version"`
-	Watching        bool                `json:"watching"`
-	LLM             map[string]any      `json:"llm"`
-	Adapters        []store.AdapterInfo `json:"adapters"`
+	Status          string               `json:"status"`
+	Version         string               `json:"version"`
+	APIURL          string               `json:"api_url"`
+	DocsURL         string               `json:"docs_url"`
+	OpenAPIURL      string               `json:"openapi_url"`
+	MCPHTTPURL      string               `json:"mcp_http_url"`
+	PostgresVersion string               `json:"postgres_version"`
+	Watching        bool                 `json:"watching"`
+	LLM             map[string]any       `json:"llm"`
+	Adapters        []store.AdapterInfo  `json:"adapters"`
 	Analyzers       []store.AnalyzerInfo `json:"analyzers"`
-	Stats           store.Stats         `json:"stats"`
+	Stats           store.Stats          `json:"stats"`
+}
+
+type canvasHitBox struct {
+	id   string
+	rect ui.Rect
 }
 
 type application struct {
-	apiURL  string
-	client  *http.Client
-	events  chan func()
-	notify  func()
-	daemon  *exec.Cmd
+	apiURL string
+	client *http.Client
+	events chan func()
+	notify func()
+	daemon *exec.Cmd
 
-	page       string
-	busy       bool
-	errMsg     string
-	noticeMsg  string
-	online     bool
-	status     statusPayload
+	// Navigation & history (< > arrows in sidebar, matching Nowledge Mem)
+	page         string
+	history      []string
+	historyIndex int
+	settingsTab  string
+	connectorTab string // "AI Tools" | "MCP" | "API Explorer"
 
-	// Working Memory + Proposals
+	// Floating overlays (Search ⌘K modal + Bottom Jobs status popover)
+	searchOpen    bool
+	searchQuery   string
+	searchResults []store.Memory
+	jobsOpen      bool
+	jobs          []store.Job
+
+	busy      bool
+	errMsg    string
+	noticeMsg string
+	online    bool
+	status    statusPayload
+
+	// Home (Working Memory + Proposals)
 	wm        store.WorkingMemory
 	wmEditor  string
+	wmEditing bool
 	proposals []store.Proposal
 
 	// Three-Layer Graph Workbench
@@ -74,6 +102,8 @@ type application struct {
 	showOverlays   bool
 	graphSearch    string
 	selectedNodeID string
+	hoveredNodeID  string
+	hitBoxes       []canvasHitBox
 	highlightNodes map[string]bool
 	analysisResult *store.AnalysisResult
 	closureResult  *pgstore.Delivery
@@ -85,6 +115,8 @@ type application struct {
 	selectedMemory *store.Memory
 	memHistory     []store.Memory
 	memSearch      string
+	memTypeFilter  string
+	memComposer    bool
 	memTitleInput  string
 	memBodyInput   string
 	memLabelsInput string
@@ -92,7 +124,7 @@ type application struct {
 
 	// Threads (M0 + E)
 	threads          []store.Thread
-	threadFilter     string // "" | pi | codex | claude | agy
+	threadFilter     string
 	selectedThread   *store.Thread
 	threadArtifacts  []pgstore.HGArtifact
 	lastImportReport *importers.ImportReport
@@ -111,21 +143,26 @@ type application struct {
 	apiMethod    string
 	apiResponse  string
 
-	// Settings & LLM
-	cfgView       config.Config
-	llmBaseInput  string
-	llmModelInput string
-	llmKeyInput   string
-	llmEnabled    bool
+	// Settings & Connectors
+	cfgView        config.Config
+	connectorQuery string
+	llmBaseInput   string
+	llmModelInput  string
+	llmKeyInput    string
+	llmEnabled     bool
 }
 
 func newApplication(apiURL string) *application {
-	a := &application{
+	return &application{
 		apiURL:          strings.TrimRight(apiURL, "/"),
 		client:          &http.Client{Timeout: 30 * time.Second},
 		events:          make(chan func(), 128),
 		notify:          func() {},
 		page:            pageGraph,
+		history:         []string{pageGraph},
+		historyIndex:    0,
+		settingsTab:     settingsConnectors,
+		connectorTab:    "AI Tools",
 		graphMode:       "layered",
 		showD:           true,
 		showE:           true,
@@ -138,7 +175,6 @@ func newApplication(apiURL string) *application {
 		guardIdentInput: "cluster",
 		apiPathInput:    "/status",
 	}
-	return a
 }
 
 func (a *application) post(fn func()) {
@@ -169,9 +205,35 @@ func (a *application) shutdown() {
 }
 
 func (a *application) selectPage(p string) {
+	if p == a.page {
+		a.refreshCurrentPage()
+		return
+	}
 	a.page = p
 	a.errMsg = ""
+	a.jobsOpen = false
+	if a.historyIndex < len(a.history)-1 {
+		a.history = a.history[:a.historyIndex+1]
+	}
+	a.history = append(a.history, p)
+	a.historyIndex = len(a.history) - 1
 	a.refreshCurrentPage()
+}
+
+func (a *application) goBack() {
+	if a.historyIndex > 0 {
+		a.historyIndex--
+		a.page = a.history[a.historyIndex]
+		a.refreshCurrentPage()
+	}
+}
+
+func (a *application) goForward() {
+	if a.historyIndex < len(a.history)-1 {
+		a.historyIndex++
+		a.page = a.history[a.historyIndex]
+		a.refreshCurrentPage()
+	}
 }
 
 func (a *application) refreshAll() {
@@ -179,18 +241,22 @@ func (a *application) refreshAll() {
 	a.errMsg = ""
 	go func() {
 		var st statusPayload
-		err := a.getJSON("/status", &st)
-		if err != nil {
+		if err := a.getJSON("/status", &st); err != nil {
 			a.post(func() {
 				a.busy = false
 				a.online = false
-				a.errMsg = "Cannot reach smashmemd at " + a.apiURL + " — run 'smashmem serve' or click Start Local Daemon."
+				a.errMsg = "smashmemd offline at " + a.apiURL
 			})
 			return
 		}
+		var jb struct {
+			Jobs []store.Job `json:"jobs"`
+		}
+		_ = a.getJSON("/api/v1/jobs?limit=8", &jb)
 		a.post(func() {
 			a.online = true
 			a.status = st
+			a.jobs = jb.Jobs
 			a.busy = false
 		})
 		a.loadPageData(a.page)
@@ -203,7 +269,7 @@ func (a *application) refreshCurrentPage() {
 
 func (a *application) loadPageData(p string) {
 	switch p {
-	case pageWorkingMemory:
+	case pageHome:
 		var wm store.WorkingMemory
 		_ = a.getJSON("/api/v1/working-memory", &wm)
 		var pr struct {
@@ -237,6 +303,9 @@ func (a *application) loadPageData(p string) {
 		if s := strings.TrimSpace(a.memSearch); s != "" {
 			q += "&q=" + url.QueryEscape(s)
 		}
+		if a.memTypeFilter != "" {
+			q += "&unit_type=" + url.QueryEscape(a.memTypeFilter)
+		}
 		var out struct {
 			Memories []store.Memory `json:"memories"`
 		}
@@ -265,6 +334,10 @@ func (a *application) loadPageData(p string) {
 		}
 		a.post(func() {
 			a.threads = out.Threads
+			if a.selectedThread == nil && len(out.Threads) > 0 {
+				t := out.Threads[0]
+				a.selectThread(t)
+			}
 		})
 	case pageAPI:
 		var eps struct {
@@ -290,7 +363,30 @@ func (a *application) loadPageData(p string) {
 				a.llmKeyInput = cfg.LLM.APIKey
 			})
 		}
+		var g store.ThreeLayerGraph
+		if err := a.getJSON("/api/v1/graph/layers?limit=5", &g); err == nil {
+			a.post(func() {
+				a.graphData.EdgeTypes = g.EdgeTypes
+				a.graphData.Overlays = g.Overlays
+			})
+		}
 	}
+}
+
+func (a *application) runGlobalSearch() {
+	q := strings.TrimSpace(a.searchQuery)
+	go func() {
+		var out struct {
+			Memories []store.Memory `json:"memories"`
+		}
+		path := "/api/v1/memories?limit=12"
+		if q != "" {
+			path += "&q=" + url.QueryEscape(q)
+		}
+		if a.getJSON(path, &out) == nil {
+			a.post(func() { a.searchResults = out.Memories })
+		}
+	}()
 }
 
 func (a *application) startLocalDaemon() {
@@ -306,7 +402,7 @@ func (a *application) startLocalDaemon() {
 		}
 		a.post(func() {
 			a.daemon = cmd
-			a.noticeMsg = "Started local smashmemd..."
+			a.noticeMsg = "Starting local smashmemd..."
 		})
 		for range 25 {
 			time.Sleep(300 * time.Millisecond)
@@ -321,10 +417,10 @@ func (a *application) startLocalDaemon() {
 
 func (a *application) runImport(source string) {
 	a.busy = true
-	a.noticeMsg = "Importing " + source + " sessions..."
+	a.noticeMsg = "Syncing " + source + " sessions..."
 	go func() {
 		var rep importers.ImportReport
-		err := a.postJSON("/api/v1/import", map[string]any{"source": source, "limit": 30}, &rep)
+		err := a.postJSON("/api/v1/import", map[string]any{"source": source, "limit": 25}, &rep)
 		a.post(func() {
 			a.busy = false
 			if err != nil {
@@ -332,7 +428,7 @@ func (a *application) runImport(source string) {
 				return
 			}
 			a.lastImportReport = &rep
-			a.noticeMsg = fmt.Sprintf("Imported %d sessions (skipped %d, errors %d)", rep.Imported, rep.Skipped, rep.Errors)
+			a.noticeMsg = fmt.Sprintf("Synced %d sessions (%d skipped)", rep.Imported, rep.Skipped)
 		})
 		a.refreshAll()
 	}()
@@ -368,7 +464,7 @@ func (a *application) runClosureCheck(doc string) {
 				return
 			}
 			a.closureResult = &del
-			a.noticeMsg = fmt.Sprintf("Cl_T(%s): %d admitted nodes, %d withheld seeds", doc, len(del.Closure.Nodes), len(del.Withheld))
+			a.noticeMsg = fmt.Sprintf("Cl_T(%s): %d admitted, %d withheld", doc, len(del.Closure.Nodes), len(del.Withheld))
 		})
 	}()
 }
@@ -399,8 +495,9 @@ func (a *application) addMemoryAction() {
 			a.memTitleInput = ""
 			a.memBodyInput = ""
 			a.memLabelsInput = ""
+			a.memComposer = false
 			a.selectedMemory = &m
-			a.noticeMsg = "Saved Layer-D memory " + m.Doc
+			a.noticeMsg = "Saved memory " + m.Doc
 		})
 		a.refreshAll()
 	}()

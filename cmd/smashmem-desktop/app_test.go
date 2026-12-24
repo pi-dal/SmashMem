@@ -116,8 +116,9 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	t.Cleanup(ts.Close)
 
 	a := newApplication(ts.URL)
-	tt := ui.NewTester(a.view, 1440, 900)
+	tt := ui.NewTester(a.view, 1280, 760)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.SetDark(true)
 	a.refreshAll()
 
 	waitCondition(t, tt, func() bool {
@@ -126,13 +127,13 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 
 	captureDir := os.Getenv("SMASHMEM_CAPTURE_DIR")
 	tt.Frame()
-	savePNG(t, captureDir, "01-graph-layered-light.png", tt)
+	savePNG(t, captureDir, "01-graph-layered-dark.png", tt)
 
-	// Capture Dark mode as well
-	tt.SetDark(true)
-	tt.Frame()
-	savePNG(t, captureDir, "01b-graph-layered-dark.png", tt)
+	// Capture Light mode as well
 	tt.SetDark(false)
+	tt.Frame()
+	savePNG(t, captureDir, "01b-graph-layered-light.png", tt)
+	tt.SetDark(true)
 	tt.Frame()
 
 	// Switch to Force Network view on Three-Layer Graph
@@ -140,27 +141,27 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	tt.Frame()
 	tt.Advance(150 * time.Millisecond)
 	tt.Frame()
-	savePNG(t, captureDir, "02-graph-force-light.png", tt)
+	savePNG(t, captureDir, "02-graph-force-dark.png", tt)
 
 	// Trigger Backtrace analyzer
 	a.graphMode = "layered"
 	a.runAnalyzer("backtrace", "D:mem-arch")
 	waitCondition(t, tt, func() bool { return a.analysisResult != nil && len(a.highlightNodes) >= 3 })
 	tt.Frame()
-	savePNG(t, captureDir, "03-graph-backtrace-light.png", tt)
+	savePNG(t, captureDir, "03-graph-backtrace-dark.png", tt)
 
-	// Navigate through all remaining Nowledge Mem 1:1 pages
+	// Navigate through all remaining Nowledge Mem 1:1 pages (Dark mode)
 	pages := []struct {
 		name  string
 		ready func() bool
 		shot  string
 	}{
-		{pageWorkingMemory, func() bool { return a.wm.Content != "" }, "04-working-memory.png"},
-		{pageMemories, func() bool { return len(a.memories) >= 2 }, "05-memories.png"},
-		{pageThreads, func() bool { return len(a.threads) >= 1 }, "06-threads.png"},
-		{pageGuard, func() bool { return true }, "07-guard.png"},
-		{pageAPI, func() bool { return len(a.endpoints) >= 20 }, "08-api-inspector.png"},
-		{pageSettings, func() bool { return a.cfgView.APIAddr != "" }, "09-settings.png"},
+		{pageHome, func() bool { return a.wm.Content != "" }, "04-home-dark.png"},
+		{pageMemories, func() bool { return len(a.memories) >= 2 }, "05-memories-dark.png"},
+		{pageThreads, func() bool { return len(a.threads) >= 1 }, "06-threads-dark.png"},
+		{pageGuard, func() bool { return true }, "07-guard-dark.png"},
+		{pageAPI, func() bool { return len(a.endpoints) >= 20 }, "08-api-dark.png"},
+		{pageSettings, func() bool { return a.cfgView.APIAddr != "" }, "09-settings-connectors-dark.png"},
 	}
 	for _, pg := range pages {
 		a.selectPage(pg.name)
@@ -168,6 +169,14 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		tt.Frame()
 		savePNG(t, captureDir, pg.shot, tt)
 	}
+
+	// Capture floating Search ⌘K modal
+	a.searchOpen = true
+	a.runGlobalSearch()
+	waitCondition(t, tt, func() bool { return len(a.searchResults) >= 1 })
+	tt.Frame()
+	savePNG(t, captureDir, "10-search-modal-dark.png", tt)
+	a.searchOpen = false
 
 	// Verify API Inspector live Try-It execution
 	a.selectPage(pageAPI)
