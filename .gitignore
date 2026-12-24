@@ -1,6 +1,7 @@
 bin/
 dist/
 *.app/
+.artideck/
 .DS_Store
 *.log
 coverage.out

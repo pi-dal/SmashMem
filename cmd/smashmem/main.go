@@ -26,6 +26,8 @@ import (
 	"github.com/pi-dal/smashmem/internal/tui"
 )
 
+var version = "0.1.0"
+
 const usageText = `SmashMem CLI — Three-Layer Graph Memory System (M0 / E / D) built on SMASH.
 
 Usage:
@@ -50,6 +52,7 @@ Commands:
   config            Show or initialize ~/.smashmem/config.json (show|init|path)
   api               Inspect HTTP API (routes|spec|logs)
   mcp               Serve MCP JSON-RPC 2.0 over stdio
+  version           Print SmashMem version
 `
 
 type cliOpts struct {
@@ -69,6 +72,9 @@ func main() {
 		switch {
 		case args[0] == "-h" || args[0] == "--help":
 			fmt.Print(usageText)
+			return
+		case args[0] == "-V" || args[0] == "--version":
+			fmt.Printf("smashmem %s\n", version)
 			return
 		case args[0] == "--json" || args[0] == "-j":
 			opts.rawJSON = true
@@ -139,6 +145,8 @@ func main() {
 		runConfig(cfg, opts, rest)
 	case "api":
 		runAPIInspect(opts, rest)
+	case "version":
+		fmt.Printf("smashmem %s\n", version)
 	case "help":
 		fmt.Print(usageText)
 	default:

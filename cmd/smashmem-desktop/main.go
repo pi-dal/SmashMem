@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"log"
+	"os"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -10,7 +12,13 @@ import (
 	"github.com/pi-dal/smashmem/internal/config"
 )
 
+var version = "0.1.0"
+
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-V" || os.Args[1] == "version") {
+		fmt.Printf("SmashMem %s\n", version)
+		return
+	}
 	cfg, _ := config.Load()
 	_ = config.EnsureSaved(cfg)
 	a := newApplication(cfg.APIBaseURL())
