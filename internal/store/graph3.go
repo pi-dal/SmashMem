@@ -158,16 +158,18 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			if title == "" {
 				title = firstLine(body, 48)
 			}
-			if qFilter != "" && !strings.Contains(strings.ToLower(title+" "+body+" "+doc), qFilter) {
-				continue
-			}
-			dDocs[doc] = rev
 			status := "visible"
 			why := ""
 			if reason != nil {
 				status = "withheld"
 				why = *reason
+				title = "[withheld: " + doc + "]"
+				body = ""
 			}
+			if qFilter != "" && !strings.Contains(strings.ToLower(title+" "+body+" "+doc), qFilter) {
+				continue
+			}
+			dDocs[doc] = rev
 			addNode(GraphNode{
 				ID:       "D:" + doc,
 				RawID:    doc,

@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/buildsense-ai/pledge-mem/pgstore/pgtest"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/llm"
@@ -89,5 +91,88 @@ func TestMagpieDiscoveryAndWorkingMemorySynthesis(t *testing.T) {
 	}
 	if gotAuth != "Bearer magpie" {
 		t.Fatalf("expected default Bearer magpie header, got %q", gotAuth)
+	}
+}
+
+// Reproduces Bug #8 (data race on concurrent UpdateConfig + Status) and Bug #2b (withdrawn memory sent to LLM SuggestLinks).
+func TestCorrectnessBug8ConcurrentConfigRaceAndBug2bWithdrawnPromptLeak(t *testing.T) {
+	ctx := context.Background()
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srvPG.Stop)
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "llm-correctness")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var capturedPrompts []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := json.Marshal(body)
+		mu.Lock()
+		capturedPrompts = append(capturedPrompts, string(raw))
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": "[]"}}},
+		})
+	}))
+	t.Cleanup(ts.Close)
+
+	svc := llm.New(s, config.LLMConfig{Enabled: true, Provider: "magpie", BaseURL: ts.URL, Model: "auto/gpt-5.4-mini"})
+
+	// Bug #8: Concurrent UpdateConfig and Status must be race-free
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			for range 50 {
+				svc.UpdateConfig(config.LLMConfig{Enabled: idx%2 == 0, BaseURL: ts.URL, Model: "m"})
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				_ = svc.Status()
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Restore enabled config & test Bug #2b: SuggestLinks must NEVER send withdrawn memory content to LLM
+	svc.UpdateConfig(config.LLMConfig{Enabled: true, Provider: "magpie", BaseURL: ts.URL, Model: "auto/gpt-5.4-mini"})
+	canary := "WITHDRAWN_LLM_CANARY_7731"
+	_ = s.PG().PutSource(ctx, s.Scope(), "src-llm-wd", []byte(canary))
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "proj-llm-wd", Source: "src-llm-wd", Start: 0, End: len(canary), Body: canary})
+	_, err = s.AddMemory(ctx, store.AddMemoryInput{Doc: "mem-wd-llm", Body: canary, ProjectionID: "proj-llm-wd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PG().WithdrawSource(ctx, s.Scope(), "src-llm-wd"); err != nil {
+		t.Fatal(err)
+	}
+	mNormal, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: "mem-normal-llm", Title: "Normal", Body: "Ordinary visible memory"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SuggestLinks(ctx, mNormal.Doc); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range capturedPrompts {
+		if strings.Contains(p, canary) {
+			t.Fatalf("Bug #2b: withdrawn memory canary leaked into LLM prompt: %s", p)
+		}
 	}
 }

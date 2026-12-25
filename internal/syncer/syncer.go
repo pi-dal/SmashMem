@@ -99,7 +99,6 @@ type HGEdgeRefRow struct {
 
 type HGFnEdgeRow struct {
 	SessionID string `json:"session_id"`
-	EdgeID    string `json:"edge_id"`
 	CallID    string `json:"call_id"`
 	ReturnID  string `json:"return_id"`
 }
@@ -250,6 +249,7 @@ type SyncReport struct {
 	RemoteOK    bool       `json:"remote_ok,omitempty"`
 	Merged      MergeStats `json:"merged"`
 	ExportBytes int        `json:"export_bytes"`
+	PeerErrors  []string   `json:"peer_errors,omitempty"`
 	Error       string     `json:"error,omitempty"`
 }
 
@@ -443,10 +443,10 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		}
 		rows.Close()
 	}
-	if rows, err := db.Query(ctx, `SELECT session_id, edge_id, call_id, return_id FROM pm_hg_fn_edges WHERE scope=$1`, scope); err == nil {
+	if rows, err := db.Query(ctx, `SELECT session_id, call_id, return_id FROM pm_hg_fn_edges WHERE scope=$1`, scope); err == nil {
 		for rows.Next() {
 			var r HGFnEdgeRow
-			if rows.Scan(&r.SessionID, &r.EdgeID, &r.CallID, &r.ReturnID) == nil {
+			if rows.Scan(&r.SessionID, &r.CallID, &r.ReturnID) == nil {
 				b.HGFnEdges = append(b.HGFnEdges, r)
 			}
 		}
@@ -659,8 +659,8 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 			scope, r.SessionID, r.EdgeID, r.ArtifactID)
 	}
 	for _, r := range b.HGFnEdges {
-		_, _ = tx.Exec(ctx, `INSERT INTO pm_hg_fn_edges (scope, session_id, edge_id, call_id, return_id) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
-			scope, r.SessionID, r.EdgeID, r.CallID, r.ReturnID)
+		_, _ = tx.Exec(ctx, `INSERT INTO pm_hg_fn_edges (scope, session_id, call_id, return_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+			scope, r.SessionID, r.CallID, r.ReturnID)
 	}
 
 	// 3. Layer D (insert revisions first — note pm_documents is updated by trigger or upsert!)
@@ -679,6 +679,16 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		}
 	}
 	for _, r := range b.Entries {
+		// Check for conflicting body on same (doc_id, revision, eid) before idempotent insert.
+		var existingBody, existingStatus string
+		checkErr := tx.QueryRow(ctx, `SELECT body, status FROM pm_entries WHERE scope=$1 AND doc_id=$2 AND revision=$3 AND eid=$4`,
+			scope, r.DocID, r.Revision, r.EID).Scan(&existingBody, &existingStatus)
+		if checkErr == nil {
+			if existingBody != r.Body || existingStatus != r.Status {
+				return st, fmt.Errorf("sync conflict on %s@%d#%s: different content for same revision", r.DocID, r.Revision, r.EID)
+			}
+			continue
+		}
 		tag, err := tx.Exec(ctx, `INSERT INTO pm_entries (scope, doc_id, revision, eid, body, status) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
 			scope, r.DocID, r.Revision, r.EID, r.Body, r.Status)
 		if err != nil {
@@ -704,8 +714,11 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		}
 	}
 	for _, r := range b.Documents {
+		// Guard UPDATE strictly with WHERE EXCLUDED.head_revision > pm_documents.head_revision so equal
+		// head revisions never fire SMASH's strict-monotonic BEFORE UPDATE trigger (SQLSTATE 23001).
 		_, err := tx.Exec(ctx, `INSERT INTO pm_documents (scope, doc_id, head_revision) VALUES ($1,$2,$3)
-			ON CONFLICT (scope, doc_id) DO UPDATE SET head_revision = GREATEST(pm_documents.head_revision, EXCLUDED.head_revision)`,
+			ON CONFLICT (scope, doc_id) DO UPDATE SET head_revision = EXCLUDED.head_revision
+			WHERE EXCLUDED.head_revision > pm_documents.head_revision`,
 			scope, r.DocID, r.HeadRevision)
 		if err != nil {
 			return st, fmt.Errorf("merge pm_documents: %w", err)
@@ -826,7 +839,9 @@ func (svc *Service) SyncNow(ctx context.Context) (SyncReport, error) {
 		}
 
 		entries, err := os.ReadDir(cfg.FolderPath)
-		if err == nil {
+		if err != nil {
+			rep.PeerErrors = append(rep.PeerErrors, "read sync folder: "+err.Error())
+		} else {
 			ownName := filepath.Base(ownFile)
 			for _, e := range entries {
 				if e.IsDir() || !strings.HasSuffix(e.Name(), ".smashsync.json.gz") || e.Name() == ownName {
@@ -835,12 +850,15 @@ func (svc *Service) SyncNow(ctx context.Context) (SyncReport, error) {
 				rep.PeerFiles++
 				peerBundle, err := ReadGzipBundleFile(filepath.Join(cfg.FolderPath, e.Name()))
 				if err != nil {
+					rep.PeerErrors = append(rep.PeerErrors, fmt.Sprintf("%s: %v", e.Name(), err))
 					continue
 				}
 				ms, err := svc.ApplyBundle(ctx, peerBundle)
-				if err == nil {
-					rep.Merged.add(ms)
+				if err != nil {
+					rep.PeerErrors = append(rep.PeerErrors, fmt.Sprintf("%s: %v", e.Name(), err))
+					continue
 				}
+				rep.Merged.add(ms)
 			}
 		}
 	}
@@ -898,18 +916,28 @@ func (svc *Service) SyncNow(ctx context.Context) (SyncReport, error) {
 	}
 
 	rep.DurationMs = float64(time.Since(start).Milliseconds())
+	if len(rep.PeerErrors) > 0 {
+		rep.Error = strings.Join(rep.PeerErrors, "; ")
+	}
 	svc.mu.Lock()
 	repCopy := rep
 	svc.lastSync = &repCopy
 	svc.mu.Unlock()
 
+	jobStatus := "done"
+	if rep.Error != "" {
+		jobStatus = "failed"
+	}
 	_ = svc.store.RecordJob(ctx, store.Job{
-		Kind:   "sync",
-		Status: "done",
-		Target: cfg.Mode,
-		Summary: fmt.Sprintf("peers=%d +D:%d +E:%d +M0:%d threads:%d",
-			rep.PeerFiles, rep.Merged.EntriesAdded, rep.Merged.ArtifactsAdded, rep.Merged.SourcesAdded, rep.Merged.ThreadsMerged),
+		Kind:      "sync",
+		Status:    jobStatus,
+		Target:    cfg.Mode,
+		Summary:   fmt.Sprintf("peers=%d +D:%d +E:%d +M0:%d threads:%d", rep.PeerFiles, rep.Merged.EntriesAdded, rep.Merged.ArtifactsAdded, rep.Merged.SourcesAdded, rep.Merged.ThreadsMerged),
+		ErrorText: rep.Error,
 	})
+	if rep.Error != "" {
+		return rep, errors.New(rep.Error)
+	}
 	return rep, nil
 }
 

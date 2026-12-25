@@ -158,9 +158,11 @@ CREATE TABLE IF NOT EXISTS sm_proposals (
     link_src      TEXT NOT NULL DEFAULT '',
     link_kind     TEXT NOT NULL DEFAULT '',
     link_dst      TEXT NOT NULL DEFAULT '',
+    result_doc    TEXT NOT NULL DEFAULT '',
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     resolved_at   TIMESTAMPTZ
 );
+ALTER TABLE sm_proposals ADD COLUMN IF NOT EXISTS result_doc TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS sm_proposals_status_idx ON sm_proposals (scope, status, created_at DESC);
 
 -- API & MCP Request Audit ring (for Desktop API Inspector).

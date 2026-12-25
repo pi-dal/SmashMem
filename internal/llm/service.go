@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pi-dal/smashmem/internal/config"
@@ -18,6 +19,7 @@ import (
 // and typed link proposals) while gracefully falling back to deterministic output when unconfigured.
 type Service struct {
 	store  *store.Store
+	mu     sync.RWMutex
 	cfg    config.LLMConfig
 	client *http.Client
 }
@@ -31,25 +33,34 @@ func New(s *store.Store, cfg config.LLMConfig) *Service {
 }
 
 func (svc *Service) UpdateConfig(cfg config.LLMConfig) {
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
 	svc.cfg = cfg
 }
 
+func (svc *Service) configSnapshot() config.LLMConfig {
+	svc.mu.RLock()
+	defer svc.mu.RUnlock()
+	return svc.cfg
+}
+
 func (svc *Service) Status() map[string]any {
-	configured := svc.isConfigured()
-	provider := svc.cfg.Provider
+	cfg := svc.configSnapshot()
+	configured := isLLMConfigured(cfg)
+	provider := cfg.Provider
 	if provider == "" {
-		if strings.Contains(svc.cfg.BaseURL, ":3425") {
+		if strings.Contains(cfg.BaseURL, ":3425") {
 			provider = "magpie"
 		} else {
 			provider = "openai"
 		}
 	}
 	return map[string]any{
-		"enabled":    svc.cfg.Enabled,
+		"enabled":    cfg.Enabled,
 		"configured": configured,
 		"provider":   provider,
-		"base_url":   svc.cfg.BaseURL,
-		"model":      svc.cfg.Model,
+		"base_url":   cfg.BaseURL,
+		"model":      cfg.Model,
 		"mode":       modeLabel(configured),
 	}
 }
@@ -61,16 +72,16 @@ func modeLabel(configured bool) string {
 	return "deterministic-fallback"
 }
 
-func (svc *Service) isConfigured() bool {
-	if !svc.cfg.Enabled || strings.TrimSpace(svc.cfg.BaseURL) == "" {
+func isLLMConfigured(cfg config.LLMConfig) bool {
+	if !cfg.Enabled || strings.TrimSpace(cfg.BaseURL) == "" {
 		return false
 	}
-	// Local Ollama / LM Studio may not require an API key.
-	low := strings.ToLower(svc.cfg.BaseURL)
+	// Local Magpie / Ollama / LM Studio do not require an external API key.
+	low := strings.ToLower(cfg.BaseURL)
 	if strings.Contains(low, "127.0.0.1") || strings.Contains(low, "localhost") {
 		return true
 	}
-	return strings.TrimSpace(svc.cfg.APIKey) != ""
+	return strings.TrimSpace(cfg.APIKey) != ""
 }
 
 // RefreshWorkingMemory synthesizes today's Working Memory briefing.
@@ -93,11 +104,10 @@ func (svc *Service) RefreshWorkingMemory(ctx context.Context, dayKey string) (st
 	if len(mems) > 0 {
 		md.WriteString("## Active Decisions & Memories\n")
 		for _, m := range mems {
-			vis := "visible"
 			if !m.Visible {
-				vis = "withheld:" + m.WithheldWhy
+				continue
 			}
-			fmt.Fprintf(&md, "- **[%s]** %s (`%s`, %s)\n", m.UnitType, m.Title, m.Doc, vis)
+			fmt.Fprintf(&md, "- **[%s]** %s (`%s`, visible)\n", m.UnitType, m.Title, m.Doc)
 		}
 		md.WriteString("\n")
 	}
@@ -111,9 +121,10 @@ func (svc *Service) RefreshWorkingMemory(ctx context.Context, dayKey string) (st
 	content := md.String()
 	source := "deterministic_brief"
 
-	if svc.isConfigured() {
+	cfg := svc.configSnapshot()
+	if isLLMConfigured(cfg) {
 		prompt := "Synthesize a concise, actionable daily Working Memory briefing in Markdown (Focus Areas, Key Decisions, Open Risks) from this SMASH 3-layer snapshot. Cite memory doc IDs verbatim and never invent facts:\n\n" + content
-		if resp, err := svc.chat(ctx, "You are SmashMem's grounded Working Memory synthesizer.", prompt); err == nil && strings.TrimSpace(resp) != "" {
+		if resp, err := svc.chatWithConfig(ctx, cfg, "You are SmashMem's grounded Working Memory synthesizer.", prompt); err == nil && strings.TrimSpace(resp) != "" {
 			content = strings.TrimSpace(resp)
 			source = "llm_brief"
 		}
@@ -153,10 +164,11 @@ func (svc *Service) DistillThread(ctx context.Context, threadID string) ([]store
 		Labels   []string `json:"labels"`
 	}
 
+	cfg := svc.configSnapshot()
 	var parsed []rawProposal
-	if svc.isConfigured() {
+	if isLLMConfigured(cfg) {
 		sys := `Extract up to 3 durable, concrete developer memories (decisions, learnings, procedures, or facts) from this coding session. Return ONLY a JSON array of objects: [{"title":"...","body":"...","unit_type":"decision|learning|procedure|fact","labels":["..."]}].`
-		out, err := svc.chat(ctx, sys, excerpt.String())
+		out, err := svc.chatWithConfig(ctx, cfg, sys, excerpt.String())
 		if err == nil {
 			out = extractJSONBlock(out)
 			_ = json.Unmarshal([]byte(out), &parsed)
@@ -198,7 +210,7 @@ func (svc *Service) DistillThread(ctx context.Context, threadID string) ([]store
 		Kind:    "llm_distill",
 		Status:  "done",
 		Target:  threadID,
-		Summary: fmt.Sprintf("proposals=%d mode=%s", len(created), modeLabel(svc.isConfigured())),
+		Summary: fmt.Sprintf("proposals=%d mode=%s", len(created), modeLabel(isLLMConfigured(cfg))),
 	})
 	return created, nil
 }
@@ -209,13 +221,16 @@ func (svc *Service) SuggestLinks(ctx context.Context, doc string) ([]store.Propo
 	if err != nil {
 		return nil, err
 	}
+	if !src.Visible {
+		return nil, store.ErrMemoryWithdrawn
+	}
 	candidates, err := svc.store.ListMemories(ctx, "", "", "", 20)
 	if err != nil {
 		return nil, err
 	}
 	var others []store.Memory
 	for _, c := range candidates {
-		if c.Doc != src.Doc {
+		if c.Doc != src.Doc && c.Visible && c.Body != "" {
 			others = append(others, c)
 		}
 	}
@@ -228,15 +243,16 @@ func (svc *Service) SuggestLinks(ctx context.Context, doc string) ([]store.Propo
 		Kind   string `json:"kind"`
 		Reason string `json:"reason"`
 	}
+	cfg := svc.configSnapshot()
 	var drafts []linkDraft
-	if svc.isConfigured() {
+	if isLLMConfigured(cfg) {
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "Source memory %s (%s): %s\n\nCandidate target memories:\n", src.Doc, src.Title, src.Body)
 		for _, o := range others {
 			fmt.Fprintf(&sb, "- %s (%s): %s\n", o.Doc, o.Title, o.Body)
 		}
 		sys := `Identify up to 2 valid SMASH typed links from the source memory to candidate memories. Allowed kinds: requires, corrects, supplements, related. Return ONLY JSON array: [{"dst_doc":"...","kind":"...","reason":"..."}].`
-		if out, err := svc.chat(ctx, sys, sb.String()); err == nil {
+		if out, err := svc.chatWithConfig(ctx, cfg, sys, sb.String()); err == nil {
 			_ = json.Unmarshal([]byte(extractJSONBlock(out)), &drafts)
 		}
 	} else {
@@ -288,9 +304,9 @@ func (svc *Service) SuggestLinks(ctx context.Context, doc string) ([]store.Propo
 	return out, nil
 }
 
-func (svc *Service) chat(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-	endpoint := strings.TrimRight(svc.cfg.BaseURL, "/") + "/chat/completions"
-	model := svc.cfg.Model
+func (svc *Service) chatWithConfig(ctx context.Context, cfg config.LLMConfig, systemPrompt, userPrompt string) (string, error) {
+	endpoint := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
+	model := cfg.Model
 	if model == "" {
 		model = "openai/gpt-4o-mini"
 	}
@@ -309,8 +325,8 @@ func (svc *Service) chat(ctx context.Context, systemPrompt, userPrompt string) (
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "SmashMem/0.1")
-	apiKey := strings.TrimSpace(svc.cfg.APIKey)
-	if apiKey == "" && (svc.cfg.Provider == "magpie" || strings.Contains(svc.cfg.BaseURL, ":3425")) {
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	if apiKey == "" && (cfg.Provider == "magpie" || strings.Contains(cfg.BaseURL, ":3425")) {
 		apiKey = "magpie"
 	}
 	if apiKey != "" {

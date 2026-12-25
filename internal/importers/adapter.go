@@ -3,7 +3,9 @@ package importers
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,9 +15,13 @@ import (
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/fsnotify/fsnotify"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/store"
 )
+
+// emptySHA256 is the SHA-256 of empty bytes; legacy cursors stored this before canonical transcript hashing.
+const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 // Turn represents one normalized turn/step from any coding agent session.
 type Turn struct {
@@ -158,14 +164,20 @@ func (m *Manager) Import(ctx context.Context, sourceKind string, limitPerSource 
 		if _, err := os.Stat(dir); err != nil {
 			continue
 		}
-		items, err := a.Discover(ctx, dir, limitPerSource)
+		// Discover ALL candidates newest-first so limitPerSource caps only pending/changed items
+		// and successive batches drain older sessions cleanly.
+		items, err := a.Discover(ctx, dir, 0)
 		if err != nil {
 			rep.Errors++
 			rep.ErrorMsgs = append(rep.ErrorMsgs, fmt.Sprintf("%s discover: %v", a.Name(), err))
 			continue
 		}
+		processedForSource := 0
 		for _, it := range items {
 			if ctx.Err() != nil {
+				break
+			}
+			if limitPerSource > 0 && processedForSource >= limitPerSource {
 				break
 			}
 			rep.Scanned++
@@ -174,7 +186,8 @@ func (m *Manager) Import(ctx context.Context, sourceKind string, limitPerSource 
 				continue
 			}
 			cur, exists, err := m.store.GetSyncCursor(ctx, a.Name(), it.SourceKey)
-			if err == nil && exists && cur.MtimeNs == it.MtimeNs && cur.ByteSize == it.ByteSize && it.MtimeNs > 0 {
+			legacyEmptyHash := exists && (cur.ContentHash == "" || cur.ContentHash == emptySHA256)
+			if err == nil && exists && !legacyEmptyHash && cur.MtimeNs == it.MtimeNs && cur.ByteSize == it.ByteSize && it.MtimeNs > 0 {
 				rep.Skipped++
 				continue
 			}
@@ -197,21 +210,30 @@ func (m *Manager) Import(ctx context.Context, sourceKind string, limitPerSource 
 				rep.Skipped++
 				continue
 			}
-			hash := store.SHA256Hex(sess.RawBody)
-			if exists && cur.ContentHash == hash && hash != "" {
+			// Build canonical M0 transcript BEFORE computing the content hash so appended turns never match an empty hash.
+			rawBody, _ := buildCanonicalTranscript(sess)
+			sess.RawBody = rawBody
+			hash := store.SHA256Hex(rawBody)
+			if exists && !legacyEmptyHash && cur.ContentHash == hash && hash != "" {
 				rep.Skipped++
 				_ = m.store.PutSyncCursor(ctx, store.SyncCursor{
 					SourceKind: a.Name(), SourceKey: it.SourceKey, MtimeNs: it.MtimeNs, ByteSize: it.ByteSize, ContentHash: hash, StepCursor: len(sess.Turns),
 				})
 				continue
 			}
+			processedForSource++
 			if err := m.IngestSession(ctx, sess); err != nil {
+				if errors.Is(err, store.ErrSourceWithdrawn) {
+					rep.Skipped++
+					continue
+				}
 				rep.Errors++
 				if len(rep.ErrorMsgs) < 20 {
 					rep.ErrorMsgs = append(rep.ErrorMsgs, fmt.Sprintf("%s ingest %s: %v", a.Name(), sess.ThreadID, err))
 				}
 				continue
 			}
+			// Only advance cursor AFTER M0, E, and sm_threads have all succeeded.
 			_ = m.store.PutSyncCursor(ctx, store.SyncCursor{
 				SourceKind:  a.Name(),
 				SourceKey:   it.SourceKey,
@@ -234,24 +256,17 @@ func (m *Manager) Import(ctx context.Context, sourceKind string, limitPerSource 
 	return rep, nil
 }
 
-// IngestSession writes a NormalizedSession into SMASH Layer M0 (pm_sources + pm_projections),
-// Layer E (pm_hg_artifacts + pm_hg_hyperedges), and companion sm_threads.
-func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) error {
-	if sess == nil || sess.ThreadID == "" {
-		return fmt.Errorf("empty session")
-	}
-	const maxTurns = 160
-	totalTurns := len(sess.Turns)
-	selectedTurns := selectTurnsPreservingDialogue(sess.Turns, maxTurns)
+type canonicalSpan struct {
+	start int
+	end   int
+	turn  Turn
+}
 
-	// Build canonical M0 transcript with exact byte spans per turn so every projection hashes cleanly.
+func buildCanonicalTranscript(sess *NormalizedSession) ([]byte, []canonicalSpan) {
+	const maxTurns = 160
+	selectedTurns := selectTurnsPreservingDialogue(sess.Turns, maxTurns)
 	var buf bytes.Buffer
-	type span struct {
-		start int
-		end   int
-		turn  Turn
-	}
-	spans := make([]span, 0, len(selectedTurns))
+	spans := make([]canonicalSpan, 0, len(selectedTurns))
 	for i, t := range selectedTurns {
 		start := buf.Len()
 		body := truncateText(strings.TrimSpace(t.Body), 4000)
@@ -259,16 +274,50 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 		buf.WriteString(line)
 		end := buf.Len()
 		t.Body = body
-		spans = append(spans, span{start: start, end: end, turn: t})
+		spans = append(spans, canonicalSpan{start: start, end: end, turn: t})
 	}
 	rawBody := buf.Bytes()
 	if len(rawBody) == 0 {
 		rawBody = sess.RawBody
 	}
+	return rawBody, spans
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
+// IngestSession writes a NormalizedSession into SMASH Layer M0 (pm_sources + pm_projections),
+// Layer E (pm_hg_artifacts + pm_hg_hyperedges + paired pm_hg_fn_edges), and companion sm_threads.
+func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) error {
+	if sess == nil || sess.ThreadID == "" {
+		return fmt.Errorf("empty session")
+	}
+	totalTurns := len(sess.Turns)
+	rawBody, spans := buildCanonicalTranscript(sess)
 	sess.RawBody = rawBody
 
 	revSuffix := store.SHA256Hex(rawBody)[:8]
-	sourceID := "src-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID)
+	baseSourceID := "src-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID)
+
+	// Refuse to silently resurrect a withdrawn M0 source on ordinary re-ingestion.
+	if wd, err := m.store.IsSourceWithdrawn(ctx, baseSourceID); err != nil {
+		return fmt.Errorf("check withdrawn source %s: %w", baseSourceID, err)
+	} else if wd {
+		return fmt.Errorf("%s: %w", baseSourceID, store.ErrSourceWithdrawn)
+	}
+	if prevThread, _, err := m.store.GetThread(ctx, sess.SourceKind+":"+sess.ThreadID); err == nil && prevThread.SourceID != "" {
+		if wd, err := m.store.IsSourceWithdrawn(ctx, prevThread.SourceID); err == nil && wd {
+			return fmt.Errorf("%s: %w", prevThread.SourceID, store.ErrSourceWithdrawn)
+		}
+	}
+
+	sourceID := baseSourceID
+	// Version source_id by content hash when a previous non-withdrawn version already exists so earlier projections never drift.
+	if prevThread, _, err := m.store.GetThread(ctx, sess.SourceKind+":"+sess.ThreadID); err == nil && prevThread.SourceID != "" {
+		sourceID = baseSourceID + "-" + revSuffix
+	}
 	sessionID := "sess-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID) + "-" + revSuffix
 
 	// 1. M0 source (immutable byte-anchored root).
@@ -276,58 +325,82 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 		return fmt.Errorf("PutSource %s: %w", sourceID, err)
 	}
 
-	// 2. M0 per-turn projections + Layer E execution hypergraph artifacts & causal hyperedges.
-	var prevArtIDs []string
-	callByID := map[string]string{}
-	artCount := 0
+	// 2. Pass 1: Persist ALL M0 projections and ALL Layer-E artifacts first so fn_edges can reference returns cleanly.
+	type plannedArt struct {
+		step   int
+		artID  string
+		kind   pgstore.HGKind
+		callID string
+	}
+	planned := make([]plannedArt, 0, len(spans))
+	returnByCallID := map[string]string{}
 	for i, sp := range spans {
 		step := i + 1
 		projID := fmt.Sprintf("proj-%s-%s-t%d", sanitizeID(sess.ThreadID), revSuffix, step)
 		artID := fmt.Sprintf("art-%s-%s-t%d", sanitizeID(sess.ThreadID), revSuffix, step)
 		bodySlice := string(rawBody[sp.start:sp.end])
 
-		// Projections & HG artifacts are append-only; ignore duplicate primary keys on incremental re-sync.
-		_ = m.store.PG().PutProjection(ctx, m.store.Scope(), pgstore.Projection{
+		if err := m.store.PG().PutProjection(ctx, m.store.Scope(), pgstore.Projection{
 			ID:     projID,
 			Source: sourceID,
 			Start:  sp.start,
 			End:    sp.end,
 			Body:   bodySlice,
-		})
+		}); err != nil && !isUniqueViolation(err) {
+			return fmt.Errorf("PutProjection %s: %w", projID, err)
+		}
 
 		kind := sp.turn.Kind
 		if kind == "" {
 			kind = pgstore.HGMessage
 		}
-		err := m.store.PG().PutArtifact(ctx, m.store.Scope(), sessionID, pgstore.HGArtifact{
+		if err := m.store.PG().PutArtifact(ctx, m.store.Scope(), sessionID, pgstore.HGArtifact{
 			ID:           artID,
 			Kind:         kind,
 			Step:         step,
 			Body:         truncateText(sp.turn.Body, 4000),
 			Entities:     sp.turn.Entities,
 			ProjectionID: projID,
-		})
-		if err == nil {
-			artCount++
+		}); err != nil && !isUniqueViolation(err) {
+			return fmt.Errorf("PutArtifact %s: %w", artID, err)
 		}
-		if kind == pgstore.HGToolCall && sp.turn.CallID != "" {
-			callByID[sp.turn.CallID] = artID
-		}
-		if len(prevArtIDs) > 0 {
-			he := pgstore.Hyperedge{
-				ID:   fmt.Sprintf("he-%s-%d", sanitizeID(sess.ThreadID), step),
-				Step: step,
-				Vis:  lastN(prevArtIDs, 4),
-				Out:  []string{artID},
+
+		if kind == pgstore.HGToolReturn && sp.turn.CallID != "" {
+			if _, exists := returnByCallID[sp.turn.CallID]; !exists {
+				returnByCallID[sp.turn.CallID] = artID
 			}
-			if kind == pgstore.HGToolReturn && sp.turn.CallID != "" {
-				if cid, ok := callByID[sp.turn.CallID]; ok {
-					he.FnEdges = []pgstore.FnEdge{{CallID: cid, ReturnID: artID}}
+		}
+		planned = append(planned, plannedArt{step: step, artID: artID, kind: kind, callID: sp.turn.CallID})
+	}
+
+	// 3. Pass 2: Append causal hyperedges (Out strictly HGMessage or HGToolCall) with paired FnEdges on producing HGToolCall!
+	var prevVis []string
+	usedReturn := map[string]bool{}
+	for _, pa := range planned {
+		switch pa.kind {
+		case pgstore.HGMessage, pgstore.HGToolCall:
+			he := pgstore.Hyperedge{
+				ID:   fmt.Sprintf("he-%s-%s-%d", sanitizeID(sess.ThreadID), revSuffix, pa.step),
+				Step: pa.step,
+				Vis:  lastN(prevVis, 4),
+				Out:  []string{pa.artID},
+			}
+			if pa.kind == pgstore.HGToolCall && pa.callID != "" {
+				if retID, ok := returnByCallID[pa.callID]; ok && !usedReturn[retID] {
+					he.FnEdges = []pgstore.FnEdge{{CallID: pa.artID, ReturnID: retID}}
+					usedReturn[retID] = true
 				}
 			}
-			_ = m.store.PG().AppendHyperedge(ctx, m.store.Scope(), sessionID, he)
+			if len(he.Vis) > 0 || len(he.FnEdges) > 0 {
+				if err := m.store.PG().AppendHyperedge(ctx, m.store.Scope(), sessionID, he); err != nil && !isUniqueViolation(err) {
+					return fmt.Errorf("AppendHyperedge %s: %w", he.ID, err)
+				}
+			}
+			prevVis = append(prevVis, pa.artID)
+		case pgstore.HGToolReturn:
+			// Tool return becomes visible to subsequent steps once it has occurred.
+			prevVis = append(prevVis, pa.artID)
 		}
-		prevArtIDs = append(prevArtIDs, artID)
 	}
 
 	title := strings.TrimSpace(sess.Title)
@@ -352,14 +425,14 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 		Workspace:     sess.Workspace,
 		SourcePath:    sess.SourcePath,
 		TurnCount:     totalTurns,
-		ArtifactCount: max(artCount, len(selectedTurns)),
+		ArtifactCount: len(planned),
 		StartedAt:     sess.StartedAt,
 		UpdatedAt:     sess.UpdatedAt,
 		Metadata:      sess.Metadata,
 	})
 }
 
-// StartWatcher launches a debounced fsnotify background watcher for configured session directories.
+// StartWatcher launches a recursive debounced fsnotify watcher (including subdirectories + new dir registration + periodic rescan).
 func (m *Manager) StartWatcher(ctx context.Context) error {
 	m.mu.Lock()
 	if m.watching {
@@ -371,15 +444,26 @@ func (m *Manager) StartWatcher(ctx context.Context) error {
 		m.mu.Unlock()
 		return err
 	}
+	addTree := func(root string) int {
+		added := 0
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || !d.IsDir() {
+				return nil
+			}
+			if watcher.Add(p) == nil {
+				added++
+			}
+			return nil
+		})
+		return added
+	}
 	watched := 0
 	for _, dir := range m.dirs {
 		if dir == "" {
 			continue
 		}
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
-			if watcher.Add(dir) == nil {
-				watched++
-			}
+			watched += addTree(dir)
 		}
 	}
 	if watched == 0 {
@@ -396,6 +480,8 @@ func (m *Manager) StartWatcher(ctx context.Context) error {
 		defer watcher.Close()
 		timer := time.NewTimer(time.Hour)
 		timer.Stop()
+		rescan := time.NewTicker(45 * time.Second)
+		defer rescan.Stop()
 		pending := false
 		for {
 			select {
@@ -403,15 +489,22 @@ func (m *Manager) StartWatcher(ctx context.Context) error {
 				return
 			case <-stopCh:
 				return
-			case _, ok := <-watcher.Events:
+			case ev, ok := <-watcher.Events:
 				if !ok {
 					return
 				}
+				if ev.Has(fsnotify.Create) {
+					if st, err := os.Stat(ev.Name); err == nil && st.IsDir() {
+						addTree(ev.Name)
+					}
+				}
 				if !pending {
 					pending = true
-					timer.Reset(3 * time.Second)
+					timer.Reset(800 * time.Millisecond)
 				}
 			case <-watcher.Errors:
+			case <-rescan.C:
+				_, _ = m.Import(ctx, "all", 25)
 			case <-timer.C:
 				pending = false
 				_, _ = m.Import(ctx, "all", 25)

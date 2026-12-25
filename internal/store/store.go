@@ -341,8 +341,11 @@ func (s *Store) GetMemory(ctx context.Context, doc string, rev int, eid string) 
 	if reason == nil {
 		m.Visible = true
 	} else {
+		// Fail-closed: redact payload body and body-derived title for withdrawn/drifted sources.
 		m.Visible = false
 		m.WithheldWhy = *reason
+		m.Body = ""
+		m.Title = "[withheld: " + m.Doc + "]"
 	}
 	// Projections
 	prows, err := s.db.Query(ctx, `SELECT projection_id FROM pm_entry_manifest WHERE scope=$1 AND doc_id=$2 AND revision=$3 AND eid=$4 ORDER BY projection_id`, s.scope, doc, rev, eid)
@@ -369,39 +372,55 @@ func (s *Store) GetMemory(ctx context.Context, doc string, rev int, eid string) 
 	return m, nil
 }
 
-// ListMemories returns active head Layer-D memories (optionally filtered by query via SMASH SearchFTS or label/unit_type).
+// ListMemories returns Visible_T active head Layer-D memories (optionally filtered by SearchFTS query, unitType, and label).
 func (s *Store) ListMemories(ctx context.Context, query, unitType, label string, limit int) ([]Memory, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	if strings.TrimSpace(query) != "" {
-		page, err := s.pg.SearchFTS(ctx, s.scope, query, limit, "", pgstore.FilterBeforeLimit)
-		if err != nil {
-			return nil, err
+		out := make([]Memory, 0, limit)
+		batchSize := max(limit*3, 30)
+		if batchSize > 200 {
+			batchSize = 200
 		}
-		out := make([]Memory, 0, len(page.Hits))
-		for _, h := range page.Hits {
-			m, err := s.GetMemory(ctx, h.Anchor.Doc, h.Anchor.Revision, h.Anchor.EID)
+		after := ""
+		for len(out) < limit {
+			page, err := s.pg.SearchFTS(ctx, s.scope, query, batchSize, after, pgstore.FilterBeforeLimit)
 			if err != nil {
-				continue
+				return nil, err
 			}
-			if unitType != "" && m.UnitType != unitType {
-				continue
+			for _, h := range page.Hits {
+				m, err := s.GetMemory(ctx, h.Anchor.Doc, h.Anchor.Revision, h.Anchor.EID)
+				if err != nil || !m.Visible {
+					continue
+				}
+				if unitType != "" && m.UnitType != unitType {
+					continue
+				}
+				if label != "" && !containsString(m.Labels, label) {
+					continue
+				}
+				out = append(out, m)
+				if len(out) >= limit {
+					break
+				}
 			}
-			if label != "" && !containsString(m.Labels, label) {
-				continue
+			if page.Next == "" || len(page.Hits) == 0 {
+				break
 			}
-			out = append(out, m)
+			after = page.Next
 		}
 		return out, nil
 	}
 
+	// Enforce Visible_T (pm_entry_reason IS NULL) strictly BEFORE LIMIT so withdrawn/drifted memories never leak into normal reads or LLM prompts.
 	rows, err := s.db.Query(ctx, `
 		SELECT d.doc_id, d.head_revision, e.eid
 		FROM pm_documents d
 		JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
 		LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
 		WHERE d.scope=$1 AND e.status='active'
+			AND pm_entry_reason($1, e.doc_id, e.revision, e.eid) IS NULL
 			AND ($2 = '' OR COALESCE(mm.unit_type, 'fact') = $2)
 			AND ($3 = '' OR $3 = ANY(COALESCE(mm.labels, '{}')))
 		ORDER BY COALESCE(mm.created_at, now()) DESC, d.doc_id DESC
@@ -455,15 +474,41 @@ func (s *Store) MemoryHistory(ctx context.Context, doc string) ([]Memory, error)
 	return out, nil
 }
 
+// ErrMemoryWithdrawn is returned when an ordinary mutation attempts to modify or resurrect a withdrawn/withheld memory.
+var ErrMemoryWithdrawn = errors.New("memory is withdrawn or withheld; explicit restore required")
+
+// ErrSourceWithdrawn is returned when re-ingestion encounters an already-withdrawn M0 source.
+var ErrSourceWithdrawn = errors.New("source is withdrawn; ordinary re-ingest refused")
+
+// ErrProposalAlreadyResolved is returned when a proposal is no longer in pending state.
+var ErrProposalAlreadyResolved = errors.New("proposal already resolved")
+
+// IsSourceWithdrawn reports whether sourceID already exists in pm_sources with withdrawn=true.
+func (s *Store) IsSourceWithdrawn(ctx context.Context, sourceID string) (bool, error) {
+	var wd bool
+	err := s.db.QueryRow(ctx, `SELECT withdrawn FROM pm_sources WHERE scope=$1 AND source_id=$2`, s.scope, sourceID).Scan(&wd)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return wd, err
+}
+
 // LinkMemories appends a new revision of srcDoc adding a typed SMASH link (requires/corrects/supplements/supersedes/related) to dstDoc.
+// Refuses to link withdrawn or withheld memories so ordinary link writes cannot silently resurrect them.
 func (s *Store) LinkMemories(ctx context.Context, srcDoc, kind, dstDoc string) (Memory, error) {
 	src, err := s.GetMemory(ctx, srcDoc, 0, "e1")
 	if err != nil {
 		return Memory{}, fmt.Errorf("source memory %s: %w", srcDoc, err)
 	}
+	if src.Status == "withdrawn" || !src.Visible {
+		return Memory{}, fmt.Errorf("source memory %s: %w", srcDoc, ErrMemoryWithdrawn)
+	}
 	dst, err := s.GetMemory(ctx, dstDoc, 0, "e1")
 	if err != nil {
 		return Memory{}, fmt.Errorf("target memory %s: %w", dstDoc, err)
+	}
+	if dst.Status == "withdrawn" || !dst.Visible {
+		return Memory{}, fmt.Errorf("target memory %s: %w", dstDoc, ErrMemoryWithdrawn)
 	}
 	links := append([]pgstore.Link(nil), src.Links...)
 	links = append(links, pgstore.Link{
@@ -588,6 +633,7 @@ func (s *Store) UpsertThread(ctx context.Context, t Thread) error {
 		(scope, thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),$14)
 		ON CONFLICT (scope, thread_id) DO UPDATE SET
+			source_id=EXCLUDED.source_id, session_id=EXCLUDED.session_id,
 			title=EXCLUDED.title, workspace=EXCLUDED.workspace, source_path=EXCLUDED.source_path,
 			turn_count=EXCLUDED.turn_count, artifact_count=EXCLUDED.artifact_count,
 			updated_at=EXCLUDED.updated_at, imported_at=now(), metadata=EXCLUDED.metadata`,
@@ -911,6 +957,7 @@ type Proposal struct {
 	LinkSrc      string     `json:"link_src,omitempty"`
 	LinkKind     string     `json:"link_kind,omitempty"`
 	LinkDst      string     `json:"link_dst,omitempty"`
+	ResultDoc    string     `json:"result_doc,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
 	ResolvedAt   *time.Time `json:"resolved_at,omitempty"`
 }
@@ -939,7 +986,7 @@ func (s *Store) ListProposals(ctx context.Context, status string, limit int) ([]
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-	rows, err := s.db.Query(ctx, `SELECT proposal_id, kind, status, title, body, unit_type, labels, projection_id, thread_id, link_src, link_kind, link_dst, created_at, resolved_at
+	rows, err := s.db.Query(ctx, `SELECT proposal_id, kind, status, title, body, unit_type, labels, projection_id, thread_id, link_src, link_kind, link_dst, COALESCE(result_doc,''), created_at, resolved_at
 		FROM sm_proposals WHERE scope=$1 AND ($2='' OR status=$2) ORDER BY created_at DESC LIMIT $3`, s.scope, status, limit)
 	if err != nil {
 		return nil, err
@@ -949,7 +996,7 @@ func (s *Store) ListProposals(ctx context.Context, status string, limit int) ([]
 	for rows.Next() {
 		var p Proposal
 		if err := rows.Scan(&p.ProposalID, &p.Kind, &p.Status, &p.Title, &p.Body, &p.UnitType, &p.Labels,
-			&p.ProjectionID, &p.ThreadID, &p.LinkSrc, &p.LinkKind, &p.LinkDst, &p.CreatedAt, &p.ResolvedAt); err != nil {
+			&p.ProjectionID, &p.ThreadID, &p.LinkSrc, &p.LinkKind, &p.LinkDst, &p.ResultDoc, &p.CreatedAt, &p.ResolvedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -957,26 +1004,46 @@ func (s *Store) ListProposals(ctx context.Context, status string, limit int) ([]
 	return out, rows.Err()
 }
 
-// ResolveProposal approves (admitting to Layer D) or rejects a pending proposal.
+// ResolveProposal atomically transitions a pending proposal once (approved or rejected).
+// Concurrent or repeated approvals/rejections return ErrProposalAlreadyResolved and never create duplicate memories.
 func (s *Store) ResolveProposal(ctx context.Context, proposalID string, approve bool) (Proposal, *Memory, error) {
 	var p Proposal
-	err := s.db.QueryRow(ctx, `SELECT proposal_id, kind, status, title, body, unit_type, labels, projection_id, thread_id, link_src, link_kind, link_dst, created_at
-		FROM sm_proposals WHERE scope=$1 AND proposal_id=$2`, s.scope, proposalID).Scan(
+	err := s.db.QueryRow(ctx, `UPDATE sm_proposals
+		SET status = 'resolving'
+		WHERE scope=$1 AND proposal_id=$2 AND status='pending'
+		RETURNING proposal_id, kind, status, title, body, unit_type, labels, projection_id, thread_id, link_src, link_kind, link_dst, COALESCE(result_doc,''), created_at`,
+		s.scope, proposalID).Scan(
 		&p.ProposalID, &p.Kind, &p.Status, &p.Title, &p.Body, &p.UnitType, &p.Labels,
-		&p.ProjectionID, &p.ThreadID, &p.LinkSrc, &p.LinkKind, &p.LinkDst, &p.CreatedAt)
+		&p.ProjectionID, &p.ThreadID, &p.LinkSrc, &p.LinkKind, &p.LinkDst, &p.ResultDoc, &p.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Distinguish not-found vs already-resolved conflict.
+		var curStatus string
+		if err2 := s.db.QueryRow(ctx, `SELECT status FROM sm_proposals WHERE scope=$1 AND proposal_id=$2`, s.scope, proposalID).Scan(&curStatus); err2 == nil {
+			return Proposal{}, nil, fmt.Errorf("%w (current status: %s)", ErrProposalAlreadyResolved, curStatus)
+		}
+		return Proposal{}, nil, pgx.ErrNoRows
+	}
 	if err != nil {
 		return Proposal{}, nil, err
 	}
+
+	revertPending := func() {
+		_, _ = s.db.Exec(ctx, `UPDATE sm_proposals SET status='pending' WHERE scope=$1 AND proposal_id=$2 AND status='resolving'`, s.scope, proposalID)
+	}
+
 	var created *Memory
 	newStatus := "rejected"
+	resultDoc := ""
 	if approve {
 		newStatus = "approved"
 		if p.Kind == "link" && p.LinkSrc != "" && p.LinkDst != "" && p.LinkKind != "" {
 			m, err := s.LinkMemories(ctx, p.LinkSrc, p.LinkKind, p.LinkDst)
 			if err != nil {
+				revertPending()
 				return p, nil, err
 			}
 			created = &m
+			resultDoc = m.Doc
 		} else {
 			m, err := s.AddMemory(ctx, AddMemoryInput{
 				Title:        p.Title,
@@ -988,14 +1055,18 @@ func (s *Store) ResolveProposal(ctx context.Context, proposalID string, approve 
 				ProjectionID: p.ProjectionID,
 			})
 			if err != nil {
+				revertPending()
 				return p, nil, err
 			}
 			created = &m
+			resultDoc = m.Doc
 		}
 	}
 	now := time.Now()
-	_, err = s.db.Exec(ctx, `UPDATE sm_proposals SET status=$3, resolved_at=$4 WHERE scope=$1 AND proposal_id=$2`, s.scope, proposalID, newStatus, now)
+	_, err = s.db.Exec(ctx, `UPDATE sm_proposals SET status=$3, result_doc=$4, resolved_at=$5 WHERE scope=$1 AND proposal_id=$2`,
+		s.scope, proposalID, newStatus, resultDoc, now)
 	p.Status = newStatus
+	p.ResultDoc = resultDoc
 	p.ResolvedAt = &now
 	return p, created, err
 }

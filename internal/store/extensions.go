@@ -251,6 +251,15 @@ func (s *Store) UpsertEdgeType(ctx context.Context, e EdgeTypeDef) (EdgeTypeDef,
 	if e.Name == "" {
 		return e, errors.New("edge type name is required")
 	}
+	// Reject propagates_closure=true on custom edge types outside SMASH's 4 core closure-propagating kinds
+	// until extension links participate in the same transactional Visible_T and budget reproof as pm_links.
+	if e.PropagatesClosure {
+		switch e.Name {
+		case pgstore.Requires, pgstore.Corrects, pgstore.Supplements, pgstore.Supersedes:
+		default:
+			return e, fmt.Errorf("propagates_closure=true is only supported on SMASH core link kinds (requires, corrects, supplements, supersedes), not custom edge %q", e.Name)
+		}
+	}
 	if e.Color == "" {
 		e.Color = "#3e63dd"
 	}

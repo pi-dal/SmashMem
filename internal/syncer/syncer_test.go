@@ -96,4 +96,25 @@ func TestCrossDeviceFolderSyncConvergenceAndClosureIntegrity(t *testing.T) {
 	if repAgain.Merged.EntriesAdded != 0 {
 		t.Fatalf("expected 0 duplicate entries on idempotent re-sync, got %+v", repAgain.Merged)
 	}
+
+	// Reproduces Bug #3: Round 2 where Device A adds a brand-new memory while keeping its old memory in the bundle!
+	// Previously pm_documents upsert fired UPDATE on equal head_revision and triggered SQLSTATE 23001, rolling back the whole batch silently.
+	if _, err := storeA.AddMemory(ctx, store.AddMemoryInput{
+		Doc: "mem-from-a-round2", Title: "Round 2 Decision", Body: "Must sync cleanly alongside already-synced documents", UnitType: "decision",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncA.SyncNow(ctx); err != nil {
+		t.Fatalf("syncA round 2: %v", err)
+	}
+	repB2, err := syncB.SyncNow(ctx)
+	if err != nil {
+		t.Fatalf("Bug #3: syncB round 2 failed: %v (rep=%+v)", err, repB2)
+	}
+	if repB2.Merged.EntriesAdded != 1 {
+		t.Fatalf("Bug #3: expected 1 newly merged memory on round 2, got %+v", repB2)
+	}
+	if _, err := storeB.GetMemory(ctx, "mem-from-a-round2", 0, "e1"); err != nil {
+		t.Fatalf("Bug #3: Device B missing mem-from-a-round2 after round 2 sync: %v", err)
+	}
 }

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -428,6 +429,10 @@ func (s *Server) handleLinkMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	m, err := s.store.LinkMemories(r.Context(), doc, in.Kind, in.DstDoc)
 	if err != nil {
+		if errors.Is(err, store.ErrMemoryWithdrawn) {
+			writeErr(w, 409, err)
+			return
+		}
 		writeErr(w, 400, err)
 		return
 	}
@@ -662,6 +667,10 @@ func (s *Server) handleResolveProposal(w http.ResponseWriter, r *http.Request) {
 	}
 	p, mem, err := s.store.ResolveProposal(r.Context(), id, in.Approve)
 	if err != nil {
+		if errors.Is(err, store.ErrProposalAlreadyResolved) {
+			writeErr(w, 409, err)
+			return
+		}
 		writeErr(w, 400, err)
 		return
 	}
