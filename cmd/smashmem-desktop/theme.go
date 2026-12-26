@@ -6,16 +6,15 @@ import (
 	"github.com/oneo-me/onevra/source/theme"
 )
 
-// nmemColors mirrors local Nowledge Mem's exact monochrome editorial palette
-// (extracted directly from Nowledge Mem's :root / .dark CSS tokens + live app screenshot).
+// Shared desktop colors, calibrated against the local Nowledge Mem window.
 type nmemColors struct {
 	// Surfaces
 	Canvas       ui.Color // Main page background (#202020 dark / #FFFFFF light)
-	Sidebar      ui.Color // Left navigation rail (#1C1C1C dark / #F9F9F9 light)
+	Sidebar      ui.Color // Left navigation rail (#282828 dark / #F8F8F8 light)
 	SubSidebar   ui.Color // Settings secondary rail (#202020 dark / #FAFAFA light)
-	Card         ui.Color // Elevated card / container (#252525 dark / #FFFFFF light)
+	Card         ui.Color // Elevated card / container (#2B2B2B dark / #FFFFFF light)
 	CardHover    ui.Color // Subtle row hover (#2D2D2D dark / #F5F5F5 light)
-	PillSelected ui.Color // Selected nav / active tab pill (#323232 dark / #EFEFEF light)
+	PillSelected ui.Color // Selected nav / active tab pill (#3B3B3B dark / #ECECEE light)
 	Popover      ui.Color // Floating popover / modal (#232323 dark / #FFFFFF light)
 	GraphCanvas  ui.Color // Exact KnowledgeGraphNew stage (#121416 dark / #FBFCFB light)
 	GraphNodeBG  ui.Color // Node card fill on graph stage
@@ -56,12 +55,12 @@ type nmemColors struct {
 func nmemPalette(dark bool) nmemColors {
 	if dark {
 		return nmemColors{
-			Canvas:       ui.Hex("#1E1E1E"),
-			Sidebar:      ui.Hex("#1B1B1B"),
-			SubSidebar:   ui.Hex("#1E1E1E"),
-			Card:         ui.Hex("#242424"),
-			CardHover:    ui.Hex("#2C2C2C"),
-			PillSelected: ui.Hex("#323232"),
+			Canvas:       ui.Hex("#202020"),
+			Sidebar:      ui.Hex("#282828"),
+			SubSidebar:   ui.Hex("#202020"),
+			Card:         ui.Hex("#2B2B2B"),
+			CardHover:    ui.Hex("#313131"),
+			PillSelected: ui.Hex("#3B3B3B"),
 			Popover:      ui.Hex("#232323"),
 			GraphCanvas:  ui.Hex("#121416"),
 			GraphNodeBG:  ui.Hex("#1B1E22"),
@@ -72,8 +71,8 @@ func nmemPalette(dark bool) nmemColors {
 			BorderStrong: ui.RGBA(255, 255, 255, 0.14),
 
 			Ink:      ui.Hex("#F3F4F6"),
-			Muted:    ui.Hex("#A1A1AA"),
-			Tertiary: ui.Hex("#71717A"),
+			Muted:    ui.Hex("#B6B6B6"),
+			Tertiary: ui.Hex("#999999"),
 
 			ActionPrimaryBG: ui.Hex("#F3F4F6"),
 			ActionPrimaryFG: ui.Hex("#111111"),
@@ -112,7 +111,7 @@ func nmemPalette(dark bool) nmemColors {
 
 		Ink:      ui.Hex("#111827"),
 		Muted:    ui.Hex("#63666D"),
-		Tertiary: ui.Hex("#8E9299"),
+		Tertiary: ui.Hex("#686868"),
 
 		ActionPrimaryBG: ui.Hex("#141414"),
 		ActionPrimaryFG: ui.Hex("#FFFFFF"),
@@ -159,9 +158,9 @@ func smashTheme(c *ui.Context) *ui.Theme {
 	return t
 }
 
-// Editorial Serif Display Page Title (1:1 Nowledge Mem "Connectors", "Memories", "Home")
+// Serif title shared by reading pages and directories.
 func serifPageTitle(c *ui.Context, p nmemColors, title string) ui.Element {
-	return ui.Text(c, title).Font("Georgia").FontSize(30).FontWeight(400).TextColor(p.Ink)
+	return ui.Text(c, title).Font("Georgia").FontSize(42).FontWeight(400).TextColor(p.Ink)
 }
 
 func serifSectionTitle(c *ui.Context, p nmemColors, title string) ui.Element {

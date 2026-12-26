@@ -165,6 +165,20 @@ func TestCorrectnessBug8ConcurrentConfigRaceAndBug2bWithdrawnPromptLeak(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	answer, err := svc.Ask(ctx, "What is visible?")
+	if err != nil || answer != "[]" {
+		t.Fatalf("ask: %q %v", answer, err)
+	}
+	mu.Lock()
+	if len(capturedPrompts) != 1 || !strings.Contains(capturedPrompts[0], "Ordinary visible memory") {
+		t.Error("no visible memory in answer context")
+	}
+	mu.Unlock()
+	svc.UpdateConfig(config.LLMConfig{})
+	if _, err := svc.Ask(ctx, "offline"); err == nil {
+		t.Error("no provider should not produce an answer")
+	}
+	svc.UpdateConfig(config.LLMConfig{Enabled: true, Provider: "magpie", BaseURL: ts.URL, Model: "auto/gpt-5.4-mini"})
 	if _, err := svc.SuggestLinks(ctx, mNormal.Doc); err != nil {
 		t.Fatal(err)
 	}

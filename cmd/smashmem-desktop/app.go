@@ -25,13 +25,19 @@ import (
 )
 
 const (
-	pageHome     = "Home"
-	pageMemories = "Memories"
-	pageThreads  = "Threads"
-	pageGraph    = "Graph"
-	pageGuard    = "Write Guard"
-	pageAPI      = "API & MCP"
-	pageSettings = "Settings"
+	pageHome       = "Home"
+	pageAI         = "AI Now"
+	pageSkills     = "Skills"
+	pageIdentities = "Identities"
+	pageContext    = "Context"
+	pageArtifacts  = "Artifacts"
+	pageLibrary    = "Library"
+	pageMemories   = "Memories"
+	pageThreads    = "Threads"
+	pageGraph      = "Graph"
+	pageGuard      = "Write Guard"
+	pageAPI        = "API & MCP"
+	pageSettings   = "Settings"
 )
 
 const (
@@ -64,12 +70,19 @@ type canvasHitBox struct {
 	rect ui.Rect
 }
 
+type location struct {
+	page   string
+	thread *store.Thread
+	memory *store.Memory
+}
+
 type application struct {
-	cfg    config.Config
-	apiURL string
-	client *http.Client
-	events chan func()
-	notify func()
+	cfg       config.Config
+	skillRoot string
+	apiURL    string
+	client    *http.Client
+	events    chan func()
+	notify    func()
 
 	daemonMu     sync.Mutex
 	embedded     *daemon.Instance
@@ -78,18 +91,33 @@ type application struct {
 
 	// Navigation & history (< > arrows in sidebar, matching Nowledge Mem)
 	page         string
-	history      []string
+	history      []location
 	historyIndex int
 	settingsTab  string
 	connectorTab string // "AI Tools" | "MCP" | "API Explorer"
 	inShell      bool   // true when hosted in sidebar.NewShell (LeftHeader owns < >)
 
 	// Floating overlays (Search ⌘K modal + Bottom Jobs status popover)
-	searchOpen    bool
-	searchQuery   string
-	searchResults []store.Memory
-	jobsOpen      bool
-	jobs          []store.Job
+	searchOpen                                                    bool
+	searchQuery                                                   string
+	searchResults                                                 []store.Memory
+	searchNodes                                                   []store.GraphNode
+	searchThreads                                                 []store.Thread
+	searchTab, searchError                                        string
+	searchLoading, memoryLoading                                  bool
+	searchRequest, memoryRequest, graphRequest, collectionRequest uint64
+	timelineFilter, timelineQuery                                 string
+	homeMemories                                                  []store.Memory
+	homeThreads                                                   []store.Thread
+	collection                                                    []store.GraphNode
+	libraryByAgent, contextReview                                 bool
+	collectionQuery, memoryType                                   string
+	ai                                                            assistantState
+	skillNames                                                    []string
+	skillQuery, skillError                                        string
+	skillsLoaded                                                  bool
+	jobsOpen                                                      bool
+	jobs                                                          []store.Job
 
 	busy      bool
 	errMsg    string
@@ -138,6 +166,11 @@ type application struct {
 	threads          []store.Thread
 	threadFilter     string
 	threadListSearch string
+	threadPage       int // zero-based
+	threadTotal      int
+	threadCapped     bool
+	threadLoading    bool
+	threadRequest    uint64
 	threadMsgSearch  string
 	threadShowTools  bool
 	threadShowProv   bool
@@ -189,12 +222,15 @@ func newApplication(apiURL string) *application {
 	cfg, _ := config.Load()
 	return &application{
 		cfg:             cfg,
+		skillRoot:       defaultSkillRoot(),
 		apiURL:          strings.TrimRight(apiURL, "/"),
 		client:          &http.Client{Timeout: 30 * time.Second},
 		events:          make(chan func(), 128),
 		notify:          func() {},
-		page:            pageGraph,
-		history:         []string{pageGraph},
+		page:            pageHome,
+		history:         []location{{page: pageHome}},
+		memoryType:      "decision",
+		searchTab:       "Memories",
 		historyIndex:    0,
 		settingsTab:     settingsConnectors,
 		connectorTab:    "AI Tools",
@@ -297,35 +333,57 @@ func (a *application) bootOrAttach(cfg config.Config) {
 }
 
 func (a *application) selectPage(p string) {
-	if p == a.page {
+	a.navigate(location{page: p})
+}
+
+func (a *application) navigate(dest location) {
+	if dest.page == a.page && dest.thread == nil && a.selectedThread == nil && dest.memory == nil && a.selectedMemory == nil {
 		a.refreshCurrentPage()
 		return
 	}
-	a.page = p
+	a.history = append(a.history[:a.historyIndex+1], dest)
+	a.moveTo(a.historyIndex + 1)
+}
+
+func (a *application) moveTo(index int) {
+	if index < 0 || index >= len(a.history) {
+		return
+	}
+	a.historyIndex = index
+	dest := a.history[index]
+	a.page, a.selectedThread, a.selectedMemory = dest.page, dest.thread, dest.memory
+	a.memHistory = nil
+	a.memLinkOpen, a.memComposer = false, false
+	a.memLinkDst = ""
+	a.memoryRequest++
+	a.collectionRequest++
+	a.graphRequest++
+	a.collectionQuery = ""
+	a.searchOpen = false
+	a.threadRequest++
+	a.threadSteps, a.threadArtifacts = nil, nil
+	a.threadMsgSearch = ""
 	a.errMsg = ""
 	a.jobsOpen = false
-	if a.historyIndex < len(a.history)-1 {
-		a.history = a.history[:a.historyIndex+1]
-	}
-	a.history = append(a.history, p)
-	a.historyIndex = len(a.history) - 1
+	a.noticeMsg = ""
+	a.contextReview = false
 	a.refreshCurrentPage()
 }
 
-func (a *application) goBack() {
-	if a.historyIndex > 0 {
-		a.historyIndex--
-		a.page = a.history[a.historyIndex]
-		a.refreshCurrentPage()
-	}
-}
+func (a *application) goBack()    { a.moveTo(a.historyIndex - 1) }
+func (a *application) goForward() { a.moveTo(a.historyIndex + 1) }
 
-func (a *application) goForward() {
-	if a.historyIndex < len(a.history)-1 {
-		a.historyIndex++
-		a.page = a.history[a.historyIndex]
-		a.refreshCurrentPage()
+// A directory link always returns to the directory, even when a search or
+// timeline opened the reader. History arrows still follow the actual route.
+func (a *application) showDirectory(page string) {
+	if a.historyIndex > 0 {
+		prev := a.history[a.historyIndex-1]
+		if prev.page == page && prev.memory == nil && prev.thread == nil {
+			a.goBack()
+			return
+		}
 	}
+	a.selectPage(page)
 }
 
 func (a *application) refreshAll() {
@@ -350,88 +408,60 @@ func (a *application) refreshAll() {
 			a.status = st
 			a.jobs = jb.Jobs
 			a.busy = false
+			a.refreshCurrentPage()
 		})
-		a.loadPageData(a.page)
 	}()
 }
 
 func (a *application) refreshCurrentPage() {
-	go a.loadPageData(a.page)
+	switch a.page {
+	case pageThreads:
+		a.refreshThreads()
+	case pageMemories:
+		a.refreshMemories()
+	case pageArtifacts, pageLibrary:
+		a.refreshCollection()
+	case pageGraph:
+		a.refreshGraph()
+	default:
+		go a.loadPageData(a.page)
+	}
 }
 
 func (a *application) loadPageData(p string) {
 	switch p {
-	case pageHome:
+	case pageSkills:
+		names, err := installedSkills(a.skillRoot)
+		a.post(func() {
+			a.skillNames = names
+			a.skillsLoaded = true
+			a.skillError = ""
+			if err != nil {
+				a.skillError = err.Error()
+			}
+		})
+	case pageHome, pageContext:
 		var wm store.WorkingMemory
 		_ = a.getJSON("/api/v1/working-memory", &wm)
 		var pr struct {
 			Proposals []store.Proposal `json:"proposals"`
 		}
 		_ = a.getJSON("/api/v1/proposals?status=pending", &pr)
+		var memories struct{ Memories []store.Memory }
+		var threads struct{ Threads []store.Thread }
+		if p == pageHome {
+			_ = a.getJSON("/api/v1/memories?limit=16", &memories)
+			_ = a.getJSON("/api/v1/threads?limit=16", &threads)
+		}
 		a.post(func() {
-			a.wm = wm
-			a.wmEditor = wm.Content
+			if !a.wmEditing {
+				a.wm = wm
+				a.wmEditor = wm.Content
+			}
 			a.proposals = pr.Proposals
-		})
-	case pageGraph:
-		q := fmt.Sprintf("/api/v1/graph/layers?d=%s&e=%s&m0=%s&q=%s",
-			bool01(a.showD), bool01(a.showE), bool01(a.showM0), url.QueryEscape(a.graphSearch))
-		if !a.showOverlays {
-			q += "&overlays=none"
-		}
-		var g store.ThreeLayerGraph
-		if err := a.getJSON(q, &g); err != nil {
-			a.post(func() { a.errMsg = err.Error() })
-			return
-		}
-		a.post(func() {
-			a.graphData = g
-			if a.selectedNodeID == "" && len(g.Nodes) > 0 {
-				a.selectedNodeID = g.Nodes[0].ID
-			}
-		})
-	case pageMemories:
-		q := "/api/v1/memories?limit=60"
-		if s := strings.TrimSpace(a.memSearch); s != "" {
-			q += "&q=" + url.QueryEscape(s)
-		}
-		if a.memTypeFilter != "" {
-			q += "&unit_type=" + url.QueryEscape(a.memTypeFilter)
-		}
-		var out struct {
-			Memories []store.Memory `json:"memories"`
-		}
-		if err := a.getJSON(q, &out); err != nil {
-			a.post(func() { a.errMsg = err.Error() })
-			return
-		}
-		a.post(func() {
-			a.memories = out.Memories
-			if a.selectedMemory == nil && len(out.Memories) > 0 {
-				m := out.Memories[0]
-				a.selectedMemory = &m
-			}
-		})
-	case pageThreads:
-		q := "/api/v1/threads?limit=60"
-		if a.threadFilter != "" {
-			q += "&source=" + url.QueryEscape(a.threadFilter)
-		}
-		if s := strings.TrimSpace(a.threadListSearch); s != "" {
-			q += "&q=" + url.QueryEscape(s)
-		}
-		var out struct {
-			Threads []store.Thread `json:"threads"`
-		}
-		if err := a.getJSON(q, &out); err != nil {
-			a.post(func() { a.errMsg = err.Error() })
-			return
-		}
-		a.post(func() {
-			a.threads = out.Threads
-			if a.selectedThread == nil && len(out.Threads) > 0 {
-				t := out.Threads[0]
-				a.selectThread(t)
+			if p == pageHome {
+				a.homeMemories = memories.Memories
+				a.homeThreads = threads.Threads
 			}
 		})
 	case pageAPI:
@@ -457,6 +487,7 @@ func (a *application) loadPageData(p string) {
 				a.llmBaseInput = cfg.LLM.BaseURL
 				a.llmModelInput = cfg.LLM.Model
 				a.llmKeyInput = cfg.LLM.APIKey
+				a.syncTokenIn = cfg.Sync.RemoteToken
 			})
 		}
 		var mp llm.MagpieStatus
@@ -487,18 +518,39 @@ func (a *application) loadPageData(p string) {
 }
 
 func (a *application) runGlobalSearch() {
-	q := strings.TrimSpace(a.searchQuery)
+	a.searchRequest++
+	req := a.searchRequest
+	q := url.QueryEscape(strings.TrimSpace(a.searchQuery))
+	a.searchLoading = true
+	a.searchResults, a.searchThreads, a.searchNodes = nil, nil, nil
+	a.searchError = ""
+	tab := a.searchTab
 	go func() {
 		var out struct {
-			Memories []store.Memory `json:"memories"`
+			Memories []store.Memory
+			Threads  []store.Thread
+			Nodes    []store.GraphNode
 		}
-		path := "/api/v1/memories?limit=12"
-		if q != "" {
-			path += "&q=" + url.QueryEscape(q)
+		path := "/api/v1/memories?limit=16&q=" + q
+		switch tab {
+		case pageThreads:
+			path = "/api/v1/threads?limit=16&q=" + q
+		case pageLibrary, pageArtifacts:
+			path = collectionPath(tab, q)
 		}
-		if a.getJSON(path, &out) == nil {
-			a.post(func() { a.searchResults = out.Memories })
-		}
+		err := a.getJSON(path, &out)
+		a.post(func() {
+			if req != a.searchRequest {
+				return
+			}
+			a.searchLoading = false
+			if err != nil {
+				a.searchError = err.Error()
+			}
+			a.searchResults = out.Memories
+			a.searchThreads = out.Threads
+			a.searchNodes = out.Nodes
+		})
 	}()
 }
 
@@ -515,14 +567,38 @@ func (a *application) runImport(source string) {
 		a.post(func() {
 			a.busy = false
 			if err != nil {
+				a.noticeMsg = ""
 				a.errMsg = err.Error()
 				return
 			}
 			a.lastImportReport = &rep
 			a.noticeMsg = fmt.Sprintf("Synced %d sessions (%d skipped)", rep.Imported, rep.Skipped)
+			a.refreshAll()
 		})
-		a.refreshAll()
 	}()
+}
+
+// Only change UI state on the event loop and only confirm successful writes.
+func (a *application) submitAction(method, path string, in, out any, success func()) {
+	a.errMsg, a.noticeMsg = "", ""
+	go func() {
+		err := a.sendJSON(method, path, in, out)
+		a.post(func() {
+			if err != nil {
+				a.errMsg = err.Error()
+				return
+			}
+			success()
+		})
+	}()
+}
+
+func (a *application) requestProposals(path string) {
+	var out struct{ Proposals []store.Proposal }
+	a.submitAction("POST", path, struct{}{}, &out, func() {
+		a.noticeMsg = fmt.Sprintf("%d proposals for review in Context", len(out.Proposals))
+		a.refreshAll()
+	})
 }
 
 func (a *application) runAnalyzer(name, nodeID string) {
@@ -567,6 +643,7 @@ func (a *application) addMemoryAction() {
 		return
 	}
 	title := strings.TrimSpace(a.memTitleInput)
+	unitType := a.memoryType
 	var labels []string
 	for _, l := range strings.Split(a.memLabelsInput, ",") {
 		if l = strings.TrimSpace(l); l != "" {
@@ -576,7 +653,7 @@ func (a *application) addMemoryAction() {
 	go func() {
 		var m store.Memory
 		err := a.postJSON("/api/v1/memories", store.AddMemoryInput{
-			Title: title, Body: body, UnitType: "decision", Labels: labels, Origin: "desktop",
+			Title: title, Body: body, UnitType: unitType, Labels: labels, Origin: "desktop",
 		}, &m)
 		a.post(func() {
 			if err != nil {
@@ -587,28 +664,73 @@ func (a *application) addMemoryAction() {
 			a.memBodyInput = ""
 			a.memLabelsInput = ""
 			a.memComposer = false
-			a.selectedMemory = &m
-			a.noticeMsg = "Saved memory " + m.Doc
+			a.navigate(location{page: pageMemories, memory: &m})
+			a.noticeMsg = "Memory saved"
+			a.refreshAll()
 		})
-		a.refreshAll()
 	}()
 }
 
-func (a *application) selectThread(t store.Thread) {
-	a.selectedThread = &t
+const threadPageSize = 20
+
+func (a *application) showThreadPage(page int) {
+	a.threadPage = page
+	a.refreshThreads()
+}
+
+// Snapshot the UI state before starting I/O. A newer search or navigation
+// invalidates both successes and errors from older requests.
+func (a *application) refreshThreads() {
+	a.threadRequest++
+	request := a.threadRequest
+	a.threadLoading = true
+	a.errMsg = ""
+	detail := a.selectedThread
+	offset := a.threadPage * threadPageSize
+	filters := "&source=" + url.QueryEscape(a.threadFilter) + "&q=" + url.QueryEscape(strings.TrimSpace(a.threadListSearch))
+	path := fmt.Sprintf("/api/v1/threads?limit=%d&offset=%d", threadPageSize, offset) + filters
+	if detail != nil {
+		path = "/api/v1/threads/" + url.PathEscape(detail.ThreadID)
+	}
 	go func() {
 		var out struct {
+			Threads   []store.Thread       `json:"threads"`
+			Offset    *int                 `json:"offset"`
+			Total     int                  `json:"total"`
 			Thread    store.Thread         `json:"thread"`
 			Artifacts []pgstore.HGArtifact `json:"artifacts"`
 			Steps     []store.ThreadStep   `json:"steps"`
 		}
-		if err := a.getJSON("/api/v1/threads/"+url.PathEscape(t.ThreadID), &out); err == nil {
-			a.post(func() {
-				a.selectedThread = &out.Thread
-				a.threadArtifacts = out.Artifacts
-				a.threadSteps = out.Steps
-			})
+		err := a.getJSON(path, &out)
+		// Older running engines ignore offset and report only the number
+		// returned. Read their bounded result and paginate it locally.
+		capped := false
+		if err == nil && detail == nil && out.Offset == nil && len(out.Threads) == threadPageSize {
+			err = a.getJSON("/api/v1/threads?limit=200"+filters, &out)
+			out.Total = len(out.Threads)
+			capped = out.Total == 200
+			out.Threads = out.Threads[min(offset, out.Total):min(offset+threadPageSize, out.Total)]
 		}
+		a.post(func() {
+			if request != a.threadRequest {
+				return
+			}
+			a.threadLoading = false
+			if err != nil {
+				a.errMsg = err.Error()
+				return
+			}
+			if detail != nil {
+				a.selectedThread = &out.Thread
+				a.threadArtifacts, a.threadSteps = out.Artifacts, out.Steps
+				return
+			}
+			if last := max(0, out.Total-1) / threadPageSize; a.threadPage > last {
+				a.showThreadPage(last)
+				return
+			}
+			a.threads, a.threadTotal, a.threadCapped = out.Threads, out.Total, capped
+		})
 	}()
 }
 

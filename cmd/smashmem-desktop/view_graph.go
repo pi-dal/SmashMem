@@ -16,7 +16,7 @@ func (a *application) viewThreeLayerGraph(c *ui.Context, p nmemColors) {
 		// Left full-bleed serene Graph Stage (#121416 dark / #FBFCFB light, matching KnowledgeGraphNew)
 		ui.Column(c).Grow(1).MinWidth(0).FillHeight().MinHeight(0).Background(p.GraphCanvas).Children(func() {
 			// Floating calm top pill toolbar
-			ui.Row(c).FillWidth().Padding(14, 16, 10, 16).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Row(c).FillWidth().Wrap().Padding(20, 16, 10, 16).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
 				ui.Row(c).AlignItems(ui.Center).Gap(2).Padding(3).Radius(999).Shrink(0).
 					Background(p.Card).Border(0.5, p.Border).Children(func() {
 					pillTab(c, p, "3-Layer", a.graphMode == "layered", func() { a.graphMode = "layered" })
@@ -61,7 +61,7 @@ func (a *application) viewThreeLayerGraph(c *ui.Context, p nmemColors) {
 			})
 
 			// Quiet bottom status strip
-			ui.Row(c).FillWidth().Padding(8, 20, 12, 20).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).FillWidth().Wrap().Gap(6).Padding(8, 20, 12, 20).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, fmt.Sprintf("%d nodes   %d edges   %d edge types   %d overlays",
 					len(a.graphData.Nodes), len(a.graphData.Edges), len(a.graphData.EdgeTypes), len(a.graphData.Overlays))).
 					FontSize(12).TextColor(p.Tertiary)
@@ -75,7 +75,7 @@ func (a *application) viewThreeLayerGraph(c *ui.Context, p nmemColors) {
 		})
 
 		// Right Monochrome Provenance & Extensibility Inspector (340px)
-		ui.Column(c).Width(340).FillHeight().MinHeight(0).Background(p.Canvas).BorderWidth(0, 0, 0, 0.5).BorderColor(p.Border).Children(func() {
+		ui.Column(c).Width(310).Shrink(0).FillHeight().MinHeight(0).Background(p.Canvas).BorderWidth(0, 0, 0, 0.5).BorderColor(p.Border).Children(func() {
 			components.ScrollView(c, components.ScrollViewOptions{}).Fill().Children(func() {
 				a.renderGraphInspector(c, p)
 			})
@@ -157,10 +157,10 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 		nodes []store.GraphNode
 	}
 	order := []laneSpec{
-		{key: "D", title: "LAYER D   CROSS-SESSION DEPENDENCY CLOSURE", color: p.LayerD},
-		{key: "E", title: "LAYER E   EXECUTION HYPERGRAPH (VIS → OUT)", color: p.LayerE},
-		{key: "M0", title: "LAYER M0  IMMUTABLE BYTE-ANCHORED SOURCES", color: p.LayerM0},
-		{key: "OVERLAY", title: "OVERLAYS  EXTENSIBLE PLUGINS & ENTITIES", color: p.LayerOV},
+		{key: "D", title: "Memories · D", color: p.LayerD},
+		{key: "E", title: "Execution · E", color: p.LayerE},
+		{key: "M0", title: "Sources · M0", color: p.LayerM0},
+		{key: "OVERLAY", title: "Overlays", color: p.LayerOV},
 	}
 	var lanes []laneSpec
 	for _, ls := range order {
@@ -200,7 +200,14 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 		if nCount == 0 {
 			continue
 		}
-		visibleN := min(nCount, 5)
+		visibleN := min(nCount, 5, max(1, int(usableW/132)))
+		// Keep the inspected item on the canvas when there are more nodes than slots.
+		for i := visibleN; i < nCount; i++ {
+			if ls.nodes[i].ID == a.selectedNodeID {
+				ls.nodes[visibleN-1], ls.nodes[i] = ls.nodes[i], ls.nodes[visibleN-1]
+				break
+			}
+		}
 		gap := float32(14)
 		cardW := min(float32(236), (usableW-gap*float32(visibleN-1))/float32(visibleN))
 		cardH := min(float32(58), max(float32(46), laneH-46))
@@ -302,7 +309,7 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 		ly := r.Y + padY + float32(li)*laneH
 		pillW := float32(len(ls.title))*6.6 + 12
 		paint.Fill(ui.Rect{X: r.X + padX - 4, Y: ly + 8, W: pillW, H: 18}, p.GraphCanvas.Alpha(0.92), 4)
-		paint.Text(r.X+padX, ly+11, ls.title, 10.5, ls.color.Alpha(0.88))
+		paint.Text(r.X+padX, ly+11, ls.title, 12, ls.color)
 		if len(ls.nodes) == 0 {
 			paint.Text(r.X+padX, ly+laneH*0.52, "No nodes in this layer", 12, p.Tertiary)
 		}
@@ -353,11 +360,25 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 			paint.Fill(ui.Rect{X: rect.X + 12, Y: rect.Y + 15, W: 7, H: 7}, dotCol.Alpha(alpha), 3.5)
 
 			// Title & quiet subtitle
-			maxChars := max(12, int((rect.W-34)/7.2))
-			title := clipRunes(n.Label, maxChars)
-			sub := clipRunes(n.Subtitle, maxChars+4)
-			paint.Text(rect.X+26, rect.Y+12, title, 12.5, p.Ink.Alpha(alpha))
-			paint.Text(rect.X+26, rect.Y+30, sub, 11, p.Muted.Alpha(alpha))
+			paint.Clip(rect, 10, func() {
+				for i, line := range []string{n.Label, n.Subtitle} {
+					size, ink := float32(12.5), p.Ink
+					if i == 1 {
+						size, ink = 11, p.Muted
+					}
+					text := strings.Join(strings.Fields(line), " ")
+					runes := []rune(text)
+					for len(runes) > 0 {
+						w, _ := paint.MeasureText(10000, ui.Span{Text: text, Size: size})
+						if w <= rect.W-34 {
+							break
+						}
+						runes = runes[:min(len(runes)-1, int(float32(len(runes))*(rect.W-34)/w))]
+						text = string(runes) + "…"
+					}
+					paint.Text(rect.X+26, rect.Y+12+float32(i*18), text, size, ink.Alpha(alpha))
+				}
+			})
 		}
 	}
 }
@@ -519,11 +540,11 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 					if name == "" {
 						return
 					}
-					go func() {
-						_ = a.postJSON("/api/v1/graph/edge-types", store.EdgeTypeDef{Name: name, Description: "Custom edge", Color: "#93A8F8", Directed: true}, nil)
-						a.post(func() { a.newEdgeName = ""; a.noticeMsg = "Added edge type " + name })
+					a.submitAction("POST", "/api/v1/graph/edge-types", store.EdgeTypeDef{Name: name, Description: "Custom edge", Color: "#93A8F8", Directed: true}, nil, func() {
+						a.newEdgeName = ""
+						a.noticeMsg = "Added edge type " + name
 						a.refreshCurrentPage()
-					}()
+					})
 				})
 			})
 			ui.Row(c).FillWidth().Gap(6).Children(func() {
@@ -533,11 +554,11 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 					if name == "" {
 						return
 					}
-					go func() {
-						_ = a.postJSON("/api/v1/graph/overlays", store.OverlayDef{OverlayID: strings.ToLower(name), Name: name, Kind: "custom", Enabled: true, Color: "#BFA8F6"}, nil)
-						a.post(func() { a.newOverlayName = ""; a.noticeMsg = "Created overlay " + name })
+					a.submitAction("POST", "/api/v1/graph/overlays", store.OverlayDef{OverlayID: strings.ToLower(name), Name: name, Kind: "custom", Enabled: true, Color: "#BFA8F6"}, nil, func() {
+						a.newOverlayName = ""
+						a.noticeMsg = "Created overlay " + name
 						a.refreshCurrentPage()
-					}()
+					})
 				})
 			})
 		})

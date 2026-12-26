@@ -125,6 +125,9 @@ func (s *Server) routes() {
 		if safe.LLM.APIKey != "" {
 			safe.LLM.APIKey = "********"
 		}
+		if safe.Sync.RemoteToken != "" {
+			safe.Sync.RemoteToken = "********"
+		}
 		writeJSON(w, 200, safe)
 	})
 	s.mux.HandleFunc("PUT /api/v1/config", s.handleUpdateConfig)
@@ -207,6 +210,7 @@ func (s *Server) routes() {
 		writeJSON(w, 200, map[string]any{"proposals": props})
 	})
 	s.mux.HandleFunc("POST /api/v1/proposals/{id}/resolve", s.handleResolveProposal)
+	s.mux.HandleFunc("POST /api/v1/llm/ask", s.handleAsk)
 	s.mux.HandleFunc("POST /api/v1/llm/distill/{thread_id}", s.handleDistillThread)
 	s.mux.HandleFunc("POST /api/v1/llm/suggest-links/{doc}", s.handleSuggestLinks)
 	s.mux.HandleFunc("GET /api/v1/llm/magpie", s.handleMagpieStatus)
@@ -262,6 +266,9 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if in.LLM.APIKey == "********" {
 		in.LLM.APIKey = s.cfg.LLM.APIKey
 	}
+	if in.Sync.RemoteToken == "********" {
+		in.Sync.RemoteToken = s.cfg.Sync.RemoteToken
+	}
 	s.cfg = in
 	s.llm.UpdateConfig(in.LLM)
 	if err := config.Save(s.cfg); err != nil {
@@ -271,6 +278,9 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	safe := s.cfg
 	if safe.LLM.APIKey != "" {
 		safe.LLM.APIKey = "********"
+	}
+	if safe.Sync.RemoteToken != "" {
+		safe.Sync.RemoteToken = "********"
 	}
 	writeJSON(w, 200, safe)
 }
@@ -284,9 +294,14 @@ func (s *Server) handleUpdateLLMConfig(w http.ResponseWriter, r *http.Request) {
 	if in.APIKey == "********" {
 		in.APIKey = s.cfg.LLM.APIKey
 	}
+	next := s.cfg
+	next.LLM = in
+	if err := config.Save(next); err != nil {
+		writeErr(w, 500, err)
+		return
+	}
 	s.cfg.LLM = in
 	s.llm.UpdateConfig(in)
-	_ = config.Save(s.cfg)
 	writeJSON(w, 200, s.llm.Status())
 }
 
@@ -451,12 +466,13 @@ func (s *Server) handleWithdrawMemory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListThreads(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	items, err := s.store.ListThreads(r.Context(), q.Get("source"), q.Get("q"), queryInt(r, "limit", 50))
+	offset := queryInt(r, "offset", 0)
+	items, total, err := s.store.ThreadPage(r.Context(), q.Get("source"), q.Get("q"), queryInt(r, "limit", 50), offset)
 	if err != nil {
 		writeErr(w, 500, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"threads": items, "total": len(items)})
+	writeJSON(w, 200, map[string]any{"threads": items, "total": total, "offset": offset})
 }
 
 func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
@@ -675,6 +691,23 @@ func (s *Server) handleResolveProposal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"proposal": p, "memory": mem})
+}
+
+func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Question      string `json:"question"`
+		IncludeRecent bool   `json:"include_recent"`
+	}
+	if decodeJSON(r, &in) != nil || !in.IncludeRecent {
+		writeErr(w, 400, errors.New("a question and explicit include_recent consent are required"))
+		return
+	}
+	answer, err := s.llm.Ask(r.Context(), in.Question)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, map[string]string{"answer": answer})
 }
 
 func (s *Server) handleDistillThread(w http.ResponseWriter, r *http.Request) {

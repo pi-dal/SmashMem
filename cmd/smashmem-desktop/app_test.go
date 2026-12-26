@@ -3,10 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"image/png"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -102,7 +107,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	})
 	_ = s.UpsertThread(ctx, store.Thread{
 		ThreadID: "pi:demo-1", SourceKind: "pi", SourceID: "src-pi-demo", SessionID: "sess-pi-demo",
-		Title: "Build SmashMem 3-Layer Graph", Workspace: "/Users/pi-dal/Developer/SmashMem", TurnCount: 4, ArtifactCount: 4,
+		Title: "Build SmashMem 3-Layer Graph", Workspace: "/projects/SmashMem", TurnCount: 4, ArtifactCount: 4,
 	})
 	m2, err := s.AddMemory(ctx, store.AddMemoryInput{
 		Doc: "mem-rr", Title: "REPEATABLE READ Closure Snapshot", Body: "Run closure reproof inside a single REPEATABLE READ transaction.",
@@ -124,6 +129,13 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	})
 
 	cfg := config.Default()
+	cfg.HomeDir = "/projects/SmashMem/.smashmem"
+	cfg.Sync.DeviceID = "workstation"
+	cfg.Sync.FolderPath = "/projects/SmashMem/Sync"
+	cfg.Sources.PiDir = "~/.pi/agent/sessions"
+	cfg.Sources.ClaudeDir = "~/.claude/projects"
+	cfg.Sources.CodexDir = "~/.codex/sessions"
+	cfg.Sources.AgyDir = "~/.gemini/antigravity-cli"
 	imp := importers.NewManager(s, cfg.Sources)
 	llmSvc := llm.New(s, cfg.LLM)
 	_, _ = llmSvc.RefreshWorkingMemory(ctx, "")
@@ -132,18 +144,60 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	t.Cleanup(ts.Close)
 
 	a := newApplication(ts.URL)
+	a.skillRoot = t.TempDir()
+	for _, skill := range []string{"review-code", "search-memory", "summarize-thread"} {
+		path := filepath.Join(a.skillRoot, skill)
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "SKILL.md"), []byte("# Example"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	tt := ui.NewTester(a.view, 1280, 760)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 	tt.SetDark(true)
 	a.refreshAll()
 
-	waitCondition(t, tt, func() bool {
-		return a.online && len(a.graphData.Nodes) >= 4
-	})
-
+	waitCondition(t, tt, func() bool { return a.online })
 	captureDir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	visible := func(label string) bool { _, ok := tt.Find(label); return ok }
+	t.Run("home and context", func(t *testing.T) {
+		if a.page != pageHome {
+			t.Errorf("started on %q, expected Home", a.page)
+			return
+		}
+		waitCondition(t, tt, func() bool { return a.wm.Content != "" })
+		if err := tt.Click("View details"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if !visible("Edit") {
+			t.Error("working memory is not accessible")
+		}
+		a.goBack()
+	})
+	a.selectPage(pageGraph)
+	waitCondition(t, tt, func() bool { return len(a.graphData.Nodes) >= 4 })
 	tt.Frame()
 	savePNG(t, captureDir, "01-graph-layered-dark.png", tt)
+	t.Run("narrow graph", func(t *testing.T) {
+		tt.SetSize(1040, 680)
+		tt.Frame()
+		for _, label := range []string{"Audit", "3-Layer", "Force", "Backtrace"} {
+			if r, ok := tt.Find(label); !ok || r.X < 260 || r.X+r.W > 1040 || (label == "Audit" && r.X+r.W > 730) {
+				t.Errorf("%s not accessible at minimum width: %v", label, r)
+			}
+		}
+		tt.SetSize(1280, 760)
+	})
 
 	// Capture Light mode as well
 	tt.SetDark(false)
@@ -166,7 +220,39 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	tt.Frame()
 	savePNG(t, captureDir, "03-graph-backtrace-dark.png", tt)
 
-	// Navigate through all remaining Nowledge Mem 1:1 pages (Dark mode)
+	// Include a second page and tied timestamps so the directory exercises real offsets.
+	for i, title := range []string{
+		"Cross-device sync for local workspaces", "中文对话的标题、工作目录和搜索结果应该如何显示？",
+		"Preserve source anchors when importing a conversation", "Review the graph layout at small window sizes",
+		"Filter memories by label", "Recover a paused import", "Check provider settings", "Compare session formats",
+		"Export selected threads", "Add a local model", "Inspect API requests", "Preview markdown tables",
+		"Trace memory revisions", "Restore a workspace", "Review agent permissions", "Search the command palette",
+		"Inspect model responses", "Test the sync cursor", "Index recent files", "Last saved conversation",
+	} {
+		id := fmt.Sprintf("fixture-%02d", i)
+		if err := s.UpsertThread(ctx, store.Thread{
+			ThreadID: id, SourceKind: []string{"codex", "claude", "agy", "pi"}[i%4], SourceID: id, SessionID: id,
+			Title: title, Workspace: "/projects/Notes", UpdatedAt: time.Now().Truncate(time.Hour).Add(-time.Hour * time.Duration(i/2+1)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("filtered pagination", func(t *testing.T) {
+		for _, offset := range []int{4, 5} {
+			var result struct {
+				Threads []store.Thread
+				Total   int
+			}
+			if err := a.getJSON(fmt.Sprintf("/api/v1/threads?source=pi&q=notes&limit=1&offset=%d", offset), &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Total != 5 || len(result.Threads) != 5-offset || (offset == 4 && result.Threads[0].ThreadID != "fixture-19") {
+				t.Errorf("offset %d: %+v", offset, result)
+			}
+		}
+	})
+
+	// Navigate through all remaining desktop pages (Dark mode)
 	pages := []struct {
 		name  string
 		ready func() bool
@@ -174,7 +260,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	}{
 		{pageHome, func() bool { return a.wm.Content != "" }, "04-home-dark.png"},
 		{pageMemories, func() bool { return len(a.memories) >= 2 }, "05-memories-dark.png"},
-		{pageThreads, func() bool { return len(a.threads) >= 1 && len(a.threadSteps) >= 4 }, "06-threads-dark.png"},
+		{pageThreads, func() bool { return len(a.threads) >= 1 }, "06-threads-dark.png"},
 		{pageGuard, func() bool { return true }, "07-guard-dark.png"},
 		{pageAPI, func() bool { return len(a.endpoints) >= 20 }, "08-api-dark.png"},
 		{pageSettings, func() bool { return a.cfgView.APIAddr != "" }, "09-settings-connectors-dark.png"},
@@ -184,11 +270,215 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		waitCondition(t, tt, pg.ready)
 		tt.Frame()
 		savePNG(t, captureDir, pg.shot, tt)
+		if captureDir != "" {
+			tt.SetDark(false)
+			tt.SetSize(1040, 680)
+			tt.Frame()
+			savePNG(t, captureDir, "narrow-"+pg.shot, tt)
+			tt.SetDark(true)
+			tt.SetSize(1280, 760)
+			tt.Frame()
+		}
+		if pg.name == pageMemories {
+			t.Run("memory list and reader", func(t *testing.T) {
+				if visible("Trace in Graph") {
+					t.Error("memory directory auto-opened a detail")
+					return
+				}
+				if err := tt.Click("REPEATABLE READ Closure Snapshot"); err != nil {
+					t.Fatal(err)
+				}
+				waitCondition(t, tt, func() bool { return visible("Trace in Graph") && len(a.memHistory) > 0 })
+				savePNG(t, captureDir, "05b-detail.png", tt)
+				a.goBack()
+				tt.Frame()
+				if visible("Trace in Graph") {
+					t.Error("back should return to list")
+				}
+				if err := tt.Click("New Memory"); err != nil {
+					t.Fatal(err)
+				}
+				tt.Frame()
+				savePNG(t, captureDir, "05c-compose.png", tt)
+				tt.Key(0, ui.KeyEscape)
+				tt.Frame()
+				if visible("Save Memory") {
+					t.Error("Escape did not close composer")
+				}
+			})
+		}
+		if pg.name == pageThreads && captureDir != "" {
+			tt.SetSize(1280, 720)
+			tt.Frame()
+			savePNG(t, captureDir, "same.png", tt)
+			tt.SetSize(1280, 760)
+			tt.Frame()
+		}
+		if pg.name == pageThreads {
+			if a.selectedThread != nil {
+				t.Fatal("opening Threads should leave the conversation closed")
+			}
+			tt.SetSize(1040, 680)
+			tt.SetDark(false)
+			tt.Frame()
+			savePNG(t, captureDir, "06b-threads-light.png", tt)
+			click("Next")
+			waitCondition(t, tt, func() bool { return visible("Last saved conversation") && len(a.threads) == 1 })
+			click("Back")
+			waitCondition(t, tt, func() bool { return visible("Build SmashMem 3-Layer Graph") })
+			tt.SetSize(1280, 760)
+			tt.SetDark(true)
+			tt.Frame()
+			click("Build SmashMem 3-Layer Graph")
+			waitCondition(t, tt, func() bool { return len(a.threadSteps) == 4 && visible("Distill") })
+			savePNG(t, captureDir, "06c-conversation-dark.png", tt)
+			click("All threads")
+			waitCondition(t, tt, func() bool { return visible("Next") && !visible("Distill") })
+			a.goForward()
+			waitCondition(t, tt, func() bool { return visible("Distill") && len(a.threadSteps) == 4 })
+			a.goBack()
+			waitCondition(t, tt, func() bool { return visible("Next") })
+			click("All")
+			click("Claude Code")
+			waitCondition(t, tt, func() bool { return visible("5 total") })
+			click("Search threads")
+			tt.Type("中文")
+			waitCondition(t, tt, func() bool { return visible("1 total") })
+			tt.Type("missing")
+			waitCondition(t, tt, func() bool { return visible("Clear filters") })
+			click("Clear filters")
+			waitCondition(t, tt, func() bool { return visible("21 total") })
+			click("Thread actions")
+			if !visible("View in graph") || visible("Distill") {
+				t.Fatalf("thread menu: %v", tt.Texts())
+			}
+			click("Open thread")
+			waitCondition(t, tt, func() bool { return visible("Distill") })
+			a.goBack()
+			waitCondition(t, tt, func() bool { return visible("Next") })
+		}
 	}
 
+	t.Run("settings and search navigation", func(t *testing.T) {
+		if visible("Home") {
+			t.Error("settings should use its own navigation rail")
+		}
+		if err := tt.Click("API & Docs"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if !visible("Open API Inspector") {
+			t.Error("API & Docs did not show API tools")
+		}
+		tt.Key(ui.Cmd, ui.KeyK)
+		tt.Frame()
+		if !a.searchOpen {
+			t.Error("Cmd K did not open search")
+			return
+		}
+		tt.Key(0, ui.KeyEscape)
+		tt.Frame()
+		if a.searchOpen {
+			t.Error("Escape did not dismiss search")
+		}
+	})
+	t.Run("library and artifacts", func(t *testing.T) {
+		for _, name := range []string{"Artifacts", "Library"} {
+			a.selectPage(name)
+			tt.Frame()
+			if !visible(name) {
+				t.Errorf("missing %s entry", name)
+				continue
+			}
+			waitCondition(t, tt, func() bool { return visible("View in graph") })
+			savePNG(t, captureDir, name+".png", tt)
+		}
+	})
+	t.Run("AI workspace", func(t *testing.T) {
+		if !visible("AI Now") || !visible("Skills") || !visible("Identities") {
+			t.Fatal("missing AI navigation")
+		}
+		click("AI Now")
+		click("Ask or search")
+		tt.Type("Closure")
+		click("Search locally")
+		waitCondition(t, tt, func() bool { return visible("REPEATABLE READ Closure Snapshot") })
+		savePNG(t, captureDir, "11-ai-now.png", tt)
+		click("REPEATABLE READ Closure Snapshot")
+		click("All memories")
+		waitCondition(t, tt, func() bool { return visible("New Memory") })
+		a.goBack()
+		tt.Frame()
+		if !visible("Trace in Graph") {
+			t.Fatal("back did not restore reader")
+		}
+		click("Identities")
+		if !visible("Agents") {
+			t.Fatal("missing agent profiles")
+		}
+		savePNG(t, captureDir, "13-identities.png", tt)
+		click("Context")
+		if !visible("Working memory") {
+			t.Error("missing Context navigation")
+		}
+		waitCondition(t, tt, func() bool { return visible("Edit") })
+		savePNG(t, captureDir, "12-context.png", tt)
+		click("Pending reviews (0)")
+		if !visible("Pending Reviews (0)") {
+			t.Fatal("missing review queue")
+		}
+		click("Working memory")
+		click("Skills")
+		waitCondition(t, tt, func() bool { return visible("Search skills") && visible("review-code") })
+		savePNG(t, captureDir, "14-skills.png", tt)
+		click("Search skills")
+		tt.Type("review")
+		tt.Frame()
+		if visible("search-memory") || !visible("review-code") {
+			t.Error("skill filter failed")
+		}
+		click("Library")
+		tt.Frame()
+		if !visible("Sources") || !visible("By agent") {
+			t.Error("missing library views")
+		}
+		click("By agent")
+		waitCondition(t, tt, func() bool { return visible("pi") && visible("View in graph") })
+		savePNG(t, captureDir, "library-agents.png", tt)
+		click("Workspace tools")
+		savePNG(t, captureDir, "menu.png", tt)
+		click("Graph")
+		waitCondition(t, tt, func() bool { return visible("Audit") })
+	})
+	t.Run("keyboard history", func(t *testing.T) {
+		tt.Key(ui.Cmd, ui.KeyComma)
+		tt.Frame()
+		if a.page != pageSettings {
+			t.Error("Cmd comma should open settings")
+		}
+		tt.Key(ui.Cmd, ui.KeyBracketLeft)
+		tt.Frame()
+		if a.page != pageGraph {
+			t.Error("Cmd [ should go back")
+		}
+		tt.Key(ui.Cmd, ui.KeyBracketRight)
+		tt.Frame()
+		if a.page != pageSettings {
+			t.Error("Cmd ] should go forward")
+		}
+	})
 	// Capture Settings > AI Models & Settings > Sync
 	a.selectPage(pageSettings)
-	a.settingsTab = settingsAIModels
+	waitCondition(t, tt, func() bool { return a.syncMode != "" })
+	for _, tab := range []string{settingsGeneral, settingsData, settingsExtensions, settingsAPIDocs, settingsSync, settingsAIModels} {
+		a.settingsTab = tab
+		tt.SetDark(false)
+		tt.SetSize(1040, 680)
+		tt.Frame()
+		savePNG(t, captureDir, "settings-"+tab+".png", tt)
+	}
+	tt.SetDark(true)
+	tt.SetSize(1280, 760)
 	tt.Frame()
 	savePNG(t, captureDir, "09b-settings-ai-models-magpie.png", tt)
 	a.settingsTab = settingsSync
@@ -201,12 +491,145 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	waitCondition(t, tt, func() bool { return len(a.searchResults) >= 1 })
 	tt.Frame()
 	savePNG(t, captureDir, "10-search-modal-dark.png", tt)
+	t.Run("thread search", func(t *testing.T) {
+		for _, kind := range []string{"Artifacts", "Library"} {
+			if err := tt.Click(kind); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			waitCondition(t, tt, func() bool { return !a.searchLoading })
+			if a.searchTab != kind || !visible("View in graph") {
+				t.Fatalf("missing %s search results: %v", kind, tt.Texts())
+			}
+			savePNG(t, captureDir, "search-"+kind+".png", tt)
+		}
+		if err := tt.Click("Threads"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if a.searchTab != "Threads" {
+			t.Fatalf("tab: %s", a.searchTab)
+		}
+		waitCondition(t, tt, func() bool { return !a.searchLoading })
+		if !visible("Build SmashMem 3-Layer Graph") {
+			t.Fatalf("thread results: %v %s", tt.Texts(), a.searchError)
+		}
+		if err := tt.Click("Build SmashMem 3-Layer Graph"); err != nil {
+			t.Fatal(err)
+		}
+		waitCondition(t, tt, func() bool { return !a.searchOpen && visible("Distill") })
+	})
 	a.searchOpen = false
 
+	t.Run("AI requests require a model action", func(t *testing.T) {
+		modelCalls := make(chan struct{}, 2)
+		model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			modelCalls <- struct{}{}
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"Example answer"}}]}`)
+		}))
+		defer model.Close()
+		llmSvc.UpdateConfig(config.LLMConfig{BaseURL: model.URL, Enabled: true, Provider: "example"})
+		defer llmSvc.UpdateConfig(cfg.LLM)
+		a.status.LLM = llmSvc.Status()
+		a.selectPage(pageAI)
+		tt.Frame()
+		click("Search locally")
+		waitCondition(t, tt, func() bool { return !a.ai.pending })
+		if len(modelCalls) != 0 {
+			t.Error("local search contacted provider")
+		}
+		click("Ask model")
+		waitCondition(t, tt, func() bool { return !a.ai.pending })
+		if len(modelCalls) != 1 || a.ai.answer != "Example answer" {
+			t.Fatalf("answer: %+v", a.ai)
+		}
+	})
 	// Verify API Inspector live Try-It execution
 	a.selectPage(pageAPI)
 	a.sendAPIInspectorRequest()
 	waitCondition(t, tt, func() bool { return a.apiResponse != "" })
+}
+
+func TestProposalFailureIsVisible(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			http.Error(w, "model unavailable", http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, "{}")
+	}))
+	t.Cleanup(ts.Close)
+	a := newApplication(ts.URL)
+	a.online = true
+	a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: "test", Title: "Test"}})
+	tt := ui.NewTester(a.view, 1040, 680)
+	tt.Frame()
+	if err := tt.Click("Distill"); err != nil {
+		t.Fatal(err)
+	}
+	waitCondition(t, tt, func() bool { return a.errMsg != "" || a.noticeMsg != "" })
+	if a.errMsg == "" || !slices.Contains(tt.Texts(), a.errMsg) {
+		t.Fatalf("missing error, notice=%q", a.noticeMsg)
+	}
+}
+
+func TestInstalledSkillDirectory(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"plain", "sample"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "sample", "SKILL.md"), []byte("# Test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if names, err := installedSkills(root); err != nil || !slices.Equal(names, []string{"sample"}) {
+		t.Fatalf("skills: %v %v", names, err)
+	}
+}
+
+func TestThreadDirectoryWithOlderRunningEngine(t *testing.T) {
+	// The desktop attaches to a running engine, which may predate offset support.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		threads := make([]store.Thread, min(limit, 58))
+		for i := range threads {
+			threads[i].ThreadID = fmt.Sprintf("old-%d", i)
+			threads[i].Title = fmt.Sprintf("Session %d", i+1)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"threads": threads, "total": len(threads)})
+	}))
+	defer ts.Close()
+	a := newApplication(ts.URL)
+	tt := ui.NewTester(a.view, 1280, 720)
+	a.selectPage(pageThreads)
+	waitCondition(t, tt, func() bool { return len(a.threads) > 0 })
+	if !slices.Contains(tt.Texts(), "58 total") {
+		t.Fatalf("unexpected page: %v", tt.Texts())
+	}
+	if err := tt.Click("Next"); err != nil {
+		t.Fatal(err)
+	}
+	waitCondition(t, tt, func() bool { return slices.Contains(tt.Texts(), "Session 21") })
+}
+
+func TestThreadPagerLargeDirectory(t *testing.T) {
+	a := newApplication("")
+	a.threadTotal = 3709
+	tt := ui.NewTester(func(c *ui.Context) { a.threadPager(c, nmemPalette(true)) }, 716, 100)
+	tt.Frame()
+	for _, label := range []string{"8", "186", "Next"} {
+		if r, ok := tt.Find(label); !ok || r.X+r.W > 716 {
+			t.Errorf("unreachable %q in %v", label, tt.Texts())
+		}
+	}
+	a.threadPage = 91
+	tt.Frame()
+	for _, label := range []string{"1", "91", "92", "93", "186", "Next"} {
+		if r, ok := tt.Find(label); !ok || r.X+r.W > 716 {
+			t.Errorf("unreachable %q in %v", label, tt.Texts())
+		}
+	}
 }
 
 func TestBespokeIconsAndEmbeddedDesktopEngineLifecycle(t *testing.T) {

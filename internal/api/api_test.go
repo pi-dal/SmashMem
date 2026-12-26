@@ -37,12 +37,36 @@ func TestHTTPAPIAndDualMCPTransports(t *testing.T) {
 		t.Fatalf("Migrate: %v", err)
 	}
 	cfg := config.Default()
+	cfg.HomeDir = t.TempDir()
+	cfg.Sync.RemoteToken = "private-sync-secret"
 	imp := importers.NewManager(s, cfg.Sources)
 	llmSvc := llm.New(s, cfg.LLM)
 	httpSrv := api.New(cfg, s, imp, llmSvc, "16.15")
 	ts := httptest.NewServer(httpSrv.Handler())
 	t.Cleanup(ts.Close)
 
+	t.Run("settings redact sync token", func(t *testing.T) {
+		r, err := http.Get(ts.URL + "/api/v1/config")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		var settings config.Config
+		if err := json.NewDecoder(r.Body).Decode(&settings); err != nil || settings.Sync.RemoteToken != "********" {
+			t.Error("settings must return a placeholder for a configured token")
+		}
+	})
+	t.Run("ask requires explicit consent", func(t *testing.T) {
+		r, err := http.Post(ts.URL+"/api/v1/llm/ask", "application/json", strings.NewReader(`{"question":"anything"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		var result struct{ Error string }
+		if err := json.NewDecoder(r.Body).Decode(&result); err != nil || r.StatusCode != 400 || !strings.Contains(result.Error, "include_recent") {
+			t.Error("expected explicit consent check")
+		}
+	})
 	// 1. OpenAPI 3.1 + /docs HTML explorer
 	resp, err := http.Get(ts.URL + "/openapi.json")
 	if err != nil || resp.StatusCode != 200 {

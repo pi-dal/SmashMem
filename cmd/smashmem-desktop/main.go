@@ -36,7 +36,7 @@ func main() {
 			MinWidth:     1040,
 			MinHeight:    680,
 			StateKey:     "smashmem-desktop-v2",
-			LeftWidth:    216,
+			LeftWidth:    sidebarWidth,
 			LeftMinWidth: 196,
 			LeftMaxWidth: 260,
 			Theme:        a.frame,
@@ -44,11 +44,16 @@ func main() {
 				a.sidebarHistoryArrows(c, nmemPalette(c.Theme().Dark))
 			},
 			Left: func(c *ui.Context) {
-				ui.Column(c).Fill().Padding(sidebar.HeaderHeight(c), 0, 0, 0).Children(func() { a.sidebar(c) })
+				ui.Column(c).Fill().Background(nmemPalette(c.Theme().Dark).Sidebar).Padding(sidebar.HeaderHeight(c), 0, 0, 0).Children(func() { a.sidebar(c) })
 			},
 			Content: func(c *ui.Context) {
 				ui.Box(c).Fill().Children(func() {
-					a.workspace(c)
+					// Leave the shell's draggable header clear on full-bleed pages.
+					top := float32(0)
+					if a.page == pageGraph || a.page == pageAPI || a.selectedThread != nil || a.noticeMsg != "" || a.errMsg != "" {
+						top = sidebar.HeaderHeight(c)
+					}
+					ui.Column(c).Fill().Padding(top, 0, 0, 0).Background(nmemPalette(c.Theme().Dark).Canvas).Children(func() { a.workspace(c) })
 					if a.jobsOpen {
 						a.renderJobsPopover(c, nmemPalette(c.Theme().Dark))
 					}

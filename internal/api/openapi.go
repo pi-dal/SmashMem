@@ -32,7 +32,7 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"POST", "/api/v1/memories/{doc}/links", "memories", "Append a typed SMASH link (requires/corrects/supplements/supersedes/related)"},
 		{"DELETE", "/api/v1/memories/{doc}", "memories", "Withdraw a Layer-D memory (append-only)"},
 
-		{"GET", "/api/v1/threads", "threads", "List imported agent sessions (pi, codex, claude, agy)"},
+		{"GET", "/api/v1/threads", "threads", "List agent sessions by source and q with limit, offset and filtered total"},
 		{"GET", "/api/v1/threads/{id}", "threads", "Inspect thread metadata and ordered Layer-E execution hypergraph artifacts"},
 		{"POST", "/api/v1/import", "threads", "Trigger incremental import for pi, codex, claude, agy, or all"},
 		{"GET", "/api/v1/adapters", "threads", "List registered extensible SessionAdapters"},
@@ -57,6 +57,7 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"GET", "/api/v1/jobs", "llm", "List recent import and LLM background jobs"},
 		{"GET", "/api/v1/proposals", "llm", "List pending LLM distilled memories and link proposals"},
 		{"POST", "/api/v1/proposals/{id}/resolve", "llm", "Approve (admit to Layer D) or reject a proposal"},
+		{"POST", "/api/v1/llm/ask", "llm", "Send question and up to 8 recent visible memory excerpts to the configured model with include_recent=true"},
 		{"POST", "/api/v1/llm/distill/{thread_id}", "llm", "Distill M0/E-anchored memory proposals from a thread"},
 		{"POST", "/api/v1/llm/suggest-links/{doc}", "llm", "Suggest typed SMASH links for a Layer-D memory"},
 		{"GET", "/api/v1/llm/magpie", "llm", "Auto-detect local Magpie gateway (~/.config/magpie/gateway.json) and list models"},

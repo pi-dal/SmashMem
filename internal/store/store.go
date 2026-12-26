@@ -644,6 +644,12 @@ func (s *Store) UpsertThread(ctx context.Context, t Thread) error {
 
 // ListThreads lists imported threads filtered optionally by source_kind or keyword.
 func (s *Store) ListThreads(ctx context.Context, sourceKind, query string, limit int) ([]Thread, error) {
+	threads, _, err := s.ThreadPage(ctx, sourceKind, query, limit, 0)
+	return threads, err
+}
+
+// ThreadPage returns a stable slice and the total matching the same filters.
+func (s *Store) ThreadPage(ctx context.Context, sourceKind, query string, limit, offset int) ([]Thread, int, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -651,31 +657,40 @@ func (s *Store) ListThreads(ctx context.Context, sourceKind, query string, limit
 	if strings.TrimSpace(query) != "" {
 		qLike = "%" + strings.TrimSpace(query) + "%"
 	}
-	rows, err := s.db.Query(ctx, `
-		SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
-			turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata
-		FROM sm_threads
+	const filter = ` FROM sm_threads
 		WHERE scope=$1
 			AND ($2 = '' OR source_kind = $2)
-			AND ($3 = '' OR title ILIKE $3 OR workspace ILIKE $3 OR thread_id ILIKE $3)
-		ORDER BY updated_at DESC
-		LIMIT $4`, s.scope, sourceKind, qLike, limit)
+			AND ($3 = '' OR title ILIKE $3 OR workspace ILIKE $3 OR thread_id ILIKE $3)`
+	rows, err := s.db.Query(ctx, `
+		SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
+			turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata,
+			count(*) OVER ()`+filter+`
+		ORDER BY updated_at DESC, thread_id
+		LIMIT $4 OFFSET $5`, s.scope, sourceKind, qLike, limit, max(0, offset))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
-	var out []Thread
+	var total int
+	out := make([]Thread, 0, limit)
 	for rows.Next() {
 		var t Thread
 		var meta []byte
 		if err := rows.Scan(&t.ThreadID, &t.SourceKind, &t.SourceID, &t.SessionID, &t.Title, &t.Workspace,
-			&t.SourcePath, &t.TurnCount, &t.ArtifactCount, &t.Favorite, &t.StartedAt, &t.UpdatedAt, &t.ImportedAt, &meta); err != nil {
-			return nil, err
+			&t.SourcePath, &t.TurnCount, &t.ArtifactCount, &t.Favorite, &t.StartedAt, &t.UpdatedAt, &t.ImportedAt, &meta, &total); err != nil {
+			return nil, 0, err
 		}
 		_ = json.Unmarshal(meta, &t.Metadata)
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	// An offset beyond the last match has no row carrying the window count.
+	if len(out) == 0 && offset > 0 {
+		err = s.db.QueryRow(ctx, "SELECT count(*)"+filter, s.scope, sourceKind, qLike).Scan(&total)
+	}
+	return out, total, err
 }
 
 // GetThread returns one thread plus its Layer-E session artifacts (ordered by step).
