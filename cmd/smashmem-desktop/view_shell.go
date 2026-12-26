@@ -34,7 +34,7 @@ var systemNav = []string{pageAPI, pageSettings}
 // view renders the standalone full window (used by headless tests and captures).
 func (a *application) view(c *ui.Context) {
 	c.SetTheme(a.frame(c))
-	p := nmemPalette(c.Theme().Dark)
+	p := desktopPalette(c.Theme().Dark)
 	ui.Box(c).Fill().Background(p.Canvas).Children(func() {
 		ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 			ui.Column(c).Width(sidebarWidth).FillHeight().Background(p.Sidebar).Children(func() {
@@ -53,7 +53,7 @@ func (a *application) view(c *ui.Context) {
 	})
 }
 
-func (a *application) sidebarHistoryArrows(c *ui.Context, p nmemColors) {
+func (a *application) sidebarHistoryArrows(c *ui.Context, p deskColors) {
 	backCol := p.Tertiary
 	if a.historyIndex > 0 {
 		backCol = p.Muted
@@ -73,11 +73,11 @@ func (a *application) sidebarHistoryArrows(c *ui.Context, p nmemColors) {
 }
 
 func (a *application) sidebar(c *ui.Context) {
-	p := nmemPalette(c.Theme().Dark)
-	ui.Column(c).Fill().Padding(10, 6, 14, 6).Gap(4).Children(func() {
+	p := desktopPalette(c.Theme().Dark)
+	ui.Column(c).Fill().Padding(10, 12, 12, 12).Gap(3).Children(func() {
 		// In standalone/headless view, render < > history arrows at top; in macOS Shell, LeftHeader hosts them inline with traffic lights.
 		if !a.inShell {
-			ui.Row(c).FillWidth().Padding(0, 12, 21, 12).AlignItems(ui.Center).Justify(ui.End).Children(func() {
+			ui.Row(c).FillWidth().Padding(0, 4, 16, 4).AlignItems(ui.Center).Justify(ui.End).Children(func() {
 				a.sidebarHistoryArrows(c, p)
 			})
 		}
@@ -87,7 +87,7 @@ func (a *application) sidebar(c *ui.Context) {
 			return
 		}
 		// Search ⌘K
-		ui.Row(c.Key("nav-search")).FillWidth().Height(32).Padding(0, 10).Radius(10).
+		ui.Row(c.Key("nav-search")).FillWidth().Height(36).Padding(0, 12).Radius(18).Background(p.Card).Border(1, p.Border).Margin(0, 0, 8, 0).Focusable().
 			AlignItems(ui.Center).Justify(ui.SpaceBetween).Cursor(ui.CursorPointer).
 			OnClick(func() {
 				a.searchOpen = true
@@ -97,17 +97,20 @@ func (a *application) sidebar(c *ui.Context) {
 				components.Icon(c, lucide.Search()).Size(18, 18).TextColor(p.Muted)
 				ui.Text(c, "Search").FontSize(14).TextColor(p.Ink)
 			})
+			if c.Modifiers()&ui.Cmd == 0 {
+				return
+			}
 			ui.Row(c).Gap(3).Children(func() {
 				ui.Row(c).Padding(1, 5).Radius(4).Background(p.PillSelected).Children(func() {
-					ui.Text(c, "⌘").FontSize(11).TextColor(p.Tertiary)
+					ui.Text(c, "⌘").FontSize(12).TextColor(p.Tertiary)
 				})
 				ui.Row(c).Padding(1, 5).Radius(4).Background(p.PillSelected).Children(func() {
-					ui.Text(c, "K").FontSize(11).TextColor(p.Tertiary)
+					ui.Text(c, "K").FontSize(12).TextColor(p.Tertiary)
 				})
 			})
 		})
 
-		// Home row (1:1 Nowledge Mem)
+		// Main destinations
 		a.sidebarItem(c, p, navSpec{pageHome, lucide.House})
 
 		// Quiet "Knowledge" section header
@@ -129,7 +132,7 @@ func (a *application) sidebar(c *ui.Context) {
 		if a.online {
 			if a.busy {
 				statusLabel = "Syncing sessions"
-				dotCol = p.LinkBlue
+				dotCol = p.Link
 			} else {
 				statusLabel = fmt.Sprintf("SMASH · D:%d E:%d M0:%d",
 					a.status.Stats.MemoriesD, a.status.Stats.HGArtifactsE, a.status.Stats.SourcesM0)
@@ -145,8 +148,8 @@ func (a *application) sidebar(c *ui.Context) {
 		// Workspace tools stay accessible without adding a third navigation group.
 		ui.Row(c).FillWidth().Padding(10, 8, 2, 8).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			trigger := ui.Row(c.Key("workspace-tools")).AlignItems(ui.Center).Gap(10).MinWidth(0).Grow(1).Focusable().Cursor(ui.CursorPointer).Label("Workspace tools").Children(func() {
-				ui.Row(c).Size(28, 28).Radius(14).Background(p.PillSelected).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-					components.Icon(c, lucide.Laptop()).Size(16, 16).TextColor(p.Muted)
+				ui.Row(c).Size(32, 32).Radius(10).Background(p.Ink).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+					components.Icon(c, smashBrandSVG).Size(22, 22).TextColor(p.Canvas)
 				})
 				ui.Column(c).MinWidth(0).Gap(1).Children(func() {
 					ui.Text(c, "SmashMem").FontSize(14).FontWeight(500).TextColor(p.Ink)
@@ -163,27 +166,29 @@ func (a *application) sidebar(c *ui.Context) {
 			})
 			ui.Box(c.Key("vault-sync")).Padding(5).Radius(6).Cursor(ui.CursorPointer).
 				OnClick(func() { a.runImport("all") }).Children(func() {
-				components.Icon(c, lucide.Download()).Size(15, 15).TextColor(p.LinkBlue)
+				components.Icon(c, lucide.Download()).Size(15, 15).TextColor(p.Link)
 			})
 		})
 	})
 }
 
-func (a *application) sidebarItem(c *ui.Context, p nmemColors, item navSpec) {
+func (a *application) sidebarItem(c *ui.Context, p deskColors, item navSpec) {
 	active := a.page == item.page
-	bg := ui.RGBA(0, 0, 0, 0)
+	bg := ui.Transparent
 	iconCol := p.Muted
 	textCol := p.Ink
 	weight := 400
 	if active {
-		bg = p.PillSelected
+		bg = p.Card
 		iconCol = p.Ink
 		weight = 500
 	}
-	row := ui.Row(c.Key("nav-"+item.page)).FillWidth().Height(32).Padding(0, 10).Radius(10).
+	row := ui.Row(c.Key("nav-"+item.page)).FillWidth().Height(34).Padding(0, 10).Radius(10).
 		Background(bg).AlignItems(ui.Center).Justify(ui.SpaceBetween).
 		Focusable().Cursor(ui.CursorPointer).OnClick(func() { a.selectPage(item.page) })
-	if !active && (row.Hovered() || row.FocusVisible()) {
+	if active {
+		row.Border(1, p.Border)
+	} else if row.Hovered() || row.FocusVisible() {
 		row.Background(p.CardHover)
 	}
 	row.Children(func() {
@@ -202,13 +207,13 @@ func (a *application) sidebarItem(c *ui.Context, p nmemColors, item navSpec) {
 			layer, color = "M0", p.LayerM0
 		}
 		if layer != "" {
-			ui.Text(c, layer).FontSize(11).FontWeight(500).TextColor(color)
+			ui.Text(c, layer).Font("JetBrains Mono").FontSize(12).FontWeight(500).TextColor(color)
 		}
 
 	})
 }
 
-func (a *application) settingsNavigation(c *ui.Context, p nmemColors) {
+func (a *application) settingsNavigation(c *ui.Context, p deskColors) {
 	type subItem struct {
 		tab   string
 		label string
@@ -231,9 +236,9 @@ func (a *application) settingsNavigation(c *ui.Context, p nmemColors) {
 	for _, it := range subNav {
 		it := it
 		active := a.settingsTab == it.tab
-		bg := ui.RGBA(0, 0, 0, 0)
+		bg := ui.Transparent
 		if active {
-			bg = p.PillSelected
+			bg = p.Card
 		}
 		ui.Row(c.Key("set-"+it.tab)).FillWidth().Padding(8, 10).Radius(8).Background(bg).
 			AlignItems(ui.Center).Gap(10).Cursor(ui.CursorPointer).OnClick(func() { a.settingsTab = it.tab }).Children(func() {
@@ -261,7 +266,7 @@ func (a *application) workspace(c *ui.Context) {
 	if a.searchOpen {
 		c.OnWindowShortcut(0, ui.KeyEscape, func() { a.searchOpen = false })
 	}
-	p := nmemPalette(c.Theme().Dark)
+	p := desktopPalette(c.Theme().Dark)
 	ui.Column(c).Fill().MinWidth(0).MinHeight(0).Background(p.Canvas).Children(func() {
 		if a.noticeMsg != "" && a.errMsg == "" {
 			ui.Row(c).FillWidth().Padding(8, 22).Gap(12).AlignItems(ui.Center).Background(p.Card).Children(func() {
@@ -274,9 +279,9 @@ func (a *application) workspace(c *ui.Context) {
 				Background(p.Danger.Alpha(0.12)).BorderWidth(0, 0, 0.5, 0).BorderColor(p.Danger.Alpha(0.35)).Children(func() {
 				ui.Text(c, a.errMsg).FontSize(12.5).TextColor(p.Danger).Grow(1)
 				if !a.online {
-					primaryPillBtn(c, p, "Start smashmemd", a.startLocalDaemon)
+					primaryButton(c, p, "Start smashmemd", a.startLocalDaemon)
 				}
-				quietPillBtn(c, p, nil, "Reload", a.refreshAll)
+				quietButton(c, p, nil, "Reload", a.refreshAll)
 				components.IconButton(c, lucide.X(), "Dismiss error", components.IconButtonPlain).OnClick(func() { a.errMsg = "" })
 			})
 		}
@@ -310,15 +315,13 @@ func (a *application) workspace(c *ui.Context) {
 	})
 }
 
-// Floating Jobs Popover (1:1 Nowledge Mem "Extracting memories" popover above bottom status pill)
-func (a *application) renderJobsPopover(c *ui.Context, p nmemColors) {
+// Job activity floats above the workspace switcher.
+func (a *application) renderJobsPopover(c *ui.Context, p deskColors) {
 	left := float32(sidebarWidth + 8)
 	if a.inShell {
 		left = 8
 	}
-	ui.Column(c.Key("jobs-popover")).Absolute().Left(left).Bottom(56).Width(300).
-		Padding(14, 16).Gap(10).Radius(14).Background(p.Popover).Border(0.5, p.BorderStrong).
-		Shadow(0, 12, 32, 0, ui.RGBA(0, 0, 0, 0.42)).Children(func() {
+	floatingPanel(c, ui.Column(c.Key("jobs-popover")).Absolute().Left(left).Bottom(56).Width(310).Padding(18).Gap(10), func() {
 		ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "Engine activity").FontSize(12.5).FontWeight(500).TextColor(p.Muted)
 			ui.Text(c, "Close").FontSize(12).TextColor(p.Tertiary).Cursor(ui.CursorPointer).OnClick(func() { a.jobsOpen = false })
@@ -332,7 +335,7 @@ func (a *application) renderJobsPopover(c *ui.Context, p nmemColors) {
 				}
 				ui.Row(c.Key("job-" + j.JobID)).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(8).Children(func() {
 					ui.Text(c, j.Kind+" · "+j.Summary).FontSize(12.5).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1)
-					ui.Text(c, j.Status).FontSize(11.5).TextColor(p.Tertiary)
+					ui.Text(c, j.Status).FontSize(12).TextColor(p.Tertiary)
 				})
 			}
 		}
@@ -345,12 +348,12 @@ func (a *application) renderJobsPopover(c *ui.Context, p nmemColors) {
 }
 
 // Keep the search field and tabs fixed while results change.
-func (a *application) renderSearchModal(c *ui.Context, p nmemColors) {
-	ui.Box(c.Key("search-backdrop")).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(ui.RGBA(0, 0, 0, .42)).AlignItems(ui.Center).Justify(ui.Center).OnClick(func() { a.searchOpen = false }).Children(func() {
-		ui.Column(c.Key("search-dialog")).Width(550).Height(420).Padding(14).Gap(12).Radius(16).Background(p.Canvas).Border(1, p.Border).OnClick(func() {}).Children(func() {
+func (a *application) renderSearchModal(c *ui.Context, p deskColors) {
+	ui.Box(c.Key("search-backdrop")).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(p.Scrim.Alpha(.45)).AlignItems(ui.Center).Justify(ui.Center).OnClick(func() { a.searchOpen = false }).Children(func() {
+		floatingPanel(c, ui.Column(c.Key("search-dialog")).Width(580).Height(434).Padding(18).Gap(12).OnClick(func() {}), func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 				components.TextBox(c, &a.searchQuery, components.TextBoxOptions{LeadingIcon: lucide.Search()}).AutoFocus().Label("Search workspace").Placeholder("Search " + a.searchTab + "…").Height(36).Radius(10).Grow(1).FontSize(15).OnChange(a.runGlobalSearch).OnSubmit(a.runGlobalSearch)
-				quietPillBtn(c, p, nil, "Esc", func() { a.searchOpen = false })
+				quietButton(c, p, nil, "Esc", func() { a.searchOpen = false })
 			})
 			ui.Row(c).Gap(6).Children(func() {
 				for _, tab := range []string{pageMemories, pageThreads, pageArtifacts, pageLibrary} {
@@ -389,7 +392,7 @@ func (a *application) renderSearchModal(c *ui.Context, p nmemColors) {
 					for _, node := range a.searchNodes {
 						ui.Row(c.Key(node.ID)).FillWidth().Padding(10, 12).AlignItems(ui.Center).Gap(10).Children(func() {
 							ui.Text(c, node.Label).FontSize(14).TextColor(p.Ink).MinWidth(0).Grow(1).SingleLine().Ellipsis("…")
-							quietPillBtn(c, p, lucide.GitGraph(), "View in graph", func() { a.openGraphNode(node.ID) })
+							quietButton(c, p, lucide.GitGraph(), "View in graph", func() { a.openGraphNode(node.ID) })
 						})
 					}
 					for _, t := range a.searchThreads {

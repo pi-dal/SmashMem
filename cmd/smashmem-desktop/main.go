@@ -41,10 +41,10 @@ func main() {
 			LeftMaxWidth: 260,
 			Theme:        a.frame,
 			LeftHeader: func(c *ui.Context) {
-				a.sidebarHistoryArrows(c, nmemPalette(c.Theme().Dark))
+				a.sidebarHistoryArrows(c, desktopPalette(c.Theme().Dark))
 			},
 			Left: func(c *ui.Context) {
-				ui.Column(c).Fill().Background(nmemPalette(c.Theme().Dark).Sidebar).Padding(sidebar.HeaderHeight(c), 0, 0, 0).Children(func() { a.sidebar(c) })
+				ui.Column(c).Fill().Background(desktopPalette(c.Theme().Dark).Sidebar).Padding(sidebar.HeaderHeight(c), 0, 0, 0).Children(func() { a.sidebar(c) })
 			},
 			Content: func(c *ui.Context) {
 				ui.Box(c).Fill().Children(func() {
@@ -53,12 +53,12 @@ func main() {
 					if a.page == pageGraph || a.page == pageAPI || a.selectedThread != nil || a.noticeMsg != "" || a.errMsg != "" {
 						top = sidebar.HeaderHeight(c)
 					}
-					ui.Column(c).Fill().Padding(top, 0, 0, 0).Background(nmemPalette(c.Theme().Dark).Canvas).Children(func() { a.workspace(c) })
+					ui.Column(c).Fill().Padding(top, 0, 0, 0).Background(desktopPalette(c.Theme().Dark).Canvas).Children(func() { a.workspace(c) })
 					if a.jobsOpen {
-						a.renderJobsPopover(c, nmemPalette(c.Theme().Dark))
+						a.renderJobsPopover(c, desktopPalette(c.Theme().Dark))
 					}
 					if a.searchOpen {
-						a.renderSearchModal(c, nmemPalette(c.Theme().Dark))
+						a.renderSearchModal(c, desktopPalette(c.Theme().Dark))
 					}
 				})
 			},

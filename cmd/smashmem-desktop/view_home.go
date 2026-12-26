@@ -3,107 +3,143 @@ package main
 import (
 	_ "embed"
 	"fmt"
+	_ "image/jpeg"
 	"net/url"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/AstraFoundry/design/packages/mygo/sunbeam"
 	"github.com/egoist/mygo/ui"
 	"github.com/oneo-me/onevra/source/components"
 	"github.com/oneo-me/onevra/source/icons/lucide"
 	"github.com/pi-dal/smashmem/internal/store"
 )
 
-//go:embed assets/focus.png
-var focusPaper []byte
-var focusArt, _ = ui.DecodeBitmap(focusPaper)
+// The still poster is local: no network access or motion behind reading text.
+//
+//go:embed assets/sunbeam/night-pines.jpg
+var forestPoster []byte
+var forest, _ = ui.DecodeBitmap(forestPoster)
 
-func (a *application) viewHome(c *ui.Context, p nmemColors) {
+// Prefer the brief's own decisions and sessions over the duplicated
+// three-layer counts. Never substitute items from the live timeline.
+func briefPreview(wm store.WorkingMemory) string {
+	brief := wm.Content
+	automatic := wm.Source == "deterministic_brief"
+	if automatic {
+		for _, heading := range []string{"## Active Decisions & Memories\n", "## Recent Agent Sessions\n"} {
+			if _, body, found := strings.Cut(brief, heading); found {
+				brief = body
+				break
+			}
+		}
+	}
+	var lines []string
+	plain := strings.NewReplacer("**", "", "`", "")
+	for line := range strings.SplitSeq(brief, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimLeft(plain.Replace(line), "- ")
+		if automatic && strings.HasSuffix(line, ", visible)") {
+			if i := strings.LastIndex(line, " ("); i > 0 {
+				line = line[:i]
+			}
+		}
+		lines = append(lines, line)
+		if len(lines) == 4 {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		return "Your working memory will appear here. Open Context to write or refresh your brief."
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (a *application) viewHome(c *ui.Context, p deskColors) {
 	readingPage(c, func() {
-		ui.Row(c).FillWidth().MinHeight(264).Gap(32).AlignItems(ui.Start).Children(func() {
-			ui.Column(c).Grow(1).MinWidth(0).Gap(14).Children(func() {
-				serifPageTitle(c, p, "Home").Margin(0, 0, 20, 0)
-				ui.Row(c).AlignItems(ui.Center).Gap(14).Children(func() {
-					label := "Today"
-					if a.wm.DayKey != "" && a.wm.DayKey != time.Now().Format("2006-01-02") {
-						label = "Latest focus"
-					}
-					serifSectionTitle(c, p, label).FontSize(24)
-					ui.Text(c, a.wm.DayKey).FontSize(14).TextColor(p.Tertiary)
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			pageTitle(c, p, "Home")
+			primaryButton(c, p, "Add memory", func() { a.selectPage(pageMemories); a.memComposer = true })
+		})
+		ui.Box(c).FillWidth().Height(224).Radius(40).Clip().Background(sunbeam.Substrate).Children(func() {
+			if forest != nil {
+				ui.Image(c, forest).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover)
+			}
+			ui.Row(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).AlignItems(ui.Center).Padding(20).Gap(32).Background(p.Scrim.Alpha(.28)).Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).FillHeight().Radius(20).Padding(20, 24).Gap(10).Justify(ui.Center).Background(sunbeam.SubstrateFocus).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+						label := "Today"
+						if a.wm.DayKey != "" && a.wm.DayKey != time.Now().Format("2006-01-02") {
+							label = "Latest focus"
+						}
+						ui.Text(c, label).FontSize(20).FontWeight(500).TextColor(sunbeam.SubstrateFocusInk)
+						ui.Text(c, a.wm.DayKey).FontSize(14).TextColor(sunbeam.Ink500)
+					})
+					ui.Text(c, briefPreview(a.wm)).MaxLines(4).LineHeight(1.6).FontSize(15).TextColor(sunbeam.Ink600).Ellipsis("…")
 				})
-				var lines []string
-				for _, line := range strings.Split(a.wm.Content, "\n") {
-					line = strings.TrimSpace(line)
-					if line == "" || strings.HasPrefix(line, "#") {
-						continue
+				ui.Column(c).Width(206).Gap(8).Shrink(0).Children(func() {
+					ui.Text(c, "Recent activity").FontSize(16).FontWeight(500).TextColor(sunbeam.SubstrateHi)
+					// Daily activity in the loaded timeline, oldest day first.
+					var days [14]int
+					now := time.Now()
+					for i := range days {
+						day := now.AddDate(0, 0, i-13).Format(time.DateOnly)
+						for _, m := range a.homeMemories {
+							if m.CreatedAt.Local().Format(time.DateOnly) == day {
+								days[i]++
+							}
+						}
+						for _, t := range a.homeThreads {
+							if t.UpdatedAt.Local().Format(time.DateOnly) == day {
+								days[i]++
+							}
+						}
 					}
-					lines = append(lines, strings.TrimLeft(strings.NewReplacer("**", "", "`", "").Replace(line), "- "))
-					if len(lines) == 4 {
-						break
-					}
-				}
-				if len(lines) == 0 {
-					lines = append(lines, "Your working memory will appear here. Open Context to write or refresh your brief.")
-				}
-				ui.Text(c, strings.Join(lines, "\n")).MaxLines(4).LineHeight(1.45).FontSize(14).TextColor(p.Muted).Ellipsis("…")
-				ui.Row(c).Gap(10).Children(func() {
-					quietPillBtn(c, p, lucide.ArrowUpRight(), "View details", func() { a.selectPage(pageContext) })
-					quietPillBtn(c, p, lucide.Plus(), "Add memory", func() { a.selectPage(pageMemories); a.memComposer = true })
+					ui.Row(c).Height(46).AlignItems(ui.End).Gap(5).Children(func() {
+						for _, n := range days {
+							col := sunbeam.SubstrateTintMuted.Alpha(.38)
+							if n > 0 {
+								col = sunbeam.SubstrateHi
+							}
+							ui.Box(c).Width(8).Height(float32(min(46, 5+4*n))).Radius(3).Background(col)
+						}
+					})
+
+					ui.Text(c, "Last 14 days · recent items").FontSize(13).TextColor(sunbeam.SubstrateHi)
 				})
 			})
-			if focusArt != nil {
-				ui.Image(c, focusArt).Fit(ui.Contain).Size(211, 264).Shrink(0).Cursor(ui.CursorPointer).OnClick(func() { a.selectPage(pageContext) })
-			}
+		})
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Margin(-8, 0, 0, 0).Children(func() {
+			quietButton(c, p, lucide.ArrowUpRight(), "View details", func() { a.selectPage(pageContext) })
+			ui.Spacer(c)
+			quietButton(c, p, lucide.GitGraph(), "Explore graph", func() { a.selectPage(pageGraph) })
+			quietButton(c, p, lucide.ShieldCheck(), "Check a write", func() { a.selectPage(pageGuard) })
 		})
 		st := a.status.Stats
-		ui.Row(c).FillWidth().Margin(24, 0, 16, 0).Padding(24, 28).Height(156).Gap(14).AlignItems(ui.Center).Radius(20).Border(1, p.Border).Children(func() {
-			for _, item := range []struct {
-				label string
-				count int
-				page  string
-			}{
-				{"M0 · Sources", st.SourcesM0, pageLibrary}, {"E · Artifacts", st.HGArtifactsE, pageArtifacts}, {"D · Memories", st.MemoriesD, pageMemories}, {"Threads", st.Threads, pageThreads},
-			} {
-				ui.Column(c.Key(item.label)).Grow(1).MinWidth(0).Gap(6).Cursor(ui.CursorPointer).OnClick(func() { a.selectPage(item.page) }).Children(func() {
-					serifSectionTitle(c, p, fmt.Sprint(item.count)).FontSize(32)
-					ui.Text(c, item.label).FontSize(13).TextColor(p.Muted)
-				})
-			}
-			ui.Column(c).Width(210).Gap(9).Padding(0, 0, 0, 20).BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
-				ui.Text(c, "Recent activity").FontSize(13).TextColor(p.Muted)
-				// Daily activity in the loaded timeline, oldest day first.
-				var days [14]int
-				now := time.Now()
-				for i := range days {
-					day := now.AddDate(0, 0, i-13).Format(time.DateOnly)
-					for _, m := range a.homeMemories {
-						if m.CreatedAt.Local().Format(time.DateOnly) == day {
-							days[i]++
-						}
+		ui.Column(c).FillWidth().Gap(6).Padding(12, 14, 16, 14).Radius(18).Background(p.Card).Border(1, p.Border).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+				for _, item := range []struct {
+					label string
+					count int
+					page  string
+				}{
+					{"M0 · Sources", st.SourcesM0, pageLibrary}, {"E · Artifacts", st.HGArtifactsE, pageArtifacts}, {"D · Memories", st.MemoriesD, pageMemories}, {"Threads", st.Threads, pageThreads},
+				} {
+					cell := ui.Row(c.Key(item.label)).Grow(1).MinWidth(0).Padding(8, 10).Radius(10).Gap(10).AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable().OnClick(func() { a.selectPage(item.page) })
+					if cell.Hovered() || cell.FocusVisible() {
+						cell.Background(p.PillSelected)
 					}
-					for _, t := range a.homeThreads {
-						if t.UpdatedAt.Local().Format(time.DateOnly) == day {
-							days[i]++
-						}
-					}
+					cell.Children(func() {
+						ui.Text(c, fmt.Sprint(item.count)).FontSize(22).FontWeight(500).TextColor(p.Ink).SingleLine()
+						ui.Text(c, item.label).FontSize(13).TextColor(p.Muted).MinWidth(0)
+					})
 				}
-				ui.Row(c).Height(46).AlignItems(ui.End).Gap(5).Children(func() {
-					for _, n := range days {
-						col := p.PillSelected
-						if n > 0 {
-							col = p.Muted
-						}
-						ui.Box(c).Width(8).Height(float32(min(46, 5+4*n))).Radius(3).Background(col)
-					}
-				})
-				ui.Text(c, "Last 14 days · recent items").FontSize(12).TextColor(p.Tertiary)
 			})
-		})
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			components.Icon(c, lucide.GitGraph()).Size(18, 18).TextColor(p.LayerD)
-			ui.Text(c, fmt.Sprintf("%d projections  ·  %d hyperedges  ·  %d memory links", st.ProjectionsM0, st.HGHyperedgesE, st.LinksD)).FontSize(13).TextColor(p.Muted).Grow(1).MinWidth(0)
-			quietPillBtn(c, p, lucide.GitGraph(), "Explore graph", func() { a.selectPage(pageGraph) })
-			quietPillBtn(c, p, lucide.ShieldCheck(), "Check a write", func() { a.selectPage(pageGuard) })
+			ui.Text(c, fmt.Sprintf("%d projections  ·  %d hyperedges  ·  %d memory links", st.ProjectionsM0, st.HGHyperedgesE, st.LinksD)).FontSize(13).TextColor(p.Muted).Padding(0, 10)
 		})
 		if len(a.proposals) > 0 {
 			a.reviewProposals(c, p)
@@ -112,7 +148,7 @@ func (a *application) viewHome(c *ui.Context, p nmemColors) {
 	})
 }
 
-func (a *application) timeline(c *ui.Context, p nmemColors) {
+func (a *application) timeline(c *ui.Context, p deskColors) {
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
 		for _, tab := range []struct{ key, label string }{{"", "All timeline"}, {"memory", "Memories"}, {"activity", "My activity"}} {
 			pillTab(c, p, tab.label, a.timelineFilter == tab.key, func() { a.timelineFilter = tab.key })
@@ -166,19 +202,19 @@ func (a *application) timeline(c *ui.Context, p nmemColors) {
 	})
 }
 
-func (a *application) viewContext(c *ui.Context, p nmemColors) {
+func (a *application) viewContext(c *ui.Context, p deskColors) {
 	readingPage(c, func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-			serifPageTitle(c, p, "Context")
+			pageTitle(c, p, "Context")
 			ui.Row(c).Gap(8).Children(func() {
 				if a.contextReview {
-					quietPillBtn(c, p, lucide.RefreshCw(), "Refresh", a.refreshCurrentPage)
+					quietButton(c, p, lucide.RefreshCw(), "Refresh", a.refreshCurrentPage)
 				} else if a.wmEditing {
-					quietPillBtn(c, p, nil, "Cancel", func() { a.wmEditing = false; a.wmEditor = a.wm.Content })
-					primaryPillBtn(c, p, "Save", func() { a.updateBrief(false) })
+					quietButton(c, p, nil, "Cancel", func() { a.wmEditing = false; a.wmEditor = a.wm.Content })
+					primaryButton(c, p, "Save", func() { a.updateBrief(false) })
 				} else {
-					quietPillBtn(c, p, lucide.RefreshCw(), "Refresh brief", func() { a.updateBrief(true) })
-					quietPillBtn(c, p, lucide.Pencil(), "Edit", func() { a.wmEditing = true })
+					quietButton(c, p, lucide.RefreshCw(), "Refresh brief", func() { a.updateBrief(true) })
+					quietButton(c, p, lucide.Pencil(), "Edit", func() { a.wmEditing = true })
 				}
 			})
 		})
@@ -224,28 +260,28 @@ func (a *application) updateBrief(refresh bool) {
 	}()
 }
 
-func (a *application) reviewProposals(c *ui.Context, p nmemColors) {
+func (a *application) reviewProposals(c *ui.Context, p deskColors) {
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
 		ui.Text(c, fmt.Sprintf("Pending Reviews (%d)", len(a.proposals))).FontSize(14).FontWeight(600).TextColor(p.Ink)
 		if len(a.proposals) == 0 {
-			nmemCard(c, p).Children(func() {
+			surface(c, p).Children(func() {
 				ui.Text(c, "Everything is reviewed. Distill a thread or suggest links from a memory to review new proposals.").FontSize(13).TextColor(p.Muted)
 			})
 			return
 		}
 		for _, prop := range a.proposals {
 			prop := prop
-			nmemCard(c, p).Children(func() {
+			surface(c, p).Children(func() {
 				ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(10).Children(func() {
 					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
 						softTag(c, p, "type", prop.UnitType)
 						ui.Text(c, prop.Title).FontSize(14).FontWeight(600).TextColor(p.Ink)
 					})
 					ui.Row(c).Gap(8).Children(func() {
-						quietPillBtn(c, p, nil, "Dismiss", func() {
+						quietButton(c, p, nil, "Dismiss", func() {
 							a.submitAction("POST", "/api/v1/proposals/"+url.PathEscape(prop.ProposalID)+"/resolve", map[string]any{"approve": false}, nil, a.refreshAll)
 						})
-						primaryPillBtn(c, p, "Approve", func() {
+						quietButton(c, p, nil, "Approve", func() {
 							a.submitAction("POST", "/api/v1/proposals/"+url.PathEscape(prop.ProposalID)+"/resolve", map[string]any{"approve": true}, nil, a.refreshAll)
 						})
 					})

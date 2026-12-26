@@ -14,20 +14,20 @@ import (
 
 func readingPage(c *ui.Context, build func()) {
 	components.ScrollView(c, components.ScrollViewOptions{}).Fill().Children(func() {
-		ui.Column(c).FillWidth().Padding(50, 32, 64, 32).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(860).Gap(22).Children(build)
+		ui.Column(c).FillWidth().Padding(46, 32, 64, 32).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).FillWidth().MaxWidth(880).Gap(22).Children(build)
 		})
 	})
 }
 
 // Keep the title and tools stationary while the result list scrolls.
-func directory(c *ui.Context, p nmemColors, title string, tools, rows func()) {
-	ui.Column(c).Fill().MinWidth(0).MinHeight(0).Padding(50, 32, 0, 32).AlignItems(ui.Center).Children(func() {
-		ui.Column(c).Fill().MaxWidth(860).MinHeight(0).Children(func() {
-			serifPageTitle(c, p, title).Margin(0, 8, 36, 8)
+func directory(c *ui.Context, p deskColors, title string, tools, rows func()) {
+	ui.Column(c).Fill().MinWidth(0).MinHeight(0).Padding(46, 32, 0, 32).AlignItems(ui.Center).Children(func() {
+		ui.Column(c).Fill().MaxWidth(880).MinHeight(0).Children(func() {
+			pageTitle(c, p, title).Margin(0, 0, 22, 0)
 			tools()
 			components.ScrollView(c.Key(title), components.ScrollViewOptions{}).Grow(1).FillWidth().MinHeight(0).Margin(20, 0, 0, 0).Children(func() {
-				ui.Column(c).FillWidth().Gap(16).Padding(0, 0, 32, 0).Children(rows)
+				ui.Column(c).FillWidth().Gap(10).Padding(0, 0, 32, 0).Children(rows)
 			})
 		})
 	})
@@ -67,7 +67,7 @@ func (a *application) refreshCollection() {
 	}()
 }
 
-func (a *application) viewCollection(c *ui.Context, p nmemColors) {
+func (a *application) viewCollection(c *ui.Context, p deskColors) {
 	kind, icon := "E · Execution artifacts", lucide.BookOpen()
 	if a.page == pageArtifacts {
 		icon = lucide.FileText()
@@ -112,7 +112,7 @@ func (a *application) viewCollection(c *ui.Context, p nmemColors) {
 					ui.Text(c, label).FontSize(15).FontWeight(500).TextColor(p.Ink)
 				})
 			}
-			ui.Row(c.Key(node.ID)).FillWidth().Padding(16, 20).Gap(14).Radius(16).Background(p.Card).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key(node.ID)).FillWidth().Padding(14, 18).Gap(14).Radius(14).Background(p.Card).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
 				if node.Status == "withheld" {
 					components.Icon(c, lucide.Shield()).Size(20, 20).TextColor(p.Warn)
 				} else {
@@ -122,7 +122,7 @@ func (a *application) viewCollection(c *ui.Context, p nmemColors) {
 					ui.Text(c, node.Label).FontSize(15).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")
 					ui.Text(c, strings.TrimSpace(node.Subtitle)).FontSize(14).TextColor(p.Muted).SingleLine().Ellipsis("…")
 				})
-				quietPillBtn(c, p, lucide.GitGraph(), "View in graph", func() {
+				quietButton(c, p, lucide.GitGraph(), "View in graph", func() {
 					a.openGraphNode(node.ID)
 				})
 			})

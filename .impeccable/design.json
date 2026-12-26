@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-26T11:18:59Z",
+  "title": "Design System: SmashMem desktop",
+  "extensions": {
+    "colorMeta": {
+      "primary": {
+        "role": "primary",
+        "displayName": "Sunbeam yellow"
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Fraunces",
+        "purpose": "Page titles only."
+      }
+    },
+    "breakpoints": [
+      {
+        "name": "desktop-min",
+        "value": "1040px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary action",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "One emphasized action per layer.",
+      "html": "<button class=\"sm-action\">Add memory</button>",
+      "css": ".sm-action{background:#fc0;color:#14110f;border:0;border-radius:20px;font:500 14px \"IBM Plex Sans\",sans-serif;height:34px;padding:0 14px}"
+    },
+    {
+      "name": "Evidence surface",
+      "kind": "card",
+      "refersTo": "card",
+      "description": "Group verified evidence in reading order.",
+      "html": "<section class=\"sm-evidence\">Source anchors · M0</section>",
+      "css": ".sm-evidence{color:#14110f;background:white;border:1px solid #dfdad3;border-radius:14px;padding:18px 20px;font:500 14px \"IBM Plex Sans\",sans-serif}"
+    }
+  ],
+  "narrative": {
+    "northStar": "Follow a decision back to its evidence.",
+    "overview": "Quiet controls, one primary action and a readable evidence path."
+  }
+}

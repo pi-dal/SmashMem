@@ -26,6 +26,8 @@ APP="$DIST/SmashMem.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 lipo -create "$DIST/desktop-arm64" "$DIST/desktop-amd64" -output "$APP/Contents/MacOS/smashmem-desktop"
 chmod +x "$APP/Contents/MacOS/smashmem-desktop"
+mkdir -p "$APP/Contents/Resources/Licenses"
+cp "$ROOT"/cmd/smashmem-desktop/assets/sunbeam/*-LICENSE.txt "$APP/Contents/Resources/Licenses/"
 
 echo "==> Generating SmashMem.icns from 512x512 dock_icon.png..."
 SRC_PNG="$ROOT/cmd/smashmem-desktop/assets/dock_icon.png"

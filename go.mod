@@ -3,6 +3,7 @@ module github.com/pi-dal/smashmem
 go 1.27.5
 
 require (
+	github.com/AstraFoundry/design/packages/mygo v0.2.0
 	github.com/buildsense-ai/pledge-mem/core v0.0.0
 	github.com/buildsense-ai/pledge-mem/pgstore v0.0.0
 	github.com/charmbracelet/bubbles v0.21.0

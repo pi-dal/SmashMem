@@ -89,7 +89,7 @@ type application struct {
 	embeddedMode bool
 	shuttingDown bool
 
-	// Navigation & history (< > arrows in sidebar, matching Nowledge Mem)
+	// Navigation and reader history.
 	page         string
 	history      []location
 	historyIndex int
@@ -134,7 +134,7 @@ type application struct {
 
 	// Three-Layer Graph Workbench
 	graphData                       store.ThreeLayerGraph
-	graphMode                       string // "layered" | "force"
+	graphMode                       int
 	forceState                      graph.State
 	showD                           bool
 	showE                           bool
@@ -240,7 +240,7 @@ func newApplication(apiURL string) *application {
 		connectorTab:    "AI Tools",
 		aiModelTab:      "Magpie",
 		modelGroup:      "Recommended",
-		graphMode:       "layered",
+		graphMode:       graphLayered,
 		showD:           true,
 		showE:           true,
 		showM0:          true,

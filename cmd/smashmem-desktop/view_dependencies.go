@@ -24,7 +24,7 @@ func (a *application) dependencyBytes() int {
 }
 
 // Use the kernel's pinned delivery, never infer closure from the visible graph.
-func (a *application) dependencySummary(c *ui.Context, p nmemColors) {
+func (a *application) dependencySummary(c *ui.Context, p deskColors) {
 	if a.closureChecking {
 		ui.Text(c, "Checking dependencies…").FontSize(13).TextColor(p.Muted)
 		return
@@ -33,7 +33,7 @@ func (a *application) dependencySummary(c *ui.Context, p nmemColors) {
 	if del == nil {
 		return
 	}
-	nmemCard(c, p).Children(func() {
+	surface(c, p).Children(func() {
 		if len(del.Withheld) > 0 || len(del.Closure.Nodes) == 0 {
 			ui.Text(c, "Context withheld").FontSize(14).FontWeight(600).TextColor(p.Warn)
 			for _, seed := range del.Withheld {
@@ -64,7 +64,7 @@ func (a *application) dependencySummary(c *ui.Context, p nmemColors) {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 					ui.Text(c, node.Anchor.String()).FontSize(13).TextColor(p.Ink).Grow(1).MinWidth(0).Selectable()
 					if a.page != pageGraph {
-						quietPillBtn(c, p, lucide.GitGraph(), "Graph", func() { a.openGraphNode("D:" + node.Anchor.Doc) })
+						quietButton(c, p, lucide.GitGraph(), "Graph", func() { a.openGraphNode("D:" + node.Anchor.Doc) })
 					}
 				})
 				if a.page == pageAI {

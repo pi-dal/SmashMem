@@ -19,7 +19,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/syncer"
 )
 
-func (a *application) viewThreads(c *ui.Context, p nmemColors) {
+func (a *application) viewThreads(c *ui.Context, p deskColors) {
 	if a.selectedThread == nil {
 		a.threadDirectory(c, p)
 		return
@@ -27,12 +27,12 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 	if !a.threadVerified {
 		readingPage(c, func() {
 			ui.Row(c).Children(func() {
-				quietPillBtn(c, p, lucide.ChevronLeft(), "All threads", func() { a.showDirectory(pageThreads) })
+				quietButton(c, p, lucide.ChevronLeft(), "All threads", func() { a.showDirectory(pageThreads) })
 			})
 			if a.threadLoading {
 				ui.Text(c, "Loading conversation…").TextColor(p.Muted)
 			} else {
-				serifSectionTitle(c, p, "Conversation unavailable")
+				sectionTitle(c, p, "Conversation unavailable")
 			}
 		})
 		return
@@ -53,12 +53,12 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 			ui.Column(c).FillWidth().Padding(24, 34, 14, 34).Gap(10).
 				BorderWidth(0, 0, 0.5, 0).BorderColor(p.Border).Children(func() {
 				ui.Row(c).Children(func() {
-					quietPillBtn(c, p, lucide.ChevronLeft(), "All threads", func() { a.showDirectory(pageThreads) })
+					quietButton(c, p, lucide.ChevronLeft(), "All threads", func() { a.showDirectory(pageThreads) })
 				})
 				ui.Row(c).FillWidth().AlignItems(ui.Start).Justify(ui.SpaceBetween).Gap(12).Children(func() {
 					ui.Column(c).Gap(6).MinWidth(0).Grow(1).Children(func() {
 						ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-							ui.Row(c).Size(22, 22).Radius(6).Background(p.Card).Border(0.5, p.Border).
+							ui.Row(c).Size(22, 22).Radius(6).Background(p.Card).Border(1, p.Border).
 								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
 								components.Icon(c, connectorIcon(t.SourceKind)).Size(12, 12).TextColor(p.Ink)
 							})
@@ -71,15 +71,15 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 								softTag(c, p, "ok", "M0 anchored")
 							}
 						})
-						serifSectionTitle(c, p, t.Title).SingleLine().Ellipsis("…")
+						sectionTitle(c, p, t.Title).SingleLine().Ellipsis("…")
 						ui.Text(c, t.Workspace).FontSize(12).TextColor(p.Tertiary).SingleLine().Ellipsis("…").Selectable()
 					})
 
 					ui.Row(c).Gap(8).Shrink(0).Children(func() {
-						quietPillBtn(c, p, lucide.GitGraph(), "Graph", func() {
+						quietButton(c, p, lucide.GitGraph(), "Graph", func() {
 							a.openGraphNode("M0:" + t.SourceID)
 						})
-						primaryPillBtn(c, p, "Distill", func() {
+						primaryButton(c, p, "Distill", func() {
 							a.requestProposals("/api/v1/llm/distill/" + url.PathEscape(t.ThreadID))
 						})
 					})
@@ -96,21 +96,20 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 						if a.threadShowProv {
 							provLbl = "Anchors on"
 						}
-						quietPillBtn(c, p, lucide.Shield(), provLbl, func() {
+						quietButton(c, p, lucide.Shield(), provLbl, func() {
 							a.threadShowProv = !a.threadShowProv
 						})
 						toolLbl := "Tools hidden"
 						if a.threadShowTools {
 							toolLbl = fmt.Sprintf("Tools (%d)", toolCount)
 						}
-						quietPillBtn(c, p, lucide.Terminal(), toolLbl, func() {
+						quietButton(c, p, lucide.Terminal(), toolLbl, func() {
 							a.threadShowTools = !a.threadShowTools
 						})
 					})
 				})
 			})
 
-			// Scrollable Conversation Transcript (1:1 Nowledge Mem chat bubbles + Markdown Assistant + clean tool pills)
 			qMsg := strings.ToLower(strings.TrimSpace(a.threadMsgSearch))
 			components.ScrollView(c, components.ScrollViewOptions{}).Grow(1).FillWidth().MinHeight(0).Children(func() {
 				ui.Column(c).FillWidth().Padding(22, 34, 36, 34).Gap(16).Children(func() {
@@ -139,13 +138,13 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 
 						switch st.Role {
 						case "user":
-							// User message: right-aligned soft Nowledge Mem chat bubble (20px radius, max 78% width)
+
 							ui.Row(c.Key("step-" + st.ID)).FillWidth().Justify(ui.End).Children(func() {
 								ui.Column(c).MaxWidth(600).Padding(12, 18).Gap(6).Radius(18).
-									Background(p.UserBubble).Border(0.5, p.Border).Children(func() {
+									Background(p.UserBubble).Border(1, p.Border).Children(func() {
 									ui.Text(c, st.Body).FontSize(13.5).TextColor(p.Ink).Selectable()
 									if anchorMeta != "" {
-										ui.Text(c, anchorMeta).Font("SF Mono").FontSize(11).TextColor(p.Tertiary)
+										ui.Text(c, anchorMeta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
 									}
 								})
 							})
@@ -169,7 +168,7 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 								chev = lucide.ChevronDown()
 							}
 							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(8, 12).Gap(6).Radius(10).
-								Background(p.ToolSurface).Border(0.5, p.Border).Children(func() {
+								Background(p.ToolSurface).Border(1, p.Border).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
 									Cursor(ui.CursorPointer).OnClick(func() {
 									a.expandedTools[st.ID] = !a.expandedTools[st.ID]
@@ -177,23 +176,23 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 									ui.Row(c).AlignItems(ui.Center).Gap(7).MinWidth(0).Grow(1).Children(func() {
 										components.Icon(c, chev).Size(13, 13).TextColor(p.Tertiary)
 										ui.Box(c).Size(6, 6).Radius(999).Background(dotColor).Shrink(0)
-										ui.Text(c, roleLabel).Font("SF Mono").FontSize(12).FontWeight(600).TextColor(p.Ink).Shrink(0)
+										ui.Text(c, roleLabel).Font("JetBrains Mono").FontSize(12).FontWeight(600).TextColor(p.Ink).Shrink(0)
 										if !expanded {
-											ui.Text(c, summary).Font("SF Mono").FontSize(11.5).TextColor(p.Muted).SingleLine().Ellipsis("…").Grow(1)
+											ui.Text(c, summary).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").Grow(1)
 										}
 									})
 									if anchorMeta != "" {
-										ui.Text(c, anchorMeta).Font("SF Mono").FontSize(11).TextColor(p.Tertiary).Shrink(0)
+										ui.Text(c, anchorMeta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).Shrink(0)
 									}
 								})
 								if expanded {
-									ui.Text(c, st.Body).Font("SF Mono").FontSize(12).TextColor(p.Muted).Selectable().
+									ui.Text(c, st.Body).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).Selectable().
 										Padding(8, 2, 2, 20).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border)
 								}
 							})
 
 						default:
-							// Assistant message: serene Nowledge Mem editorial Markdown prose
+
 							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(4, 2, 10, 2).Gap(8).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 									ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
@@ -201,7 +200,7 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 										ui.Text(c, "Assistant").FontSize(12).FontWeight(500).TextColor(p.Muted)
 									})
 									if anchorMeta != "" {
-										ui.Text(c, anchorMeta).Font("SF Mono").FontSize(11).TextColor(p.Tertiary)
+										ui.Text(c, anchorMeta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
 									}
 								})
 								renderMarkdown(c, p, st.Body)
@@ -211,7 +210,7 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 								components.Icon(c, lucide.Link()).Size(14, 14).TextColor(p.LayerM0)
 								ui.Text(c, st.ProjectionID).FontSize(12).TextColor(p.Muted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Selectable()
-								quietPillBtn(c, p, lucide.GitGraph(), fmt.Sprintf("Trace step %d", st.Step), func() {
+								quietButton(c, p, lucide.GitGraph(), fmt.Sprintf("Trace step %d", st.Step), func() {
 									a.openGraphNode(store.ExecutionNodeID(t.SessionID, st.ID))
 								})
 							})
@@ -266,12 +265,12 @@ func firstSingleLine(s string, maxRunes int) string {
 }
 
 // Write Guard — calm editorial SMASH pledge-guard & W↑ posture + labelled verifier.
-func (a *application) viewGuard(c *ui.Context, p nmemColors) {
+func (a *application) viewGuard(c *ui.Context, p deskColors) {
 	components.ScrollView(c, components.ScrollViewOptions{}).Fill().Children(func() {
 		ui.Column(c).FillWidth().Padding(50, 32).AlignItems(ui.Center).Children(func() {
 			ui.Column(c).FillWidth().MaxWidth(860).Gap(22).Children(func() {
 				ui.Column(c).Gap(6).Children(func() {
-					serifPageTitle(c, p, "Write Guard")
+					pageTitle(c, p, "Write Guard")
 					ui.Text(c, "Check whether a tool can change data using the current memory dependencies.").FontSize(13.5).TextColor(p.Muted)
 				})
 
@@ -280,7 +279,7 @@ func (a *application) viewGuard(c *ui.Context, p nmemColors) {
 				if withheldCount < 0 {
 					withheldCount = 0
 				}
-				ui.Row(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+				ui.Row(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
 					ui.Column(c).Grow(1).Padding(14, 18).Gap(4).Children(func() {
 						ui.Text(c, "Active Layer-D Records").FontSize(12).TextColor(p.Muted)
 						ui.Text(c, fmt.Sprintf("%d verified", a.status.Stats.ClosureVisibleD)).FontSize(15).FontWeight(600).TextColor(p.Ink)
@@ -300,17 +299,17 @@ func (a *application) viewGuard(c *ui.Context, p nmemColors) {
 				})
 
 				// Labelled Tool-Call Evaluator Card
-				nmemCard(c, p).Padding(22, 24).Gap(14).Children(func() {
+				surface(c, p).Padding(22, 24).Gap(14).Children(func() {
 					ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, "Simulate Mutating Tool Call").FontSize(14).FontWeight(600).TextColor(p.Ink)
 						ui.Row(c).Gap(6).Children(func() {
-							quietPillBtn(c, p, nil, "restore_snapshot db1", func() {
+							quietButton(c, p, nil, "restore_snapshot db1", func() {
 								a.guardToolInput = "restore_snapshot"
 								a.guardArgInput = "cluster=db1"
 								a.guardIdentInput = "cluster"
 								a.runGuardCheckAction()
 							})
-							quietPillBtn(c, p, nil, "deploy_service prod", func() {
+							quietButton(c, p, nil, "deploy_service prod", func() {
 								a.guardToolInput = "deploy_service"
 								a.guardArgInput = "env=prod"
 								a.guardIdentInput = "env"
@@ -333,13 +332,13 @@ func (a *application) viewGuard(c *ui.Context, p nmemColors) {
 						})
 					})
 					ui.Row(c).FillWidth().Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {
-						primaryPillBtn(c, p, "Evaluate Write Guard", a.runGuardCheckAction)
+						primaryButton(c, p, "Evaluate Write Guard", a.runGuardCheckAction)
 					})
 				})
 
 				if a.guardResult != nil {
 					res := a.guardResult
-					nmemCard(c, p).Padding(20, 22).Children(func() {
+					surface(c, p).Padding(20, 22).Children(func() {
 						ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
 							if res.Allowed {
 								softTag(c, p, "ok", "ALLOWED")
@@ -351,10 +350,10 @@ func (a *application) viewGuard(c *ui.Context, p nmemColors) {
 						})
 						for _, blk := range res.Blocks {
 							ui.Text(c, fmt.Sprintf("Call #%d blocked by triggers: %s", blk.Call, strings.Join(blk.Triggers, ", "))).
-								Font("SF Mono").FontSize(12).TextColor(p.Danger).Selectable()
+								Font("JetBrains Mono").FontSize(12).TextColor(p.Danger).Selectable()
 						}
 						for _, wid := range res.Withheld {
-							ui.Text(c, "Withheld in W*: "+wid).Font("SF Mono").FontSize(12).TextColor(p.Warn)
+							ui.Text(c, "Withheld in W*: "+wid).Font("JetBrains Mono").FontSize(12).TextColor(p.Warn)
 						}
 					})
 				}
@@ -364,14 +363,14 @@ func (a *application) viewGuard(c *ui.Context, p nmemColors) {
 }
 
 // API & MCP Inspector — calm monochrome grouped route list + Try-It + Live Audit.
-func (a *application) viewAPIInspector(c *ui.Context, p nmemColors) {
+func (a *application) viewAPIInspector(c *ui.Context, p deskColors) {
 	ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
 		// Left grouped OpenAPI 3.1 route directory (matching AI Models & Connectors card craft)
 		ui.Column(c).Width(356).FillHeight().MinHeight(0).Padding(50, 16, 16, 20).Gap(12).
 			Background(p.Sidebar.Alpha(0.5)).BorderWidth(0, 0.5, 0, 0).BorderColor(p.Border).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Children(func() {
-				serifPageTitle(c, p, "API & MCP").FontSize(32)
-				quietPillBtn(c, p, lucide.ExternalLink(), "View Docs", func() { openURL(a.apiURL + "/docs") })
+				pageTitle(c, p, "API & MCP").FontSize(36)
+				quietButton(c, p, lucide.ExternalLink(), "View Docs", func() { openURL(a.apiURL + "/docs") })
 			})
 
 			components.TextBox(c, &a.apiSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
@@ -397,11 +396,11 @@ func (a *application) viewAPIInspector(c *ui.Context, p nmemColors) {
 			}
 
 			components.ScrollView(c, components.ScrollViewOptions{}).Grow(1).FillWidth().MinHeight(0).Children(func() {
-				ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+				ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
 					for idx, ep := range filtered {
 						ep := ep
 						active := a.apiMethod == ep.Method && a.apiPathInput == ep.Path
-						rowBG := ui.RGBA(0, 0, 0, 0)
+						rowBG := ui.Transparent
 						if active {
 							rowBG = p.PillSelected
 						}
@@ -417,9 +416,9 @@ func (a *application) viewAPIInspector(c *ui.Context, p nmemColors) {
 						}).Children(func() {
 							ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
 								softTag(c, p, methodTagKind(ep.Method), ep.Method)
-								ui.Text(c, ep.Path).Font("SF Mono").FontSize(12).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")
+								ui.Text(c, ep.Path).Font("JetBrains Mono").FontSize(12).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")
 							})
-							ui.Text(c, ep.Summary).FontSize(11.5).TextColor(p.Muted).SingleLine().Ellipsis("…")
+							ui.Text(c, ep.Summary).FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…")
 						})
 					}
 				})
@@ -429,30 +428,30 @@ func (a *application) viewAPIInspector(c *ui.Context, p nmemColors) {
 		// Right Interactive Runner + Live Audit Log
 		components.ScrollView(c, components.ScrollViewOptions{}).Grow(1).FillHeight().MinWidth(0).Children(func() {
 			ui.Column(c).FillWidth().Padding(50, 20).Gap(16).Children(func() {
-				nmemCard(c, p).Padding(18, 20).Gap(12).Children(func() {
+				surface(c, p).Padding(18, 20).Gap(12).Children(func() {
 					ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(6).Children(func() {
 						for _, m := range []string{"GET", "POST", "PUT", "DELETE"} {
 							m := m
 							pillTab(c, p, m, a.apiMethod == m, func() { a.apiMethod = m })
 						}
 						components.TextBox(c, &a.apiPathInput, components.TextBoxOptions{}).Placeholder("/status").MinWidth(164).Grow(1)
-						primaryPillBtn(c, p, "Send", a.sendAPIInspectorRequest)
+						primaryButton(c, p, "Send", a.sendAPIInspectorRequest)
 					})
 					components.TextBox(c, &a.apiBodyInput, components.TextBoxOptions{}).Placeholder("Optional JSON body for POST/PUT").FillWidth()
 				})
 
 				if a.apiResponse != "" {
 					ui.Column(c).FillWidth().Padding(14, 16).Gap(6).Radius(12).
-						Background(p.ToolSurface).Border(0.5, p.Border).Children(func() {
+						Background(p.ToolSurface).Border(1, p.Border).Children(func() {
 						ui.Text(c, "Response").FontSize(12).FontWeight(500).TextColor(p.Muted)
-						ui.Text(c, a.apiResponse).Font("SF Mono").FontSize(12).TextColor(p.Ink).Selectable()
+						ui.Text(c, a.apiResponse).Font("JetBrains Mono").FontSize(12).TextColor(p.Ink).Selectable()
 					})
 				}
 
-				ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+				ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
 					ui.Row(c).FillWidth().Padding(14, 18).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, fmt.Sprintf("Request history (%d)", len(a.auditLogs))).FontSize(13.5).FontWeight(600).TextColor(p.Ink)
-						quietPillBtn(c, p, lucide.RefreshCw(), "Refresh", a.refreshCurrentPage)
+						quietButton(c, p, lucide.RefreshCw(), "Refresh", a.refreshCurrentPage)
 					})
 					for i, entry := range a.auditLogs {
 						if i >= 12 {
@@ -468,11 +467,11 @@ func (a *application) viewAPIInspector(c *ui.Context, p nmemColors) {
 							ui.Row(c).AlignItems(ui.Center).Gap(8).MinWidth(0).Grow(1).Children(func() {
 								softTag(c, p, "neutral", strings.ToUpper(entry.Transport))
 								softTag(c, p, methodTagKind(entry.Method), entry.Method)
-								ui.Text(c, entry.Path).Font("SF Mono").FontSize(12).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1)
+								ui.Text(c, entry.Path).Font("JetBrains Mono").FontSize(12).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1)
 							})
 							ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
 								softTag(c, p, stKind, fmt.Sprintf("%d", entry.StatusCode))
-								ui.Text(c, fmt.Sprintf("%.1f ms", entry.DurationMs)).Font("SF Mono").FontSize(11.5).TextColor(p.Tertiary)
+								ui.Text(c, fmt.Sprintf("%.1f ms", entry.DurationMs)).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
 							})
 						})
 					}
@@ -482,7 +481,7 @@ func (a *application) viewAPIInspector(c *ui.Context, p nmemColors) {
 	})
 }
 
-func (a *application) viewSettings(c *ui.Context, p nmemColors) {
+func (a *application) viewSettings(c *ui.Context, p deskColors) {
 	readingPage(c.Key(a.settingsTab), func() {
 		switch a.settingsTab {
 		case settingsConnectors:
@@ -496,11 +495,11 @@ func (a *application) viewSettings(c *ui.Context, p nmemColors) {
 		case settingsData:
 			a.renderSettingsData(c, p)
 		case settingsAPIDocs:
-			serifPageTitle(c, p, "API & Docs")
+			pageTitle(c, p, "API & Docs")
 			ui.Text(c, a.apiURL+"/openapi.json").TextColor(p.Muted).Selectable()
 			ui.Row(c).Gap(8).Children(func() {
-				primaryPillBtn(c, p, "Open API Inspector", func() { a.selectPage(pageAPI) })
-				quietPillBtn(c, p, lucide.ExternalLink(), "View Docs", func() { openURL(a.apiURL + "/docs") })
+				primaryButton(c, p, "Open API Inspector", func() { a.selectPage(pageAPI) })
+				quietButton(c, p, lucide.ExternalLink(), "View Docs", func() { openURL(a.apiURL + "/docs") })
 			})
 		default:
 			a.renderSettingsGeneral(c, p)
@@ -508,10 +507,10 @@ func (a *application) viewSettings(c *ui.Context, p nmemColors) {
 	})
 }
 
-func (a *application) renderSettingsConnectors(c *ui.Context, p nmemColors) {
+func (a *application) renderSettingsConnectors(c *ui.Context, p deskColors) {
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 		ui.Column(c).Gap(6).Children(func() {
-			serifPageTitle(c, p, "Connectors")
+			pageTitle(c, p, "Connectors")
 			ui.Text(c, "Connect AI tools and import local sessions.").FontSize(13.5).TextColor(p.Muted)
 		})
 		ui.Row(c).AlignItems(ui.Center).Gap(5).Cursor(ui.CursorPointer).OnClick(func() { openURL(a.apiURL + "/docs") }).Children(func() {
@@ -520,7 +519,7 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p nmemColors) {
 		})
 	})
 
-	// Exact borderless pill tabs ("AI Tools | MCP | API Explorer")
+	// Connector filters
 	ui.Row(c).Gap(6).Children(func() {
 		for _, tab := range []string{"AI Tools", "MCP", "API Explorer"} {
 			tab := tab
@@ -529,7 +528,7 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p nmemColors) {
 	})
 
 	if a.connectorTab == "MCP" {
-		nmemCard(c, p).Padding(20, 22).Children(func() {
+		surface(c, p).Padding(20, 22).Children(func() {
 			ui.Text(c, "MCP Server Configuration").FontSize(14).FontWeight(600).TextColor(p.Ink)
 			ui.Text(c, "Stdio command: smashmem mcp").FontSize(13).TextColor(p.Ink).Selectable()
 			ui.Text(c, "Streamable HTTP endpoint: "+a.apiURL+"/mcp").FontSize(13).TextColor(p.Ink).Selectable()
@@ -538,19 +537,18 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p nmemColors) {
 		return
 	}
 	if a.connectorTab == "API Explorer" {
-		nmemCard(c, p).Padding(20, 22).Children(func() {
+		surface(c, p).Padding(20, 22).Children(func() {
 			ui.Text(c, "Local REST & OpenAPI 3.1").FontSize(14).FontWeight(600).TextColor(p.Ink)
 			ui.Text(c, "Interactive Explorer: "+a.apiURL+"/docs").FontSize(13).TextColor(p.Ink).Selectable()
 			ui.Text(c, "OpenAPI 3.1 Schema: "+a.apiURL+"/openapi.json").FontSize(13).TextColor(p.Ink).Selectable()
 			ui.Row(c).Gap(8).Padding(6, 0, 0, 0).Children(func() {
-				primaryPillBtn(c, p, "Open /docs in Browser", func() { openURL(a.apiURL + "/docs") })
-				quietPillBtn(c, p, lucide.Terminal(), "Open API Inspector", func() { a.selectPage(pageAPI) })
+				primaryButton(c, p, "Open /docs in Browser", func() { openURL(a.apiURL + "/docs") })
+				quietButton(c, p, lucide.Terminal(), "Open API Inspector", func() { a.selectPage(pageAPI) })
 			})
 		})
 		return
 	}
 
-	// Pill Search Input (exact match to "Search tools" in /tmp/nmem-live.png)
 	ui.Row(c).Width(240).Children(func() {
 		components.TextBox(c, &a.connectorQuery, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
 			Placeholder("Search tools").Radius(999)
@@ -574,7 +572,7 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p nmemColors) {
 	}
 	q := strings.ToLower(strings.TrimSpace(a.connectorQuery))
 
-	ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+	ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
 		for idx, r := range rows {
 			r := r
 			if q != "" && !strings.Contains(strings.ToLower(r.name+" "+r.key), q) {
@@ -588,7 +586,7 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p nmemColors) {
 				BorderWidth(topBorder, 0, 0, 0).BorderColor(p.Border).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 					ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
-						ui.Row(c).Size(26, 26).Radius(7).Background(p.PillSelected).Border(0.5, p.Border).
+						ui.Row(c).Size(26, 26).Radius(7).Background(p.PillSelected).Border(1, p.Border).
 							AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
 							components.Icon(c, connectorIcon(r.key)).Size(15, 15).TextColor(p.Ink)
 						})
@@ -596,11 +594,11 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p nmemColors) {
 						softTag(c, p, "neutral", r.badge)
 						softTag(c, p, "ok", fmt.Sprintf("%d synced", r.count))
 					})
-					ui.Text(c, r.path).FontSize(11.5).TextColor(p.Tertiary).SingleLine().Ellipsis("…")
+					ui.Text(c, r.path).FontSize(12).TextColor(p.Tertiary).SingleLine().Ellipsis("…")
 				})
 				ui.Row(c).Gap(8).Children(func() {
-					quietPillBtn(c, p, lucide.Download(), "Sync sessions", func() { a.runImport(r.key) })
-					quietPillBtn(c, p, lucide.MessageSquare(), "Browse sessions", func() {
+					quietButton(c, p, lucide.Download(), "Sync sessions", func() { a.runImport(r.key) })
+					quietButton(c, p, lucide.MessageSquare(), "Browse sessions", func() {
 						a.threadFilter = r.key
 						a.threadPage, a.threadListSearch = 0, ""
 						a.selectPage(pageThreads)
@@ -611,10 +609,10 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p nmemColors) {
 	})
 }
 
-func (a *application) renderSettingsAIModels(c *ui.Context, p nmemColors) {
+func (a *application) renderSettingsAIModels(c *ui.Context, p deskColors) {
 	ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Gap(12).Children(func() {
 		ui.Column(c).Gap(6).Children(func() {
-			serifPageTitle(c, p, "AI Models")
+			pageTitle(c, p, "AI Models")
 			ui.Text(c, "Choose the model for Working Memory briefings, session distillation, and link suggestions.").FontSize(13.5).TextColor(p.Muted)
 		})
 		if a.llmTestMsg != "" {
@@ -632,7 +630,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p nmemColors) {
 
 	switch a.aiModelTab {
 	case "Offline":
-		nmemCard(c, p).Padding(22, 24).Gap(12).Children(func() {
+		surface(c, p).Padding(22, 24).Gap(12).Children(func() {
 			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 				ui.Column(c).Gap(4).MinWidth(0).Grow(1).Children(func() {
 					ui.Text(c, "Deterministic Offline Mode").FontSize(14).FontWeight(600).TextColor(p.Ink)
@@ -643,7 +641,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p nmemColors) {
 				}
 			})
 			ui.Row(c).Justify(ui.End).Children(func() {
-				primaryPillBtn(c, p, "Use Offline Mode", func() {
+				primaryButton(c, p, "Use Offline Mode", func() {
 					in := config.LLMConfig{Enabled: false, Provider: a.llmProvider, BaseURL: a.llmBaseInput, Model: a.llmModelInput, APIKey: a.llmKeyInput}
 					a.submitAction("PUT", "/api/v1/config/llm", in, nil, func() { a.llmEnabled = false; a.noticeMsg = "Offline mode enabled"; a.refreshAll() })
 				})
@@ -652,7 +650,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p nmemColors) {
 		return
 
 	case "OpenAI-Compatible":
-		nmemCard(c, p).Padding(22, 24).Gap(14).Children(func() {
+		surface(c, p).Padding(22, 24).Gap(14).Children(func() {
 			ui.Column(c).FillWidth().Gap(5).Children(func() {
 				ui.Text(c, "Base URL").FontSize(12).FontWeight(500).TextColor(p.Muted)
 				components.TextBox(c, &a.llmBaseInput, components.TextBoxOptions{}).Placeholder("https://openrouter.ai/api/v1 or http://127.0.0.1:11434/v1").FillWidth()
@@ -666,8 +664,8 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p nmemColors) {
 				components.TextBox(c, &a.llmKeyInput, components.TextBoxOptions{}).Password().Placeholder("sk-... (optional for localhost)").FillWidth()
 			})
 			ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Padding(4, 0, 0, 0).Children(func() {
-				quietPillBtn(c, p, lucide.RefreshCw(), "Test Connection", a.testLLMConnection)
-				primaryPillBtn(c, p, "Save Provider", func() {
+				quietButton(c, p, lucide.RefreshCw(), "Test Connection", a.testLLMConnection)
+				primaryButton(c, p, "Save Provider", func() {
 					in := config.LLMConfig{
 						Enabled:  true,
 						Provider: "openai",
@@ -702,11 +700,10 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p nmemColors) {
 		}
 	}
 
-	// 1. Active Gateway Summary Card (exact Nowledge Mem 2-row grouped card)
-	ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+	ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
 		ui.Row(c).FillWidth().Padding(16, 18).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(12).MinWidth(0).Grow(1).Children(func() {
-				ui.Row(c).Size(32, 32).Radius(8).Background(p.PillSelected).Border(0.5, p.Border).
+				ui.Row(c).Size(32, 32).Radius(8).Background(p.PillSelected).Border(1, p.Border).
 					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
 					components.Icon(c, iconMagpie).Size(17, 17).TextColor(p.Ink)
 				})
@@ -726,9 +723,9 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p nmemColors) {
 				})
 			})
 			ui.Row(c).Gap(8).Shrink(0).Children(func() {
-				quietPillBtn(c, p, lucide.RefreshCw(), "Test", a.testLLMConnection)
+				quietButton(c, p, lucide.RefreshCw(), "Test", a.testLLMConnection)
 				if !activeMagpie {
-					primaryPillBtn(c, p, "Enable Magpie", func() { a.selectMagpieModel(curModelID) })
+					primaryButton(c, p, "Enable Magpie", func() { a.selectMagpieModel(curModelID) })
 				}
 			})
 		})
@@ -763,7 +760,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p nmemColors) {
 		})
 
 		filtered := a.filterMagpieModels()
-		ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+		ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
 			if len(filtered) == 0 {
 				ui.Text(c, "No matching models in Magpie catalog.").FontSize(13).TextColor(p.Muted).Padding(16, 18)
 				return
@@ -778,7 +775,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p nmemColors) {
 						if idx > 0 {
 							topB = 0.5
 						}
-						rowBG := ui.RGBA(0, 0, 0, 0)
+						rowBG := ui.Transparent
 						if selected {
 							rowBG = p.PillSelected
 						}
@@ -788,7 +785,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p nmemColors) {
 							Cursor(ui.CursorPointer).OnClick(func() { a.selectMagpieModel(mm.ID) }).Children(func() {
 							ui.Column(c).Gap(2).MinWidth(0).Grow(1).Children(func() {
 								ui.Text(c, mm.DisplayName).FontSize(13.5).FontWeight(weightIf(selected, 600, 400)).TextColor(p.Ink).SingleLine().Ellipsis("…")
-								ui.Text(c, mm.ID).FontSize(11.5).TextColor(p.Tertiary).SingleLine().Ellipsis("…")
+								ui.Text(c, mm.ID).FontSize(12).TextColor(p.Tertiary).SingleLine().Ellipsis("…")
 							})
 							ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
 								if mm.ContextLength > 0 {
@@ -895,10 +892,10 @@ func formatContextTokens(n int) string {
 	return fmt.Sprintf("%d", n)
 }
 
-func (a *application) renderSettingsSync(c *ui.Context, p nmemColors) {
+func (a *application) renderSettingsSync(c *ui.Context, p deskColors) {
 	ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Gap(12).Children(func() {
 		ui.Column(c).Gap(6).Children(func() {
-			serifPageTitle(c, p, "Sync")
+			pageTitle(c, p, "Sync")
 			ui.Text(c, "Sync your graph and working memory across devices.").FontSize(13.5).TextColor(p.Muted)
 		})
 		if a.syncReportMsg != "" {
@@ -915,7 +912,7 @@ func (a *application) renderSettingsSync(c *ui.Context, p nmemColors) {
 	})
 
 	// 1. Device Identity & Live Sync Status Card
-	ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(0.5, p.Border).Children(func() {
+	ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
 		ui.Row(c).FillWidth().Padding(16, 18).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
 			ui.Column(c).Gap(3).MinWidth(0).Grow(1).Children(func() {
 				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
@@ -934,11 +931,11 @@ func (a *application) renderSettingsSync(c *ui.Context, p nmemColors) {
 				if a.syncEnabled {
 					togLbl = "Pause Auto-Sync"
 				}
-				quietPillBtn(c, p, nil, togLbl, func() {
+				quietButton(c, p, nil, togLbl, func() {
 					a.syncEnabled = !a.syncEnabled
 					a.saveSyncConfigAction()
 				})
-				primaryPillBtn(c, p, "Sync Now", func() {
+				quietButton(c, p, nil, "Sync Now", func() {
 					go func() {
 						var rep syncer.SyncReport
 						err := a.postJSON("/api/v1/sync/now", map[string]any{}, &rep)
@@ -960,13 +957,13 @@ func (a *application) renderSettingsSync(c *ui.Context, p nmemColors) {
 
 	// 2. Folder / iCloud Drive Sync Card
 	if a.syncMode == "folder" || a.syncMode == "both" {
-		nmemCard(c, p).Padding(20, 22).Gap(12).Children(func() {
+		surface(c, p).Padding(20, 22).Gap(12).Children(func() {
 			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 				ui.Column(c).Gap(2).Children(func() {
 					ui.Text(c, "Sync Folder (iCloud Drive / Syncthing / Git)").FontSize(14).FontWeight(600).TextColor(p.Ink)
 					ui.Text(c, "Each device writes its own compressed bundle (<device_id>.smashsync.json.gz) and merges peers cleanly.").FontSize(12).TextColor(p.Muted)
 				})
-				quietPillBtn(c, p, nil, "Use iCloud Drive", func() {
+				quietButton(c, p, nil, "Use iCloud Drive", func() {
 					if a.syncStatus.ICloudPath != "" {
 						a.syncFolderIn = a.syncStatus.ICloudPath
 					} else {
@@ -983,7 +980,7 @@ func (a *application) renderSettingsSync(c *ui.Context, p nmemColors) {
 
 	// 3. Remote Peer HTTP Sync Card
 	if a.syncMode == "remote" || a.syncMode == "both" {
-		nmemCard(c, p).Padding(20, 22).Gap(12).Children(func() {
+		surface(c, p).Padding(20, 22).Gap(12).Children(func() {
 			ui.Text(c, "Remote SmashMem Peer (Tailscale / LAN / HTTPS)").FontSize(14).FontWeight(600).TextColor(p.Ink)
 			ui.Column(c).FillWidth().Gap(5).Children(func() {
 				ui.Text(c, "Peer Base URL").FontSize(12).FontWeight(500).TextColor(p.Muted)
@@ -997,7 +994,7 @@ func (a *application) renderSettingsSync(c *ui.Context, p nmemColors) {
 	}
 
 	ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
-		primaryPillBtn(c, p, "Save Sync Settings", a.saveSyncConfigAction)
+		primaryButton(c, p, "Save Sync Settings", a.saveSyncConfigAction)
 	})
 }
 
@@ -1018,11 +1015,11 @@ func (a *application) saveSyncConfigAction() {
 	})
 }
 
-func (a *application) renderSettingsExtensions(c *ui.Context, p nmemColors) {
-	serifPageTitle(c, p, "Graph Extensions")
+func (a *application) renderSettingsExtensions(c *ui.Context, p deskColors) {
+	pageTitle(c, p, "Graph Extensions")
 	ui.Text(c, "SMASH Three-Layer Graph extension registries: Overlays, Custom Edge Vocabulary, Source Adapters, and Analyzers.").FontSize(13.5).TextColor(p.Muted)
 
-	nmemCard(c, p).Children(func() {
+	surface(c, p).Children(func() {
 		ui.Text(c, fmt.Sprintf("Registered Overlays (%d)", len(a.graphData.Overlays))).FontSize(14).FontWeight(600).TextColor(p.Ink)
 		for _, ov := range a.graphData.Overlays {
 			ui.Row(c.Key("set-ov-" + ov.OverlayID)).FillWidth().Justify(ui.SpaceBetween).Children(func() {
@@ -1031,7 +1028,7 @@ func (a *application) renderSettingsExtensions(c *ui.Context, p nmemColors) {
 			})
 		}
 	})
-	nmemCard(c, p).Children(func() {
+	surface(c, p).Children(func() {
 		ui.Text(c, fmt.Sprintf("Edge Vocabulary (%d)", len(a.graphData.EdgeTypes))).FontSize(14).FontWeight(600).TextColor(p.Ink)
 		for _, et := range a.graphData.EdgeTypes {
 			ui.Row(c.Key("set-et-" + et.Name)).FillWidth().Justify(ui.SpaceBetween).Children(func() {
@@ -1046,10 +1043,10 @@ func (a *application) renderSettingsExtensions(c *ui.Context, p nmemColors) {
 	})
 }
 
-func (a *application) renderSettingsData(c *ui.Context, p nmemColors) {
-	serifPageTitle(c, p, "Data")
+func (a *application) renderSettingsData(c *ui.Context, p deskColors) {
+	pageTitle(c, p, "Data")
 	ui.Text(c, "Managed local PostgreSQL 16 backing SMASH pm_* immutable tables and sm_* companion extensions.").FontSize(13.5).TextColor(p.Muted)
-	nmemCard(c, p).Children(func() {
+	surface(c, p).Children(func() {
 		ui.Text(c, "PostgreSQL: "+a.status.PostgresVersion).FontSize(13).TextColor(p.Ink)
 		ui.Text(c, "Home Directory: "+a.cfgView.HomeDir).FontSize(13).TextColor(p.Muted).Selectable()
 		ui.Text(c, fmt.Sprintf("Layer M0: %d sources / %d projections", a.status.Stats.SourcesM0, a.status.Stats.ProjectionsM0)).FontSize(13).TextColor(p.Ink)
@@ -1058,16 +1055,16 @@ func (a *application) renderSettingsData(c *ui.Context, p nmemColors) {
 	})
 }
 
-func (a *application) renderSettingsGeneral(c *ui.Context, p nmemColors) {
-	serifPageTitle(c, p, "General")
+func (a *application) renderSettingsGeneral(c *ui.Context, p deskColors) {
+	pageTitle(c, p, "General")
 	ui.Text(c, "SmashMem local runtime, HTTP API address, and OpenAPI documentation.").FontSize(13.5).TextColor(p.Muted)
-	nmemCard(c, p).Children(func() {
+	surface(c, p).Children(func() {
 		ui.Text(c, "Daemon API: "+a.apiURL).FontSize(13).TextColor(p.Ink).Selectable()
 		ui.Text(c, "OpenAPI Docs: "+a.apiURL+"/docs").FontSize(13).TextColor(p.Ink).Selectable()
 		ui.Text(c, "MCP HTTP: "+a.apiURL+"/mcp").FontSize(13).TextColor(p.Ink).Selectable()
 		ui.Row(c).Gap(8).Padding(6, 0, 0, 0).Children(func() {
-			primaryPillBtn(c, p, "Open /docs", func() { openURL(a.apiURL + "/docs") })
-			quietPillBtn(c, p, lucide.RefreshCw(), "Reconnect", a.refreshAll)
+			primaryButton(c, p, "Open /docs", func() { openURL(a.apiURL + "/docs") })
+			quietButton(c, p, lucide.RefreshCw(), "Reconnect", a.refreshAll)
 		})
 	})
 }

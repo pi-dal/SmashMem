@@ -9,7 +9,7 @@ import (
 
 // renderMarkdown renders headings, bullets, blockquotes, fenced code blocks, bold, italic, and inline code
 // natively via MyGo ui.RichText so zero raw Markdown tokens leak into Home, Memories, or Threads.
-func renderMarkdown(c *ui.Context, p nmemColors, raw string) {
+func renderMarkdown(c *ui.Context, p deskColors, raw string) {
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		inCode := false
@@ -23,11 +23,11 @@ func renderMarkdown(c *ui.Context, p nmemColors, raw string) {
 			block := strings.Join(codeLines, "\n")
 			lang := codeLang
 			ui.Column(c).FillWidth().Padding(10, 12).Gap(4).Radius(8).
-				Background(p.ToolSurface).Border(0.5, p.Border).Children(func() {
+				Background(p.ToolSurface).Border(1, p.Border).Children(func() {
 				if lang != "" {
-					ui.Text(c, lang).FontSize(11).TextColor(p.Tertiary)
+					ui.Text(c, lang).FontSize(12).TextColor(p.Tertiary)
 				}
-				ui.Text(c, block).Font("SF Mono").FontSize(12).TextColor(p.Ink).Selectable()
+				ui.Text(c, block).Font("JetBrains Mono").FontSize(12).TextColor(p.Ink).Selectable()
 			})
 			codeLines = nil
 			codeLang = ""
@@ -59,7 +59,7 @@ func renderMarkdown(c *ui.Context, p nmemColors, raw string) {
 			case strings.HasPrefix(trimmed, "## "):
 				ui.Text(c, strings.TrimPrefix(trimmed, "## ")).FontSize(15).FontWeight(600).TextColor(p.Ink).Padding(8, 0, 1, 0)
 			case strings.HasPrefix(trimmed, "# "):
-				ui.Text(c, strings.TrimPrefix(trimmed, "# ")).Font("Georgia").FontSize(20).FontWeight(400).TextColor(p.Ink).Padding(4, 0, 2, 0)
+				ui.Text(c, strings.TrimPrefix(trimmed, "# ")).FontSize(22).FontWeight(500).TextColor(p.Ink).Padding(4, 0, 2, 0)
 			case strings.HasPrefix(trimmed, "> "):
 				ui.Row(c).FillWidth().Padding(4, 12).BorderWidth(0, 0, 0, 2).BorderColor(p.BorderStrong).Children(func() {
 					renderInlineSpans(c, p, strings.TrimPrefix(trimmed, "> "), 13, p.Muted)
@@ -82,15 +82,15 @@ func renderMarkdown(c *ui.Context, p nmemColors, raw string) {
 	})
 }
 
-func renderInlineSpans(c *ui.Context, p nmemColors, text string, size float32, baseColor ui.Color) {
+func renderInlineSpans(c *ui.Context, p deskColors, text string, size float32, baseColor ui.Color) {
 	spans := parseInlineSpans(text, p, size, baseColor)
 	if len(spans) == 0 {
 		return
 	}
-	ui.RichText(c, spans...).FontSize(size).TextColor(baseColor).Selectable()
+	ui.RichText(c, spans...).FontSize(size).LineHeight(1.55).TextColor(baseColor).Selectable()
 }
 
-func parseInlineSpans(s string, p nmemColors, size float32, baseColor ui.Color) []ui.Span {
+func parseInlineSpans(s string, p deskColors, size float32, baseColor ui.Color) []ui.Span {
 	var spans []ui.Span
 	var buf strings.Builder
 	flushPlain := func() {
@@ -109,7 +109,7 @@ func parseInlineSpans(s string, p nmemColors, size float32, baseColor ui.Color) 
 				code := s[i+1 : i+1+end]
 				spans = append(spans, ui.Span{
 					Text:       code,
-					Font:       "SF Mono",
+					Font:       "JetBrains Mono",
 					Size:       size - 1.5,
 					Color:      p.Ink,
 					Background: p.PillSelected,

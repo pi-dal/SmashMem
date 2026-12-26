@@ -64,14 +64,14 @@ func (a *application) submitQuestion(useModel bool) {
 	}()
 }
 
-func (a *application) viewAssistant(c *ui.Context, p nmemColors) {
+func (a *application) viewAssistant(c *ui.Context, p deskColors) {
 	readingPage(c, func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-			serifPageTitle(c, p, "AI Now")
-			quietPillBtn(c, p, lucide.Settings(), "AI Models", func() { a.settingsTab = settingsAIModels; a.selectPage(pageSettings) })
+			pageTitle(c, p, "AI Now")
+			quietButton(c, p, lucide.Settings(), "AI Models", func() { a.settingsTab = settingsAIModels; a.selectPage(pageSettings) })
 		})
-		ui.Column(c).FillWidth().Padding(20).Gap(16).Radius(18).Border(1, p.Border).Background(p.Card).Children(func() {
-			components.TextBox(c, &a.ai.query, components.TextBoxOptions{LeadingIcon: lucide.Search()}).Label("Ask or search").Placeholder("Ask a question or search your memories…").FillWidth().Height(40).OnSubmit(func() { a.submitQuestion(false) })
+		ui.Column(c).FillWidth().Padding(16).Gap(14).Radius(24).Border(1, p.Border).Background(p.Card).Children(func() {
+			components.TextBox(c, &a.ai.query, components.TextBoxOptions{LeadingIcon: lucide.Search()}).Label("Ask or search").Placeholder("Ask a question or search your memories…").FillWidth().Height(44).Radius(10).OnSubmit(func() { a.submitQuestion(false) })
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 				if a.ai.seed == "" {
 					ui.Text(c, "Find a memory locally, then choose one to check its dependencies.").FontSize(13).TextColor(p.Muted).Grow(1).MinWidth(0)
@@ -79,18 +79,18 @@ func (a *application) viewAssistant(c *ui.Context, p nmemColors) {
 					ui.Text(c, "This context cannot be sent. Choose another memory.").FontSize(13).TextColor(p.Warn).Grow(1).MinWidth(0)
 				} else if ready, _ := a.status.LLM["configured"].(bool); ready {
 					ui.Text(c, fmt.Sprintf("Send your question and all verified entries below to %v.", a.status.LLM["provider"])).FontSize(13).TextColor(p.Muted).Grow(1).MinWidth(0)
-					quietPillBtn(c, p, lucide.Sparkles(), "Ask model", func() { a.submitQuestion(true) }).Disabled(!a.canAsk() || a.ai.pending || strings.TrimSpace(a.ai.query) == "")
+					quietButton(c, p, lucide.Sparkles(), "Ask model", func() { a.submitQuestion(true) }).Disabled(!a.canAsk() || a.ai.pending || strings.TrimSpace(a.ai.query) == "")
 				} else {
 					ui.Text(c, "Connect a model in AI Models to ask about these entries.").FontSize(13).TextColor(p.Muted).Grow(1).MinWidth(0)
 				}
-				primaryPillBtn(c, p, "Search locally", func() { a.submitQuestion(false) }).Disabled(a.ai.pending || strings.TrimSpace(a.ai.query) == "")
+				primaryButton(c, p, "Search locally", func() { a.submitQuestion(false) }).Disabled(a.ai.pending || strings.TrimSpace(a.ai.query) == "")
 			})
 		})
 		if a.ai.seed != "" {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 				softTag(c, p, "type", "D")
 				ui.Text(c, a.ai.seed).FontSize(14).TextColor(p.Ink).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-				quietPillBtn(c, p, nil, "Remove context", func() { a.ai.seed = ""; a.clearAnalysis() }).Disabled(a.ai.pending)
+				quietButton(c, p, nil, "Remove context", func() { a.ai.seed = ""; a.clearAnalysis() }).Disabled(a.ai.pending)
 			})
 			a.dependencySummary(c, p)
 		}
@@ -100,7 +100,7 @@ func (a *application) viewAssistant(c *ui.Context, p nmemColors) {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 			ui.Text(c, a.ai.question).FontSize(18).FontWeight(500).TextColor(p.Ink).Grow(1).MinWidth(0)
 			if !a.ai.pending {
-				quietPillBtn(c, p, nil, "Clear", func() { a.ai = assistantState{}; a.clearAnalysis() })
+				quietButton(c, p, nil, "Clear", func() { a.ai = assistantState{}; a.clearAnalysis() })
 			}
 		})
 		switch {
@@ -121,7 +121,7 @@ func (a *application) viewAssistant(c *ui.Context, p nmemColors) {
 						ui.Text(c, m.Title).FontSize(15).FontWeight(600).TextColor(p.Ink).SingleLine().Ellipsis("…")
 						ui.Text(c, firstSingleLine(m.Body, 200)).FontSize(14).TextColor(p.Muted).SingleLine().Ellipsis("…")
 					})
-					quietPillBtn(c, p, lucide.Link(), "Use as context", func() { a.ai.seed = m.ID; a.runClosureCheck(m.ID) })
+					quietButton(c, p, lucide.Link(), "Use as context", func() { a.ai.seed = m.ID; a.runClosureCheck(m.ID) })
 				})
 			}
 		}
@@ -157,7 +157,7 @@ func installedSkills(root string) ([]string, error) {
 	return names, nil
 }
 
-func (a *application) viewSkills(c *ui.Context, p nmemColors) {
+func (a *application) viewSkills(c *ui.Context, p deskColors) {
 	directory(c, p, pageSkills, func() {
 		ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, fmt.Sprintf("Installed on this device · %d", len(a.skillNames))).FontSize(14).TextColor(p.Muted)
@@ -181,7 +181,7 @@ func (a *application) viewSkills(c *ui.Context, p nmemColors) {
 				continue
 			}
 			count++
-			ui.Row(c.Key(name)).FillWidth().Padding(16, 20).Gap(14).Radius(16).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key(name)).FillWidth().Padding(16, 20).Gap(14).Radius(14).Background(p.Card).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
 				components.Icon(c, lucide.Puzzle()).Size(20, 20).TextColor(p.Muted)
 				ui.Column(c).MinWidth(0).Grow(1).Gap(5).Children(func() {
 					ui.Text(c, name).FontSize(15).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")
@@ -195,13 +195,13 @@ func (a *application) viewSkills(c *ui.Context, p nmemColors) {
 	})
 }
 
-func (a *application) viewIdentities(c *ui.Context, p nmemColors) {
+func (a *application) viewIdentities(c *ui.Context, p deskColors) {
 	readingPage(c, func() {
-		serifPageTitle(c, p, pageIdentities)
+		pageTitle(c, p, pageIdentities)
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
-			serifSectionTitle(c, p, "Agents")
+			sectionTitle(c, p, "Agents")
 			ui.Spacer(c)
-			quietPillBtn(c, p, lucide.Plug(), "Connections", func() { a.settingsTab = settingsConnectors; a.selectPage(pageSettings) })
+			quietButton(c, p, lucide.Plug(), "Connections", func() { a.settingsTab = settingsConnectors; a.selectPage(pageSettings) })
 		})
 		if len(a.status.Adapters) == 0 {
 			ui.Text(c, "No agent connectors available.").TextColor(p.Muted)
@@ -213,7 +213,7 @@ func (a *application) viewIdentities(c *ui.Context, p nmemColors) {
 					ui.Text(c, agent.DisplayName).FontSize(15).FontWeight(500).TextColor(p.Ink)
 					ui.Text(c, fmt.Sprintf("%d threads · %s", a.status.Stats.ThreadsBySource[agent.Name], agent.Format)).FontSize(13).TextColor(p.Muted)
 				})
-				quietPillBtn(c, p, lucide.MessagesSquare(), "Browse threads", func() {
+				quietButton(c, p, lucide.MessagesSquare(), "Browse threads", func() {
 					a.threadFilter, a.threadListSearch, a.threadPage = agent.Name, "", 0
 					a.selectPage(pageThreads)
 				})

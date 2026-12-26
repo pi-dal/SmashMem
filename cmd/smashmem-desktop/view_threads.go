@@ -11,10 +11,10 @@ import (
 	"github.com/pi-dal/smashmem/internal/store"
 )
 
-func (a *application) threadDirectory(c *ui.Context, p nmemColors) {
-	ui.Column(c).Fill().MinWidth(0).MinHeight(0).Padding(50, 32, 24, 32).AlignItems(ui.Center).Children(func() {
-		ui.Column(c).Fill().MaxWidth(860).MinHeight(0).Children(func() {
-			serifPageTitle(c, p, "Thread").Margin(0, 8, 36, 8)
+func (a *application) threadDirectory(c *ui.Context, p deskColors) {
+	ui.Column(c).Fill().MinWidth(0).MinHeight(0).Padding(46, 32, 18, 32).AlignItems(ui.Center).Children(func() {
+		ui.Column(c).Fill().MaxWidth(880).MinHeight(0).Children(func() {
+			pageTitle(c, p, "Threads").Margin(0, 0, 22, 0)
 			a.threadToolbar(c, p)
 			if a.threadLoading || a.errMsg != "" || len(a.threads) == 0 {
 				ui.Column(c).FillWidth().Padding(48, 8).AlignItems(ui.Center).Gap(14).Children(func() {
@@ -24,7 +24,7 @@ func (a *application) threadDirectory(c *ui.Context, p nmemColors) {
 					case a.errMsg != "": // The workspace shows the error and reload action.
 					case a.threadFilter != "" || a.threadListSearch != "":
 						ui.Text(c, "No matching threads").FontSize(15).TextColor(p.Ink)
-						quietPillBtn(c, p, nil, "Clear filters", func() { a.threadFilter, a.threadListSearch = "", ""; a.showThreadPage(0) })
+						quietButton(c, p, nil, "Clear filters", func() { a.threadFilter, a.threadListSearch = "", ""; a.showThreadPage(0) })
 					default:
 						ui.Text(c, "Import sessions from pi, Codex, Claude Code or Antigravity to see them here.").FontSize(14).TextColor(p.Muted)
 					}
@@ -32,7 +32,7 @@ func (a *application) threadDirectory(c *ui.Context, p nmemColors) {
 				return
 			}
 			components.ScrollView(c.Key(a.threadPage), components.ScrollViewOptions{}).Grow(1).FillWidth().MinHeight(0).Children(func() {
-				ui.Column(c).FillWidth().Gap(16).Children(func() {
+				ui.Column(c).FillWidth().Gap(8).Children(func() {
 					for _, thread := range a.threads {
 						a.threadRow(c, p, thread)
 					}
@@ -43,13 +43,13 @@ func (a *application) threadDirectory(c *ui.Context, p nmemColors) {
 	})
 }
 
-func (a *application) threadToolbar(c *ui.Context, p nmemColors) {
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Margin(0, 0, 24, 0).Children(func() {
+func (a *application) threadToolbar(c *ui.Context, p deskColors) {
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Margin(0, 0, 20, 0).Children(func() {
 		label := a.threadFilter
 		if label == "" {
 			label = "All"
 		}
-		filter := ui.Row(c.Key("thread-source")).Padding(8).Gap(6).AlignItems(ui.Center).Focusable().Cursor(ui.CursorPointer).Children(func() {
+		filter := ui.Row(c.Key("thread-source")).Padding(7, 12).Radius(16).Background(p.PillSelected).Gap(6).AlignItems(ui.Center).Focusable().Cursor(ui.CursorPointer).Children(func() {
 			ui.Text(c, label).FontSize(14).FontWeight(500).TextColor(p.Ink)
 			components.Icon(c, lucide.ChevronDown()).Size(12, 12).TextColor(p.Muted)
 		})
@@ -61,35 +61,23 @@ func (a *application) threadToolbar(c *ui.Context, p nmemColors) {
 				}
 			}
 		})
-		components.TextBox(c, &a.threadListSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).Label("Search threads").Placeholder("Search threads…").Width(200).Height(32).Radius(16).FontSize(14).OnChange(func() { a.showThreadPage(0) })
+		components.TextBox(c, &a.threadListSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).Label("Search threads").Placeholder("Search threads…").Width(260).Height(32).Radius(16).FontSize(14).OnChange(func() { a.showThreadPage(0) })
 		ui.Spacer(c)
 		if a.busy {
 			ui.Text(c, "Syncing…").TextColor(p.Muted).FontSize(13)
 		}
-		ui.Row(c.Key("import-threads")).Height(32).Padding(0, 12).Gap(6).AlignItems(ui.Center).Radius(8).Background(p.ActionPrimaryBG).Cursor(ui.CursorPointer).Focusable().Disabled(a.busy).OnClick(func() { a.runImport("all") }).Children(func() {
-			components.Icon(c, lucide.Import()).Size(15, 15).TextColor(p.ActionPrimaryFG)
-			ui.Text(c, "Import").FontSize(14).FontWeight(500).TextColor(p.ActionPrimaryFG)
-		})
+		primaryButton(c.Key("import-threads"), p, "Import", func() { a.runImport("all") }).Disabled(a.busy)
 	})
 }
 
-func (a *application) threadRow(c *ui.Context, p nmemColors, t store.Thread) {
-	row := ui.Row(c.Key("th-"+t.ThreadID)).FillWidth().Height(82).Shrink(0).AlignItems(ui.Center).Padding(0, 16).Gap(10).Radius(16).Background(p.Card).Border(1, p.Border).Cursor(ui.CursorPointer).Focusable().OnClick(func() { a.navigate(location{page: pageThreads, thread: &t}) })
+func (a *application) threadRow(c *ui.Context, p deskColors, t store.Thread) {
+	row := ui.Row(c.Key("th-"+t.ThreadID)).FillWidth().Height(74).Shrink(0).AlignItems(ui.Center).Padding(0, 16).Gap(14).Radius(14).Background(p.Card).Border(1, p.Border).Cursor(ui.CursorPointer).Focusable().OnClick(func() { a.navigate(location{page: pageThreads, thread: &t}) })
 	if row.Hovered() || row.FocusVisible() {
 		row.Background(p.CardHover).Border(1, p.BorderStrong)
 	}
 	row.Children(func() {
-		ui.Row(c).Size(40, 40).Shrink(0).Radius(20).Background(p.PillSelected).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-			color := p.LayerE
-			switch t.SourceKind {
-			case "claude":
-				color = p.Warn
-			case "codex":
-				color = p.LayerD
-			case "agy":
-				color = p.LayerOV
-			}
-			components.Icon(c, connectorIcon(t.SourceKind)).Size(24, 24).TextColor(color)
+		ui.Row(c).Size(38, 38).Shrink(0).Radius(10).Background(p.PillSelected).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+			components.Icon(c, connectorIcon(t.SourceKind)).Size(21, 21).TextColor(p.Ink)
 		})
 		ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
 			ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
@@ -123,7 +111,7 @@ func (a *application) threadRow(c *ui.Context, p nmemColors, t store.Thread) {
 	})
 }
 
-func (a *application) threadPager(c *ui.Context, p nmemColors) {
+func (a *application) threadPager(c *ui.Context, p deskColors) {
 	pages := (a.threadTotal + threadPageSize - 1) / threadPageSize
 	current := a.threadPage + 1
 	ui.Row(c).FillWidth().Margin(40, 0, 0, 0).AlignItems(ui.Center).Gap(6).Children(func() {

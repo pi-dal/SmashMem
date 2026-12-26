@@ -52,22 +52,22 @@ func (a *application) refreshMemories() {
 	}()
 }
 
-func (a *application) viewMemories(c *ui.Context, p nmemColors) {
+func (a *application) viewMemories(c *ui.Context, p deskColors) {
 	if a.selectedMemory != nil {
 		a.memoryReader(c, p)
 		return
 	}
 	directory(c, p, "Memories", func() {
-		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).Gap(2).Children(func() {
 				for _, t := range []struct{ key, label string }{{"", "All"}, {"decision", "Decision"}, {"fact", "Fact"}, {"procedure", "Procedure"}, {"insight", "Insight"}} {
 					pillTab(c, p, t.label, a.memTypeFilter == t.key, func() { a.memTypeFilter = t.key; a.refreshMemories() })
 				}
 			})
 			ui.Spacer(c)
-			components.TextBox(c, &a.memSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).Label("Search memories").Placeholder("Search memories…").Height(32).Width(190).Radius(16).OnChange(a.refreshMemories)
+			components.TextBox(c, &a.memSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).Label("Search memories").Placeholder("Search memories…").Height(32).Width(172).Radius(16).OnChange(a.refreshMemories)
 			components.IconButton(c, lucide.RefreshCw(), "Refresh memories", components.IconButtonPlain).OnClick(a.refreshMemories)
-			primaryPillBtn(c, p, "New Memory", func() { a.memComposer = true })
+			primaryButton(c, p, "New Memory", func() { a.memComposer = true })
 		})
 	}, func() {
 		if a.memoryLoading {
@@ -78,20 +78,20 @@ func (a *application) viewMemories(c *ui.Context, p nmemColors) {
 			if a.memTypeFilter != "" || a.memSearch != "" {
 				ui.Text(c, "No matching memories").FontSize(15).TextColor(p.Muted)
 				ui.Row(c).Children(func() {
-					quietPillBtn(c, p, nil, "Clear filters", func() { a.memSearch, a.memTypeFilter = "", ""; a.refreshMemories() })
+					quietButton(c, p, nil, "Clear filters", func() { a.memSearch, a.memTypeFilter = "", ""; a.refreshMemories() })
 				})
 			} else {
 				ui.Text(c, "Create your first memory or distill a conversation from Threads.").TextColor(p.Muted)
 			}
 		}
 		for _, m := range a.memories {
-			card := ui.Column(c.Key(m.ID)).FillWidth().Radius(16).Padding(16, 20).Gap(6).Background(p.Canvas).Border(1, p.Border).Focusable().Cursor(ui.CursorPointer).OnClick(func() { a.navigate(location{page: pageMemories, memory: &m}) })
+			card := ui.Column(c.Key(m.ID)).FillWidth().Radius(14).Padding(16, 20).Gap(6).Background(p.Card).Border(1, p.Border).Focusable().Cursor(ui.CursorPointer).OnClick(func() { a.navigate(location{page: pageMemories, memory: &m}) })
 			if card.Hovered() || card.FocusVisible() {
 				card.Background(p.CardHover)
 			}
 			card.Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, m.Title).FontSize(15).FontWeight(600).TextColor(p.Ink).SingleLine().Ellipsis("…").MinWidth(0)
+					ui.Text(c, m.Title).FontSize(17).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…").MinWidth(0)
 					if m.Importance > 0 {
 						components.Icon(c, lucide.Star()).Size(14, 14).TextColor(p.Tertiary)
 						ui.Text(c, fmt.Sprintf("%.2g", m.Importance)).FontSize(12).TextColor(p.Tertiary)
@@ -121,11 +121,11 @@ func (a *application) viewMemories(c *ui.Context, p nmemColors) {
 	}
 }
 
-func (a *application) composeMemory(c *ui.Context, p nmemColors) {
+func (a *application) composeMemory(c *ui.Context, p deskColors) {
 	c.OnWindowShortcut(0, ui.KeyEscape, func() { a.memComposer = false })
-	ui.Box(c.Key("compose")).Absolute().Top(0).Bottom(0).Left(0).Right(0).Background(ui.RGBA(0, 0, 0, .4)).AlignItems(ui.Center).Justify(ui.Center).OnClick(func() { a.memComposer = false }).Children(func() {
-		ui.Column(c).Width(650).Padding(26).Radius(20).Gap(16).Background(p.Canvas).Border(1, p.Border).OnClick(func() {}).Children(func() {
-			serifSectionTitle(c, p, "New Memory").FontSize(26)
+	ui.Box(c.Key("compose")).Absolute().Top(0).Bottom(0).Left(0).Right(0).Background(p.Scrim.Alpha(.45)).AlignItems(ui.Center).Justify(ui.Center).OnClick(func() { a.memComposer = false }).Children(func() {
+		floatingPanel(c, ui.Column(c).Width(640).Padding(24).Gap(16).OnClick(func() {}), func() {
+			sectionTitle(c, p, "New Memory").FontSize(26)
 			components.TextBox(c, &a.memTitleInput, components.TextBoxOptions{}).AutoFocus().Label("Title").Placeholder("Title").FillWidth()
 			ui.Row(c).Gap(4).Children(func() {
 				for _, kind := range []string{"decision", "fact", "procedure", "insight"} {
@@ -138,17 +138,17 @@ func (a *application) composeMemory(c *ui.Context, p nmemColors) {
 				ui.Text(c, a.errMsg).TextColor(p.Danger).MaxLines(2)
 			}
 			ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
-				quietPillBtn(c, p, nil, "Cancel", func() { a.memComposer = false })
-				primaryPillBtn(c, p, "Save Memory", a.addMemoryAction).Disabled(strings.TrimSpace(a.memBodyInput) == "")
+				quietButton(c, p, nil, "Cancel", func() { a.memComposer = false })
+				primaryButton(c, p, "Save Memory", a.addMemoryAction).Disabled(strings.TrimSpace(a.memBodyInput) == "")
 			})
 		})
 	})
 }
 
-func (a *application) memoryReader(c *ui.Context, p nmemColors) {
+func (a *application) memoryReader(c *ui.Context, p deskColors) {
 	readingPage(c, func() {
 		ui.Row(c).Children(func() {
-			quietPillBtn(c, p, lucide.ChevronLeft(), "All memories", func() { a.showDirectory(pageMemories) })
+			quietButton(c, p, lucide.ChevronLeft(), "All memories", func() { a.showDirectory(pageMemories) })
 		})
 		if a.memoryLoading {
 			ui.Text(c, "Verifying memory…").TextColor(p.Muted)
@@ -159,7 +159,7 @@ func (a *application) memoryReader(c *ui.Context, p nmemColors) {
 			return
 		}
 		if !m.Visible {
-			serifSectionTitle(c, p, "Memory withheld")
+			sectionTitle(c, p, "Memory withheld")
 			ui.Text(c, m.ID+" · "+m.WithheldWhy).FontSize(14).TextColor(p.Warn)
 			return
 		}
@@ -167,35 +167,35 @@ func (a *application) memoryReader(c *ui.Context, p nmemColors) {
 			softTag(c, p, "type", m.UnitType)
 			softTag(c, p, "ok", "Visible_T")
 		})
-		serifSectionTitle(c, p, m.Title).FontSize(32)
+		pageTitle(c, p, m.Title).FontSize(36)
 		ui.Text(c, m.ID).FontSize(12).TextColor(p.Tertiary).Selectable()
 
 		renderMarkdown(c, p, m.Body)
 
 		ui.Row(c).FillWidth().Wrap().Gap(8).Padding(4, 0, 0, 0).Children(func() {
-			primaryPillBtn(c, p, "Trace in Graph", func() {
+			primaryButton(c, p, "Trace in Graph", func() {
 				a.openGraphNode("D:" + m.Doc)
 				a.runAnalyzer("backtrace", "D:"+m.Doc)
 			})
-			quietPillBtn(c, p, lucide.ShieldCheck(), "Check dependencies", func() { a.runClosureCheck(m.ID) })
-			quietPillBtn(c, p, lucide.MessageCircle(), "Ask AI", func() {
+			quietButton(c, p, lucide.ShieldCheck(), "Check dependencies", func() { a.runClosureCheck(m.ID) })
+			quietButton(c, p, lucide.MessageCircle(), "Ask AI", func() {
 				if a.ai.pending {
 					return
 				}
 				a.ai = assistantState{seed: m.ID}
 				a.selectPage(pageAI)
 			}).Disabled(a.ai.pending)
-			quietPillBtn(c, p, lucide.Sparkles(), "Suggest links", func() {
+			quietButton(c, p, lucide.Sparkles(), "Suggest links", func() {
 				a.requestProposals("/api/v1/llm/suggest-links/" + url.PathEscape(m.Doc))
 			})
-			quietPillBtn(c, p, lucide.Link(), "Link", func() { a.memLinkOpen = !a.memLinkOpen })
+			quietButton(c, p, lucide.Link(), "Link", func() { a.memLinkOpen = !a.memLinkOpen })
 		})
 
 		a.dependencySummary(c, p)
 		if a.memLinkOpen {
 			ui.Row(c).FillWidth().Gap(6).Children(func() {
 				components.TextBox(c, &a.memLinkDst, components.TextBoxOptions{}).Placeholder("Target doc ID (requires)").Grow(1)
-				primaryPillBtn(c, p, "Add", func() {
+				quietButton(c, p, nil, "Add", func() {
 					dst := strings.TrimSpace(a.memLinkDst)
 					if dst == "" {
 						return
@@ -218,11 +218,11 @@ func (a *application) memoryReader(c *ui.Context, p nmemColors) {
 		ui.Column(c).FillWidth().Gap(8).Padding(14, 0, 0, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Children(func() {
 			ui.Text(c, fmt.Sprintf("Source anchors · M0 (%d)", len(m.Projections))).FontSize(12).FontWeight(500).TextColor(p.Muted)
 			for _, pid := range m.Projections {
-				ui.Row(c.Key(pid)).FillWidth().Gap(8).Padding(6, 10).Radius(8).Background(p.Card).Border(0.5, p.Border).
+				ui.Row(c.Key(pid)).FillWidth().Gap(8).Padding(6, 10).Radius(8).Background(p.Card).Border(1, p.Border).
 					AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-					ui.Text(c, pid).Font("SF Mono").FontSize(11.5).TextColor(p.Ink).Grow(1).MinWidth(0).Selectable()
+					ui.Text(c, pid).Font("JetBrains Mono").FontSize(12).TextColor(p.Ink).Grow(1).MinWidth(0).Selectable()
 					if source := m.ProjectionSources[pid]; source != "" {
-						quietPillBtn(c, p, lucide.BookOpen(), "Open source", func() { a.openGraphNode("M0:" + source) })
+						quietButton(c, p, lucide.BookOpen(), "Open source", func() { a.openGraphNode("M0:" + source) })
 					} else {
 						softTag(c, p, "neutral", "M0")
 					}

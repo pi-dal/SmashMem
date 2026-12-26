@@ -170,6 +170,19 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	}
 	visible := func(label string) bool { _, ok := tt.Find(label); return ok }
 	t.Run("home and context", func(t *testing.T) {
+		if visible("⌘") || visible("K") {
+			t.Error("search hint should be quiet until Command is held")
+		}
+		tt.HoldModifiers(ui.Cmd)
+		tt.Frame()
+		if !visible("⌘") || !visible("K") {
+			t.Error("missing search shortcut while holding Command")
+		}
+		tt.HoldModifiers(0)
+		tt.Frame()
+		if visible("K") {
+			t.Error("search hint stuck after release")
+		}
 		if !visible("Graph") || !visible("Write Guard") {
 			t.Error("missing direct graph or guard navigation")
 		}
@@ -178,6 +191,50 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			return
 		}
 		waitCondition(t, tt, func() bool { return a.wm.Content != "" })
+		// The automatic brief omits non-independent decisions. Do not
+		// synthesize them from the less restrictive timeline list.
+		if !tt.HasText("[decision] REPEATABLE READ Closure Snapshot") || tt.HasText("Layer M0 (Raw Sources)") || tt.HasText("[decision] SmashMem Three-Layer Extensible Graph") {
+			t.Error("home brief should show the independent decision, not repeat layer statistics or expand dependencies")
+		}
+		// A positioned image may paint over text even if Find locates it.
+		briefLabel := "Today"
+		if a.wm.DayKey != "" && a.wm.DayKey != time.Now().Format(time.DateOnly) {
+			briefLabel = "Latest focus"
+		}
+		for _, label := range []string{briefLabel, "Recent activity"} {
+			r, ok := tt.Find(label)
+			if !ok {
+				t.Errorf("missing %s", label)
+				continue
+			}
+			im := tt.Image()
+			bright, dark := 0, 0
+			for y := int(r.Y); y < int(r.Y+r.H); y++ {
+				for x := int(r.X); x < int(r.X+r.W); x++ {
+					pixel := im.RGBAAt(x, y)
+					if pixel.R > 220 && pixel.G > 220 && pixel.B > 220 {
+						bright++
+					}
+					if pixel.R < 110 && pixel.G < 110 && pixel.B < 110 {
+						dark++
+					}
+				}
+			}
+			if bright < 10 || dark < 10 {
+				t.Errorf("home text obscured: %s: %d light, %d dark pixels", label, bright, dark)
+			}
+		}
+		if !tt.HasText("[pi] Build SmashMem 3-Layer Graph") {
+			t.Error("recent session missing from short home brief")
+		}
+		saved := a.wm
+		a.wm = store.WorkingMemory{Content: "Keep my first line\n## Active Decisions & Memories\nCustom note", Source: "manual"}
+		tt.Frame()
+		if !tt.HasText("Keep my first line") {
+			t.Error("manual notes were treated as an automatic briefing")
+		}
+		a.wm = saved
+		tt.Frame()
 		if err := tt.Click("View details"); err != nil {
 			t.Fatal(err)
 		}
@@ -209,15 +266,21 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	tt.SetDark(true)
 	tt.Frame()
 
-	// Switch to Force Network view on Three-Layer Graph
-	a.graphMode = "force"
+	// Switch using the real controls, not the backing field.
+	click("Force")
+	if a.graphMode != graphForce {
+		t.Fatal("force layout unavailable")
+	}
 	tt.Frame()
 	tt.Advance(150 * time.Millisecond)
 	tt.Frame()
 	savePNG(t, captureDir, "02-graph-force-dark.png", tt)
 
 	// Trigger Backtrace analyzer
-	a.graphMode = "layered"
+	click("3-Layer")
+	if a.graphMode != graphLayered {
+		t.Fatal("layered layout unavailable")
+	}
 	a.runAnalyzer("backtrace", "D:mem-arch")
 	waitCondition(t, tt, func() bool { return a.analysisResult != nil && len(a.highlightNodes) >= 3 })
 	tt.Frame()
@@ -278,6 +341,8 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		savePNG(t, captureDir, pg.shot, tt)
 		if captureDir != "" {
 			tt.SetDark(false)
+			tt.Frame()
+			savePNG(t, captureDir, "light-"+pg.shot, tt)
 			tt.SetSize(1040, 680)
 			tt.Frame()
 			savePNG(t, captureDir, "narrow-"+pg.shot, tt)
@@ -748,7 +813,7 @@ func TestThreadDirectoryWithOlderRunningEngine(t *testing.T) {
 func TestThreadPagerLargeDirectory(t *testing.T) {
 	a := newApplication("")
 	a.threadTotal = 3709
-	tt := ui.NewTester(func(c *ui.Context) { a.threadPager(c, nmemPalette(true)) }, 716, 100)
+	tt := ui.NewTester(func(c *ui.Context) { a.threadPager(c, desktopPalette(true)) }, 716, 100)
 	tt.Frame()
 	for _, label := range []string{"8", "186", "Next"} {
 		if r, ok := tt.Find(label); !ok || r.X+r.W > 716 {

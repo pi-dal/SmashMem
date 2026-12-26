@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/AstraFoundry/design/packages/mygo/sunbeam"
 	"github.com/egoist/mygo/ui"
 	"github.com/oneo-me/onevra/source/components"
 	"github.com/oneo-me/onevra/source/components/graph"
@@ -11,17 +12,18 @@ import (
 	"github.com/pi-dal/smashmem/internal/store"
 )
 
-func (a *application) viewThreeLayerGraph(c *ui.Context, p nmemColors) {
+const (
+	graphLayered = iota
+	graphForce
+)
+
+func (a *application) viewThreeLayerGraph(c *ui.Context, p deskColors) {
 	ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Background(p.GraphCanvas).Children(func() {
-		// Left full-bleed serene Graph Stage (#121416 dark / #FBFCFB light, matching KnowledgeGraphNew)
+		// Canvas and inspector share the same semantic palette.
 		ui.Column(c).Grow(1).MinWidth(0).FillHeight().MinHeight(0).Background(p.GraphCanvas).Children(func() {
 			// Floating calm top pill toolbar
 			ui.Row(c).FillWidth().Wrap().Padding(20, 16, 10, 16).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(2).Padding(3).Radius(999).Shrink(0).
-					Background(p.Card).Border(0.5, p.Border).Children(func() {
-					pillTab(c, p, "3-Layer", a.graphMode == "layered", func() { a.graphMode = "layered" })
-					pillTab(c, p, "Force", a.graphMode == "force", func() { a.graphMode = "force" })
-				})
+				sunbeam.Segmented(c, &a.graphMode, "3-Layer", "Force").Label("Graph layout").Shrink(0)
 
 				ui.Row(c).AlignItems(ui.Center).Gap(5).Shrink(0).Children(func() {
 					a.graphLayerChip(c, p, "D", fmt.Sprintf("D %d", a.graphData.Counts["D"]), p.LayerD, a.showD, func() {
@@ -47,13 +49,13 @@ func (a *application) viewThreeLayerGraph(c *ui.Context, p nmemColors) {
 						components.TextBox(c, &a.graphSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
 							Placeholder("Filter...").Radius(999).OnSubmit(func() { a.refreshCurrentPage() })
 					})
-					quietPillBtn(c, p, lucide.Shield(), "Audit", func() { a.runAnalyzer("drift_audit", "") })
+					quietButton(c, p, lucide.Shield(), "Audit", func() { a.runAnalyzer("drift_audit", "") })
 				})
 			})
 
 			// Interactive Stage: Custom Bezier Three-Layer Painter OR Force Network
 			ui.Box(c).Grow(1).FillWidth().MinHeight(0).Padding(4, 16, 12, 16).Children(func() {
-				if a.graphMode == "force" {
+				if a.graphMode == graphForce {
 					a.renderForceGraph(c, p)
 				} else {
 					a.renderBezierThreeLayerCanvas(c, p)
@@ -66,7 +68,7 @@ func (a *application) viewThreeLayerGraph(c *ui.Context, p nmemColors) {
 					len(a.graphData.Nodes), len(a.graphData.Edges), len(a.graphData.EdgeTypes), len(a.graphData.Overlays))).
 					FontSize(12).TextColor(p.Tertiary)
 				if len(a.highlightNodes) > 0 {
-					quietPillBtn(c, p, nil, "Clear Backtrace", func() {
+					quietButton(c, p, nil, "Clear Backtrace", func() {
 						a.highlightNodes = map[string]bool{}
 						a.analysisResult = nil
 					})
@@ -75,7 +77,7 @@ func (a *application) viewThreeLayerGraph(c *ui.Context, p nmemColors) {
 		})
 
 		// Right Monochrome Provenance & Extensibility Inspector (340px)
-		ui.Column(c).Width(310).Shrink(0).FillHeight().MinHeight(0).Background(p.Canvas).BorderWidth(0, 0, 0, 0.5).BorderColor(p.Border).Children(func() {
+		ui.Column(c).Width(310).Shrink(0).FillHeight().MinHeight(0).Background(p.Card).BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
 			components.ScrollView(c, components.ScrollViewOptions{}).Fill().Children(func() {
 				a.renderGraphInspector(c, p)
 			})
@@ -83,7 +85,7 @@ func (a *application) viewThreeLayerGraph(c *ui.Context, p nmemColors) {
 	})
 }
 
-func (a *application) graphLayerChip(c *ui.Context, p nmemColors, key, label string, dotColor ui.Color, active bool, fn func()) {
+func (a *application) graphLayerChip(c *ui.Context, p deskColors, key, label string, dotColor ui.Color, active bool, fn func()) {
 	bg := p.Card.Alpha(0.5)
 	fg := p.Tertiary
 	border := p.Border
@@ -92,8 +94,8 @@ func (a *application) graphLayerChip(c *ui.Context, p nmemColors, key, label str
 		fg = p.Ink
 		border = p.BorderStrong
 	}
-	ui.Row(c.Key("chip-"+key)).AlignItems(ui.Center).Gap(5).Padding(5, 9).Radius(999).Shrink(0).
-		Background(bg).Border(0.5, border).Cursor(ui.CursorPointer).OnClick(fn).Children(func() {
+	ui.Row(c.Key("chip-"+key)).AlignItems(ui.Center).Gap(5).Padding(6, 8).Radius(999).Shrink(0).
+		Background(bg).Border(1, border).Cursor(ui.CursorPointer).OnClick(fn).Children(func() {
 		dot := dotColor
 		if !active {
 			dot = p.Tertiary.Alpha(0.4)
@@ -105,18 +107,18 @@ func (a *application) graphLayerChip(c *ui.Context, p nmemColors, key, label str
 
 // renderBezierThreeLayerCanvas paints the real 3-Layer + Overlays graph using MyGo's Painter
 // with smooth cubic Bezier cross-layer provenance edges and clickable hit-tested node pills.
-func (a *application) renderBezierThreeLayerCanvas(c *ui.Context, p nmemColors) {
+func (a *application) renderBezierThreeLayerCanvas(c *ui.Context, p deskColors) {
 	if len(a.graphData.Nodes) == 0 {
 		ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(10).Children(func() {
-			serifSectionTitle(c, p, "Three-Layer Graph")
+			sectionTitle(c, p, "Three-Layer Graph")
 			ui.Text(c, "Import sessions from pi, codex, claude code, or agy to populate M0, E, and D.").FontSize(13).TextColor(p.Muted)
-			primaryPillBtn(c, p, "Sync Agent Sessions", func() { a.runImport("all") })
+			primaryButton(c, p, "Sync Agent Sessions", func() { a.runImport("all") })
 		})
 		return
 	}
 
-	board := ui.Box(c.Key("smash-3l-canvas")).Fill().Clip().Radius(12).
-		Background(p.GraphCanvas).Border(0.5, p.Border).Cursor(ui.CursorPointer)
+	board := ui.Box(c.Key("smash-3l-canvas")).Fill().Clip().Radius(14).
+		Background(p.GraphCanvas).Border(1, p.Border).Cursor(ui.CursorPointer)
 
 	board.HandleInput(func(e ui.InputEvent) bool {
 		switch e.Kind {
@@ -149,7 +151,7 @@ func (a *application) hitTestCanvas(x, y float32) string {
 	return ""
 }
 
-func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmemColors) {
+func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p deskColors) {
 	type laneSpec struct {
 		key   string
 		title string
@@ -178,6 +180,12 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 		return
 	}
 
+	// A fine registration grid belongs to the diagram, never to the reader.
+	for y := r.Y + 12; y < r.Y+r.H; y += 24 {
+		for x := r.X + 12; x < r.X+r.W; x += 24 {
+			paint.Fill(ui.Rect{X: x, Y: y, W: 1.5, H: 1.5}, p.GraphDot, .75)
+		}
+	}
 	// Compute positions for every visible node in its swimlane
 	padX := float32(28)
 	padY := float32(18)
@@ -328,7 +336,7 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 
 			bg := p.GraphNodeBG
 			borderCol := p.BorderStrong
-			borderW := float32(0.8)
+			borderW := float32(1)
 			if hovered {
 				bg = p.CardHover
 			}
@@ -342,11 +350,11 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 			}
 			if selected {
 				borderCol = p.Ink
-				borderW = 1.5
+				borderW = 2
 			}
 			alpha := float32(1.0)
 			if hasFocus && !highlighted && !selected {
-				alpha = 0.42
+				alpha = 0.65
 			}
 
 			paint.Fill(rect, bg.Alpha(alpha), 10)
@@ -364,7 +372,7 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 				for i, line := range []string{n.Label, n.Subtitle} {
 					size, ink := float32(12.5), p.Ink
 					if i == 1 {
-						size, ink = 11, p.Muted
+						size, ink = 12, p.Muted
 					}
 					text := strings.Join(strings.Fields(line), " ")
 					runes := []rune(text)
@@ -383,7 +391,7 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p nmem
 	}
 }
 
-func (a *application) renderForceGraph(c *ui.Context, p nmemColors) {
+func (a *application) renderForceGraph(c *ui.Context, p deskColors) {
 	data := graph.Data{
 		Nodes: make([]graph.Node, 0, len(a.graphData.Nodes)),
 		Edges: make([]graph.Edge, 0, len(a.graphData.Edges)),
@@ -426,7 +434,7 @@ func (a *application) renderForceGraph(c *ui.Context, p nmemColors) {
 			Style:  graph.EdgeStyle{Color: edgeCol, Distance: 115, Width: 1.2, Opacity: 0.45},
 		})
 	}
-	ui.Column(c).Fill().Radius(12).Background(p.GraphCanvas).Border(0.5, p.Border).Children(func() {
+	ui.Column(c).Fill().Radius(12).Background(p.GraphCanvas).Border(1, p.Border).Children(func() {
 		graph.View(c, &a.forceState, data, graph.Options{
 			Label:     "SmashMem Three-Layer Force Graph",
 			EmptyText: "No graph nodes loaded",
@@ -448,7 +456,7 @@ func (a *application) renderForceGraph(c *ui.Context, p nmemColors) {
 	})
 }
 
-func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
+func (a *application) renderGraphInspector(c *ui.Context, p deskColors) {
 	ui.Column(c).FillWidth().Padding(22, 20).Gap(16).Children(func() {
 		var sel *store.GraphNode
 		for i := range a.graphData.Nodes {
@@ -470,7 +478,7 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 						softTag(c, p, "ok", "Visible_T")
 					}
 				})
-				serifSectionTitle(c, p, sel.Label)
+				sectionTitle(c, p, sel.Label)
 				ui.Text(c, sel.ID).FontSize(12).TextColor(p.Tertiary).Selectable()
 				ui.Text(c, sel.Subtitle).FontSize(12.5).TextColor(p.Muted)
 				if sel.Status == "withheld" {
@@ -478,7 +486,7 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 				}
 				if anchor, _ := sel.Properties["anchor"].(string); anchor != "" && sel.Layer == "D" && sel.Status == "visible" {
 					ui.Row(c).Children(func() {
-						quietPillBtn(c, p, lucide.BookOpen(), "Open memory", func() { a.navigate(location{page: pageMemories, memory: &store.Memory{Doc: sel.RawID, ID: anchor}}) })
+						quietButton(c, p, lucide.BookOpen(), "Open memory", func() { a.navigate(location{page: pageMemories, memory: &store.Memory{Doc: sel.RawID, ID: anchor}}) })
 					})
 				}
 				if pid, _ := sel.Properties["projection_id"].(string); pid != "" {
@@ -489,12 +497,12 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 				}
 				if source, _ := sel.Properties["source_id"].(string); source != "" && sel.Layer == "E" && sel.Status == "visible" {
 					ui.Row(c).Children(func() {
-						quietPillBtn(c, p, lucide.BookOpen(), "Open source", func() { a.openGraphNode("M0:" + source) })
+						quietButton(c, p, lucide.BookOpen(), "Open source", func() { a.openGraphNode("M0:" + source) })
 					})
 				}
 				if thread, _ := sel.Properties["thread_id"].(string); thread != "" && sel.Status == "visible" {
 					ui.Row(c).Children(func() {
-						quietPillBtn(c, p, lucide.MessagesSquare(), "Open conversation", func() {
+						quietButton(c, p, lucide.MessagesSquare(), "Open conversation", func() {
 							a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: thread, Title: sel.Label}})
 						})
 					})
@@ -502,11 +510,11 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 
 				ui.Row(c).FillWidth().Wrap().Gap(6).Padding(6, 0, 0, 0).Children(func() {
 					if sel.Layer == "D" {
-						primaryPillBtn(c, p, "Backtrace", func() { a.runAnalyzer("backtrace", sel.ID) })
-						quietPillBtn(c, p, nil, "Cl_T", func() { a.runClosureCheck(sel.RawID) })
+						primaryButton(c, p, "Backtrace", func() { a.runAnalyzer("backtrace", sel.ID) })
+						quietButton(c, p, nil, "Cl_T", func() { a.runClosureCheck(sel.RawID) })
 					}
 					if sel.Layer != "OVERLAY" {
-						quietPillBtn(c, p, nil, "Blast", func() { a.runAnalyzer("blast_radius", sel.ID) })
+						quietButton(c, p, nil, "Blast", func() { a.runAnalyzer("blast_radius", sel.ID) })
 					}
 				})
 			})
@@ -530,7 +538,7 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 						other = e.Source
 						dir = "←"
 					}
-					ui.Row(c.Key(e.ID)).FillWidth().Padding(7, 10).Radius(8).Background(p.Card).Border(0.5, p.Border).
+					ui.Row(c.Key(e.ID)).FillWidth().Padding(7, 10).Radius(8).Background(p.Card).Border(1, p.Border).
 						Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(6).Cursor(ui.CursorPointer).
 						OnClick(func() { a.inspectNode(other) }).Children(func() {
 						ui.Text(c, dir+" "+other).FontSize(12).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1)
@@ -539,12 +547,12 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 				}
 			})
 		} else {
-			serifSectionTitle(c, p, "Graph Inspector")
+			sectionTitle(c, p, "Graph Inspector")
 			ui.Text(c, "Click any node on the Three-Layer canvas to inspect its provenance chain from D through E down to M0.").FontSize(13).TextColor(p.Muted)
 		}
 
 		if a.analysisResult != nil {
-			nmemCard(c, p).Children(func() {
+			surface(c, p).Children(func() {
 				ui.Text(c, "Analyzer · "+a.analysisResult.Analyzer).FontSize(12).FontWeight(600).TextColor(p.Ok)
 				ui.Text(c, a.analysisResult.Summary).FontSize(12.5).TextColor(p.Ink).Selectable()
 			})
@@ -557,7 +565,7 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 			ui.Text(c, "Extend Graph").FontSize(12).FontWeight(500).TextColor(p.Muted)
 			ui.Row(c).FillWidth().Gap(6).Children(func() {
 				components.TextBox(c, &a.newEdgeName, components.TextBoxOptions{}).Placeholder("New edge type...").Grow(1)
-				quietPillBtn(c, p, nil, "Add", func() {
+				quietButton(c, p, nil, "Add", func() {
 					name := strings.TrimSpace(a.newEdgeName)
 					if name == "" {
 						return
@@ -571,7 +579,7 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 			})
 			ui.Row(c).FillWidth().Gap(6).Children(func() {
 				components.TextBox(c, &a.newOverlayName, components.TextBoxOptions{}).Placeholder("New overlay...").Grow(1)
-				quietPillBtn(c, p, nil, "Add", func() {
+				quietButton(c, p, nil, "Add", func() {
 					name := strings.TrimSpace(a.newOverlayName)
 					if name == "" {
 						return
