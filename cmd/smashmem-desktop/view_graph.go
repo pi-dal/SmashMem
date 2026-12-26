@@ -128,7 +128,7 @@ func (a *application) renderBezierThreeLayerCanvas(c *ui.Context, p nmemColors) 
 			}
 		case ui.InputPointerDown:
 			if hit := a.hitTestCanvas(e.X, e.Y); hit != "" {
-				a.selectedNodeID = hit
+				a.inspectNode(hit)
 				return true
 			}
 		}
@@ -439,7 +439,7 @@ func (a *application) renderForceGraph(c *ui.Context, p nmemColors) {
 				Background:    p.GraphCanvas,
 			},
 			Open: func(id string) {
-				a.selectedNodeID = id
+				a.inspectNode(id)
 				if strings.HasPrefix(id, "D:") {
 					a.runAnalyzer("backtrace", id)
 				}
@@ -463,7 +463,9 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
 					softTag(c, p, sel.Layer, sel.Layer+" · "+sel.SubKind)
 					if sel.Status == "withheld" {
-						softTag(c, p, "warn", sel.Reason)
+						softTag(c, p, "warn", "Withheld")
+					} else if sel.Layer == "OVERLAY" {
+						softTag(c, p, "neutral", "Overlay")
 					} else {
 						softTag(c, p, "ok", "Visible_T")
 					}
@@ -471,13 +473,41 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 				serifSectionTitle(c, p, sel.Label)
 				ui.Text(c, sel.ID).FontSize(12).TextColor(p.Tertiary).Selectable()
 				ui.Text(c, sel.Subtitle).FontSize(12.5).TextColor(p.Muted)
+				if sel.Status == "withheld" {
+					ui.Text(c, sel.Reason).FontSize(12).TextColor(p.Warn)
+				}
+				if anchor, _ := sel.Properties["anchor"].(string); anchor != "" && sel.Layer == "D" && sel.Status == "visible" {
+					ui.Row(c).Children(func() {
+						quietPillBtn(c, p, lucide.BookOpen(), "Open memory", func() { a.navigate(location{page: pageMemories, memory: &store.Memory{Doc: sel.RawID, ID: anchor}}) })
+					})
+				}
+				if pid, _ := sel.Properties["projection_id"].(string); pid != "" {
+					ui.Text(c, pid).FontSize(12).TextColor(p.Tertiary).Selectable()
+					if digest, _ := sel.Properties["digest"].(string); len(digest) >= 12 {
+						ui.Text(c, fmt.Sprintf("Bytes %v–%v · SHA-256 %s", sel.Properties["byte_start"], sel.Properties["byte_end"], digest[:12])).FontSize(12).TextColor(p.Muted).Selectable()
+					}
+				}
+				if source, _ := sel.Properties["source_id"].(string); source != "" && sel.Layer == "E" && sel.Status == "visible" {
+					ui.Row(c).Children(func() {
+						quietPillBtn(c, p, lucide.BookOpen(), "Open source", func() { a.openGraphNode("M0:" + source) })
+					})
+				}
+				if thread, _ := sel.Properties["thread_id"].(string); thread != "" && sel.Status == "visible" {
+					ui.Row(c).Children(func() {
+						quietPillBtn(c, p, lucide.MessagesSquare(), "Open conversation", func() {
+							a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: thread, Title: sel.Label}})
+						})
+					})
+				}
 
-				ui.Row(c).FillWidth().Gap(6).Padding(6, 0, 0, 0).Children(func() {
+				ui.Row(c).FillWidth().Wrap().Gap(6).Padding(6, 0, 0, 0).Children(func() {
 					if sel.Layer == "D" {
 						primaryPillBtn(c, p, "Backtrace", func() { a.runAnalyzer("backtrace", sel.ID) })
 						quietPillBtn(c, p, nil, "Cl_T", func() { a.runClosureCheck(sel.RawID) })
 					}
-					quietPillBtn(c, p, nil, "Blast", func() { a.runAnalyzer("blast_radius", sel.ID) })
+					if sel.Layer != "OVERLAY" {
+						quietPillBtn(c, p, nil, "Blast", func() { a.runAnalyzer("blast_radius", sel.ID) })
+					}
 				})
 			})
 
@@ -502,7 +532,7 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 					}
 					ui.Row(c.Key(e.ID)).FillWidth().Padding(7, 10).Radius(8).Background(p.Card).Border(0.5, p.Border).
 						Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(6).Cursor(ui.CursorPointer).
-						OnClick(func() { a.selectedNodeID = other }).Children(func() {
+						OnClick(func() { a.inspectNode(other) }).Children(func() {
 						ui.Text(c, dir+" "+other).FontSize(12).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1)
 						softTag(c, p, "type", e.Kind)
 					})
@@ -520,15 +550,7 @@ func (a *application) renderGraphInspector(c *ui.Context, p nmemColors) {
 			})
 		}
 
-		if a.closureResult != nil {
-			nmemCard(c, p).Children(func() {
-				ui.Text(c, fmt.Sprintf("Closure Cl_T · %d admitted / %d withheld",
-					len(a.closureResult.Closure.Nodes), len(a.closureResult.Withheld))).FontSize(12).FontWeight(600).TextColor(p.LayerD)
-				for _, w := range a.closureResult.Withheld {
-					ui.Text(c, "Withheld: "+w.Seed.String()).FontSize(12).TextColor(p.Warn)
-				}
-			})
-		}
+		a.dependencySummary(c, p)
 
 		// Quick Graph Extensibility controls
 		ui.Column(c).FillWidth().Gap(8).Padding(12, 0, 0, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Children(func() {

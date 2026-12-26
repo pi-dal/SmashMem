@@ -334,7 +334,12 @@ func runGraph(opts cliOpts, args []string) {
 	}
 	switch args[0] {
 	case "layers":
-		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/graph/layers", nil))
+		layers := flag.NewFlagSet("graph layers", flag.ExitOnError)
+		focus := layers.String("focus", "", "Prioritize a graph node ID")
+		q := layers.String("q", "", "Filter graph nodes")
+		_ = layers.Parse(args[1:])
+		query := url.Values{"focus": {*focus}, "q": {*q}}
+		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/graph/layers?"+query.Encode(), nil))
 	case "closure":
 		if len(args) < 2 {
 			fatalf("usage: smashmem graph closure <doc1> [doc2...]")

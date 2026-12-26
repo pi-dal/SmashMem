@@ -37,7 +37,7 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"POST", "/api/v1/import", "threads", "Trigger incremental import for pi, codex, claude, agy, or all"},
 		{"GET", "/api/v1/adapters", "threads", "List registered extensible SessionAdapters"},
 
-		{"GET", "/api/v1/graph/layers", "three-layer-graph", "Query unified Three-Layer Extensible Graph (M0 / E / D + Overlays)"},
+		{"GET", "/api/v1/graph/layers", "three-layer-graph", "Query M0 / E / D + overlays. Optional focus prioritizes a node ID, including E:<session>/<artifact>"},
 		{"POST", "/api/v1/graph/closure", "three-layer-graph", "Compute SMASH all-or-nothing closure Cl_T(S) and fail-closed withheld reasons"},
 		{"GET", "/api/v1/graph/overlays", "three-layer-graph", "List extensible Graph Overlays"},
 		{"POST", "/api/v1/graph/overlays", "three-layer-graph", "Create or toggle a Graph Overlay"},
@@ -57,7 +57,7 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"GET", "/api/v1/jobs", "llm", "List recent import and LLM background jobs"},
 		{"GET", "/api/v1/proposals", "llm", "List pending LLM distilled memories and link proposals"},
 		{"POST", "/api/v1/proposals/{id}/resolve", "llm", "Approve (admit to Layer D) or reject a proposal"},
-		{"POST", "/api/v1/llm/ask", "llm", "Send question and up to 8 recent visible memory excerpts to the configured model with include_recent=true"},
+		{"POST", "/api/v1/llm/ask", "llm", "Ask with a pinned anchor and include_dependencies=true (verified closure, max 32 KiB). Legacy include_recent=true admits only independent memories"},
 		{"POST", "/api/v1/llm/distill/{thread_id}", "llm", "Distill M0/E-anchored memory proposals from a thread"},
 		{"POST", "/api/v1/llm/suggest-links/{doc}", "llm", "Suggest typed SMASH links for a Layer-D memory"},
 		{"GET", "/api/v1/llm/magpie", "llm", "Auto-detect local Magpie gateway (~/.config/magpie/gateway.json) and list models"},

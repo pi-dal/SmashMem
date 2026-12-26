@@ -14,9 +14,9 @@ import (
 )
 
 type assistantState struct {
-	query, question, answer, failure string
-	pending, asked                   bool
-	matches                          []store.Memory
+	query, question, answer, failure, seed string
+	pending, asked                         bool
+	matches                                []store.Memory
 }
 
 func (a *application) submitQuestion(useModel bool) {
@@ -24,7 +24,18 @@ func (a *application) submitQuestion(useModel bool) {
 	if q == "" || a.ai.pending {
 		return
 	}
-	a.ai = assistantState{query: q, question: q, pending: true, asked: useModel}
+	seed := ""
+	if useModel {
+		if !a.canAsk() {
+			return
+		}
+		seed = a.ai.seed
+	} else {
+		a.clearAnalysis()
+	}
+	a.aiRequest++
+	request := a.aiRequest
+	a.ai = assistantState{query: q, question: q, pending: true, asked: useModel, seed: seed}
 	go func() {
 		var out struct {
 			Answer   string
@@ -32,13 +43,19 @@ func (a *application) submitQuestion(useModel bool) {
 		}
 		var err error
 		if useModel {
-			err = a.postJSON("/api/v1/llm/ask", map[string]any{"question": q, "include_recent": true}, &out)
+			err = a.postJSON("/api/v1/llm/ask", map[string]any{"question": q, "anchor": seed, "include_dependencies": true}, &out)
 		} else {
 			err = a.getJSON("/api/v1/memories?limit=16&q="+url.QueryEscape(q), &out)
 		}
 		a.post(func() {
+			if request != a.aiRequest {
+				return
+			}
 			a.ai.pending = false
 			if err != nil {
+				if useModel {
+					a.runClosureCheck(seed)
+				}
 				a.ai.failure = err.Error()
 				return
 			}
@@ -56,27 +73,41 @@ func (a *application) viewAssistant(c *ui.Context, p nmemColors) {
 		ui.Column(c).FillWidth().Padding(20).Gap(16).Radius(18).Border(1, p.Border).Background(p.Card).Children(func() {
 			components.TextBox(c, &a.ai.query, components.TextBoxOptions{LeadingIcon: lucide.Search()}).Label("Ask or search").Placeholder("Ask a question or search your memories…").FillWidth().Height(40).OnSubmit(func() { a.submitQuestion(false) })
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
-				if ready, _ := a.status.LLM["configured"].(bool); ready {
-					ui.Text(c, fmt.Sprintf("Send your question and up to 8 recent memory excerpts to %v.", a.status.LLM["provider"])).FontSize(13).TextColor(p.Muted).Grow(1).MinWidth(0)
-					quietPillBtn(c, p, lucide.Sparkles(), "Ask model", func() { a.submitQuestion(true) }).Disabled(a.ai.pending || strings.TrimSpace(a.ai.query) == "")
+				if a.ai.seed == "" {
+					ui.Text(c, "Find a memory locally, then choose one to check its dependencies.").FontSize(13).TextColor(p.Muted).Grow(1).MinWidth(0)
+				} else if a.closureResult != nil && len(a.closureResult.Withheld) > 0 {
+					ui.Text(c, "This context cannot be sent. Choose another memory.").FontSize(13).TextColor(p.Warn).Grow(1).MinWidth(0)
+				} else if ready, _ := a.status.LLM["configured"].(bool); ready {
+					ui.Text(c, fmt.Sprintf("Send your question and all verified entries below to %v.", a.status.LLM["provider"])).FontSize(13).TextColor(p.Muted).Grow(1).MinWidth(0)
+					quietPillBtn(c, p, lucide.Sparkles(), "Ask model", func() { a.submitQuestion(true) }).Disabled(!a.canAsk() || a.ai.pending || strings.TrimSpace(a.ai.query) == "")
 				} else {
-					ui.Text(c, "Local search is available. Connect a model in AI Models to ask questions.").FontSize(13).TextColor(p.Muted).Grow(1).MinWidth(0)
+					ui.Text(c, "Connect a model in AI Models to ask about these entries.").FontSize(13).TextColor(p.Muted).Grow(1).MinWidth(0)
 				}
 				primaryPillBtn(c, p, "Search locally", func() { a.submitQuestion(false) }).Disabled(a.ai.pending || strings.TrimSpace(a.ai.query) == "")
 			})
 		})
+		if a.ai.seed != "" {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+				softTag(c, p, "type", "D")
+				ui.Text(c, a.ai.seed).FontSize(14).TextColor(p.Ink).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				quietPillBtn(c, p, nil, "Remove context", func() { a.ai.seed = ""; a.clearAnalysis() }).Disabled(a.ai.pending)
+			})
+			a.dependencySummary(c, p)
+		}
 		if a.ai.question == "" {
 			return
 		}
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 			ui.Text(c, a.ai.question).FontSize(18).FontWeight(500).TextColor(p.Ink).Grow(1).MinWidth(0)
 			if !a.ai.pending {
-				quietPillBtn(c, p, nil, "Clear", func() { a.ai = assistantState{} })
+				quietPillBtn(c, p, nil, "Clear", func() { a.ai = assistantState{}; a.clearAnalysis() })
 			}
 		})
 		switch {
 		case a.ai.pending:
 			ui.Text(c, "Working…").TextColor(p.Muted)
+		case a.ai.failure != "" && a.ai.asked && a.closureResult != nil && len(a.closureResult.Withheld) > 0:
+			ui.Text(c, "The selected evidence is no longer available.").TextColor(p.Warn)
 		case a.ai.failure != "":
 			ui.Text(c, a.ai.failure).TextColor(p.Danger)
 		case a.ai.asked:
@@ -85,9 +116,12 @@ func (a *application) viewAssistant(c *ui.Context, p nmemColors) {
 			ui.Text(c, "No matching memories").TextColor(p.Muted)
 		default:
 			for _, m := range a.ai.matches {
-				ui.Column(c.Key(m.ID)).FillWidth().Padding(16, 20).Gap(6).Radius(16).Border(1, p.Border).Focusable().Cursor(ui.CursorPointer).OnClick(func() { a.navigate(location{page: pageMemories, memory: &m}) }).Children(func() {
-					ui.Text(c, m.Title).FontSize(15).FontWeight(600).TextColor(p.Ink).SingleLine().Ellipsis("…")
-					ui.Text(c, firstSingleLine(m.Body, 200)).FontSize(14).TextColor(p.Muted).SingleLine().Ellipsis("…")
+				ui.Row(c.Key(m.ID)).FillWidth().Padding(16, 20).Gap(12).AlignItems(ui.Center).Radius(16).Border(1, p.Border).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(6).Focusable().Cursor(ui.CursorPointer).OnClick(func() { a.navigate(location{page: pageMemories, memory: &m}) }).Children(func() {
+						ui.Text(c, m.Title).FontSize(15).FontWeight(600).TextColor(p.Ink).SingleLine().Ellipsis("…")
+						ui.Text(c, firstSingleLine(m.Body, 200)).FontSize(14).TextColor(p.Muted).SingleLine().Ellipsis("…")
+					})
+					quietPillBtn(c, p, lucide.Link(), "Use as context", func() { a.ai.seed = m.ID; a.runClosureCheck(m.ID) })
 				})
 			}
 		}

@@ -20,6 +20,8 @@ var knowledgeNav = []navSpec{
 	{pageThreads, lucide.MessagesSquare},
 	{pageArtifacts, lucide.FolderClosed},
 	{pageLibrary, lucide.PanelLeft},
+	{pageGraph, lucide.GitGraph},
+	{pageGuard, lucide.ShieldCheck},
 }
 var aiNav = []navSpec{
 	{pageAI, lucide.MessageCircle},
@@ -27,7 +29,7 @@ var aiNav = []navSpec{
 	{pageContext, lucide.BookOpen},
 	{pageIdentities, lucide.IdCard},
 }
-var systemNav = []string{pageGraph, pageGuard, pageAPI, pageSettings}
+var systemNav = []string{pageAPI, pageSettings}
 
 // view renders the standalone full window (used by headless tests and captures).
 func (a *application) view(c *ui.Context) {
@@ -109,12 +111,12 @@ func (a *application) sidebar(c *ui.Context) {
 		a.sidebarItem(c, p, navSpec{pageHome, lucide.House})
 
 		// Quiet "Knowledge" section header
-		ui.Text(c, "Knowledge").FontSize(12).TextColor(p.Tertiary).Padding(24, 10, 14, 10)
+		ui.Text(c, "Knowledge").FontSize(12).TextColor(p.Tertiary).Padding(14, 10, 8, 10)
 		for _, item := range knowledgeNav {
 			a.sidebarItem(c, p, item)
 		}
 
-		ui.Text(c, "AI").FontSize(12).TextColor(p.Tertiary).Padding(30, 10, 12, 10)
+		ui.Text(c, "AI").FontSize(12).TextColor(p.Tertiary).Padding(16, 10, 8, 10)
 		for _, item := range aiNav {
 			a.sidebarItem(c, p, item)
 		}
@@ -189,8 +191,18 @@ func (a *application) sidebarItem(c *ui.Context, p nmemColors, item navSpec) {
 			components.Icon(c, item.icon()).Size(18, 18).TextColor(iconCol)
 			ui.Text(c, item.page).FontSize(14).FontWeight(weight).TextColor(textCol)
 		})
-		if item.page == pageLibrary {
-			components.Icon(c, lucide.ChevronRight()).Size(14, 14).TextColor(p.Tertiary)
+		var layer string
+		var color ui.Color
+		switch item.page {
+		case pageMemories:
+			layer, color = "D", p.LayerD
+		case pageArtifacts:
+			layer, color = "E", p.LayerE
+		case pageLibrary:
+			layer, color = "M0", p.LayerM0
+		}
+		if layer != "" {
+			ui.Text(c, layer).FontSize(11).FontWeight(500).TextColor(color)
 		}
 
 	})

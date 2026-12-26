@@ -62,11 +62,11 @@ func (a *application) viewHome(c *ui.Context, p nmemColors) {
 				count int
 				page  string
 			}{
-				{"Memories", st.MemoriesD, pageMemories}, {"Threads", st.Threads, pageThreads}, {"Artifacts", st.HGArtifactsE, pageArtifacts}, {"Sources", st.SourcesM0, pageLibrary},
+				{"M0 · Sources", st.SourcesM0, pageLibrary}, {"E · Artifacts", st.HGArtifactsE, pageArtifacts}, {"D · Memories", st.MemoriesD, pageMemories}, {"Threads", st.Threads, pageThreads},
 			} {
 				ui.Column(c.Key(item.label)).Grow(1).MinWidth(0).Gap(6).Cursor(ui.CursorPointer).OnClick(func() { a.selectPage(item.page) }).Children(func() {
 					serifSectionTitle(c, p, fmt.Sprint(item.count)).FontSize(32)
-					ui.Text(c, item.label).FontSize(14).TextColor(p.Muted)
+					ui.Text(c, item.label).FontSize(13).TextColor(p.Muted)
 				})
 			}
 			ui.Column(c).Width(210).Gap(9).Padding(0, 0, 0, 20).BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
@@ -98,6 +98,12 @@ func (a *application) viewHome(c *ui.Context, p nmemColors) {
 				})
 				ui.Text(c, "Last 14 days · recent items").FontSize(12).TextColor(p.Tertiary)
 			})
+		})
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			components.Icon(c, lucide.GitGraph()).Size(18, 18).TextColor(p.LayerD)
+			ui.Text(c, fmt.Sprintf("%d projections  ·  %d hyperedges  ·  %d memory links", st.ProjectionsM0, st.HGHyperedgesE, st.LinksD)).FontSize(13).TextColor(p.Muted).Grow(1).MinWidth(0)
+			quietPillBtn(c, p, lucide.GitGraph(), "Explore graph", func() { a.selectPage(pageGraph) })
+			quietPillBtn(c, p, lucide.ShieldCheck(), "Check a write", func() { a.selectPage(pageGuard) })
 		})
 		if len(a.proposals) > 0 {
 			a.reviewProposals(c, p)

@@ -25,14 +25,14 @@ const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b785
 
 // Turn represents one normalized turn/step from any coding agent session.
 type Turn struct {
-	Step       int
-	Role       string // user | assistant | tool_call | tool_return | system
-	Kind       pgstore.HGKind
-	CallID     string
-	ToolName   string
-	Body       string
-	Timestamp  time.Time
-	Entities   []string
+	Step      int
+	Role      string // user | assistant | tool_call | tool_return | system
+	Kind      pgstore.HGKind
+	CallID    string
+	ToolName  string
+	Body      string
+	Timestamp time.Time
+	Entities  []string
 }
 
 // NormalizedSession is the canonical intermediate representation written into SMASH M0 + E + sm_threads.
@@ -307,15 +307,17 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 	} else if wd {
 		return fmt.Errorf("%s: %w", baseSourceID, store.ErrSourceWithdrawn)
 	}
-	if prevThread, _, err := m.store.GetThread(ctx, sess.SourceKind+":"+sess.ThreadID); err == nil && prevThread.SourceID != "" {
-		if wd, err := m.store.IsSourceWithdrawn(ctx, prevThread.SourceID); err == nil && wd {
-			return fmt.Errorf("%s: %w", prevThread.SourceID, store.ErrSourceWithdrawn)
-		}
+	previous, err := m.store.ThreadSourceID(ctx, sess.SourceKind+":"+sess.ThreadID)
+	if err != nil {
+		return err
 	}
-
 	sourceID := baseSourceID
-	// Version source_id by content hash when a previous non-withdrawn version already exists so earlier projections never drift.
-	if prevThread, _, err := m.store.GetThread(ctx, sess.SourceKind+":"+sess.ThreadID); err == nil && prevThread.SourceID != "" {
+	if previous != "" {
+		if wd, err := m.store.IsSourceWithdrawn(ctx, previous); err != nil {
+			return err
+		} else if wd {
+			return fmt.Errorf("%s: %w", previous, store.ErrSourceWithdrawn)
+		}
 		sourceID = baseSourceID + "-" + revSuffix
 	}
 	sessionID := "sess-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID) + "-" + revSuffix

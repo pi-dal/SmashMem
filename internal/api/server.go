@@ -477,12 +477,11 @@ func (s *Server) handleListThreads(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	t, arts, err := s.store.GetThread(r.Context(), id)
+	t, arts, steps, err := s.store.ThreadDetail(r.Context(), id)
 	if err != nil {
 		writeErr(w, 404, err)
 		return
 	}
-	_, steps, _ := s.store.GetThreadSteps(r.Context(), id)
 	writeJSON(w, 200, map[string]any{"thread": t, "artifacts": arts, "steps": steps})
 }
 
@@ -510,6 +509,7 @@ func (s *Server) handleThreeLayerGraph(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	opt := store.DefaultGraphOptions()
 	opt.Query = q.Get("q")
+	opt.Focus = q.Get("focus")
 	opt.LimitPerLayer = queryInt(r, "limit", 40)
 	if v := q.Get("d"); v != "" {
 		opt.IncludeD = v != "0" && v != "false"
@@ -695,14 +695,20 @@ func (s *Server) handleResolveProposal(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Question      string `json:"question"`
-		IncludeRecent bool   `json:"include_recent"`
+		Question            string `json:"question"`
+		IncludeRecent       bool   `json:"include_recent"`
+		Anchor              string `json:"anchor"`
+		IncludeDependencies bool   `json:"include_dependencies"`
 	}
-	if decodeJSON(r, &in) != nil || !in.IncludeRecent {
-		writeErr(w, 400, errors.New("a question and explicit include_recent consent are required"))
+	if decodeJSON(r, &in) != nil || in.IncludeRecent == in.IncludeDependencies || in.IncludeDependencies != (in.Anchor != "") {
+		writeErr(w, 400, errors.New("provide anchor and include_dependencies=true or explicitly opt into include_recent"))
 		return
 	}
-	answer, err := s.llm.Ask(r.Context(), in.Question)
+	var seeds []string
+	if in.IncludeDependencies {
+		seeds = []string{in.Anchor}
+	}
+	answer, err := s.llm.Ask(r.Context(), in.Question, seeds...)
 	if err != nil {
 		writeErr(w, 400, err)
 		return

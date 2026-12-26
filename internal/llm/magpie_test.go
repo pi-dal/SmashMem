@@ -174,6 +174,69 @@ func TestCorrectnessBug8ConcurrentConfigRaceAndBug2bWithdrawnPromptLeak(t *testi
 		t.Error("no visible memory in answer context")
 	}
 	mu.Unlock()
+	t.Run("selected dependency closure", func(t *testing.T) {
+		seed, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: "seed", Title: "Dependent title", Body: "Selected seed"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PG().PutSource(ctx, s.Scope(), "dep-s", []byte("evidence")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "dep-p", Source: "dep-s", Start: 0, End: 8, Body: "evidence"}); err != nil {
+			t.Fatal(err)
+		}
+		dep, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: "dep", Body: "Dependency body", ProjectionID: "dep-p"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seed, err = s.LinkMemories(ctx, seed.Doc, pgstore.Requires, dep.Doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Ask(ctx, "why?", seed.ID); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		last := capturedPrompts[len(capturedPrompts)-1]
+		n := len(capturedPrompts)
+		mu.Unlock()
+		if strings.Contains(last, "Ordinary visible memory") || !strings.Contains(last, "Dependency body") || !strings.Contains(last, seed.ID) {
+			t.Error("prompt must contain only the pinned seed and its closure")
+		}
+		if err := s.PG().WithdrawSource(ctx, s.Scope(), "dep-s"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Ask(ctx, "why?", seed.ID); err == nil {
+			t.Error("question bypassed withheld dependency")
+		}
+		if _, err := svc.SuggestLinks(ctx, seed.Doc); err == nil {
+			t.Error("link suggestion accepted withheld source dependencies")
+		}
+		mu.Lock()
+		if len(capturedPrompts) != n {
+			t.Error("contacted provider despite withheld dependency")
+		}
+		mu.Unlock()
+		if _, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: "safe", Body: "Independent candidate"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.SuggestLinks(ctx, mNormal.Doc); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.RefreshWorkingMemory(ctx, "2026-01-01"); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(capturedPrompts) < n+2 {
+			t.Error("independent candidates should remain available")
+		}
+		for _, prompt := range capturedPrompts[n:] {
+			if strings.Contains(prompt, "Dependent title") || strings.Contains(prompt, "Selected seed") {
+				t.Error("unverified dependent memory sent by automatic feature")
+			}
+		}
+	})
 	svc.UpdateConfig(config.LLMConfig{})
 	if _, err := svc.Ask(ctx, "offline"); err == nil {
 		t.Error("no provider should not produce an answer")

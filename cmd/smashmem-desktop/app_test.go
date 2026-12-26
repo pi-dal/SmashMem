@@ -170,6 +170,9 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	}
 	visible := func(label string) bool { _, ok := tt.Find(label); return ok }
 	t.Run("home and context", func(t *testing.T) {
+		if !visible("Graph") || !visible("Write Guard") {
+			t.Error("missing direct graph or guard navigation")
+		}
 		if a.page != pageHome {
 			t.Errorf("started on %q, expected Home", a.page)
 			return
@@ -230,6 +233,9 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		"Inspect model responses", "Test the sync cursor", "Index recent files", "Last saved conversation",
 	} {
 		id := fmt.Sprintf("fixture-%02d", i)
+		if err := s.PG().PutSource(ctx, s.Scope(), id, []byte(title)); err != nil {
+			t.Fatal(err)
+		}
 		if err := s.UpsertThread(ctx, store.Thread{
 			ThreadID: id, SourceKind: []string{"codex", "claude", "agy", "pi"}[i%4], SourceID: id, SessionID: id,
 			Title: title, Workspace: "/projects/Notes", UpdatedAt: time.Now().Truncate(time.Hour).Add(-time.Hour * time.Duration(i/2+1)),
@@ -290,6 +296,33 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 				}
 				waitCondition(t, tt, func() bool { return visible("Trace in Graph") && len(a.memHistory) > 0 })
 				savePNG(t, captureDir, "05b-detail.png", tt)
+				if !visible("Check dependencies") {
+					t.Error("memory reader lacks closure check")
+				} else {
+					click("Check dependencies")
+					waitCondition(t, tt, func() bool { return visible("1 verified entry") })
+					savePNG(t, captureDir, "memory-verified.png", tt)
+					if !visible("Open source") {
+						t.Error("memory projection cannot open M0")
+					} else {
+						click("Open source")
+						waitCondition(t, tt, func() bool { return visible("M0:src-pi-demo") })
+						a.goBack()
+						waitCondition(t, tt, func() bool { return visible("Trace in Graph") })
+					}
+					click("Trace in Graph")
+					waitCondition(t, tt, func() bool { return visible("D:mem-rr") })
+					if !visible("Open memory") {
+						t.Error("cannot return to the focused D revision")
+					} else {
+						savePNG(t, captureDir, "graph-memory.png", tt)
+						click("Open memory")
+						waitCondition(t, tt, func() bool { return visible("mem-rr@1#e1") && visible("Trace in Graph") })
+						a.goBack()
+					}
+					a.goBack()
+					waitCondition(t, tt, func() bool { return visible("Trace in Graph") })
+				}
 				a.goBack()
 				tt.Frame()
 				if visible("Trace in Graph") {
@@ -332,6 +365,27 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			click("Build SmashMem 3-Layer Graph")
 			waitCondition(t, tt, func() bool { return len(a.threadSteps) == 4 && visible("Distill") })
 			savePNG(t, captureDir, "06c-conversation-dark.png", tt)
+			click("Anchors")
+			if !visible("Trace step 1") {
+				t.Error("missing per-step graph navigation")
+			} else {
+				savePNG(t, captureDir, "anchors.png", tt)
+				click("Trace step 1")
+				waitCondition(t, tt, func() bool { return a.page == pageGraph && visible("E:sess-pi-demo/art-pi-1") })
+				savePNG(t, captureDir, "step-trace.png", tt)
+				if !visible("Open source") {
+					t.Error("missing jump to M0")
+				} else {
+					click("Open source")
+					waitCondition(t, tt, func() bool { return visible("M0:src-pi-demo") })
+					savePNG(t, captureDir, "source-trace.png", tt)
+				}
+				click("Open conversation")
+				waitCondition(t, tt, func() bool { return visible("Distill") })
+				a.goBack()
+				a.goBack()
+				tt.Frame()
+			}
 			click("All threads")
 			waitCondition(t, tt, func() bool { return visible("Next") && !visible("Distill") })
 			a.goForward()
@@ -405,10 +459,11 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		waitCondition(t, tt, func() bool { return visible("REPEATABLE READ Closure Snapshot") })
 		savePNG(t, captureDir, "11-ai-now.png", tt)
 		click("REPEATABLE READ Closure Snapshot")
+		waitCondition(t, tt, func() bool { return !a.memoryLoading })
 		click("All memories")
 		waitCondition(t, tt, func() bool { return visible("New Memory") })
 		a.goBack()
-		tt.Frame()
+		waitCondition(t, tt, func() bool { return !a.memoryLoading })
 		if !visible("Trace in Graph") {
 			t.Fatal("back did not restore reader")
 		}
@@ -447,6 +502,8 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		savePNG(t, captureDir, "library-agents.png", tt)
 		click("Workspace tools")
 		savePNG(t, captureDir, "menu.png", tt)
+		tt.Key(0, ui.KeyEscape)
+		tt.Frame()
 		click("Graph")
 		waitCondition(t, tt, func() bool { return visible("Audit") })
 	})
@@ -538,10 +595,85 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		if len(modelCalls) != 0 {
 			t.Error("local search contacted provider")
 		}
+		if !visible("Use as context") {
+			t.Error("AI is unable to select an explicit seed")
+			return
+		}
+		click("Use as context")
+		waitCondition(t, tt, func() bool { return visible("1 verified entry") })
+		savePNG(t, captureDir, "ask-preview.png", tt)
 		click("Ask model")
 		waitCondition(t, tt, func() bool { return !a.ai.pending })
 		if len(modelCalls) != 1 || a.ai.answer != "Example answer" {
 			t.Fatalf("answer: %+v", a.ai)
+		}
+		a.selectPage(pageMemories)
+		a.goBack()
+		waitCondition(t, tt, func() bool { return visible("1 verified entry") })
+		savePNG(t, captureDir, "ai-return.png", tt)
+		if visible("Example answer") || a.ai.answer != "" {
+			t.Error("reopened AI page retained a previous model response")
+		}
+	})
+	t.Run("reader rechecks on return", func(t *testing.T) {
+		m, err := s.GetMemory(ctx, "mem-arch", 0, "e1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.navigate(location{page: pageMemories, memory: &m})
+		waitCondition(t, tt, func() bool { return !a.memoryLoading })
+		click("Check dependencies")
+		waitCondition(t, tt, func() bool { return visible("2 verified entries") })
+		savePNG(t, captureDir, "dependencies.png", tt)
+		click("Ask AI")
+		waitCondition(t, tt, func() bool { return visible("2 verified entries") })
+		savePNG(t, captureDir, "ask-dependencies.png", tt)
+		if err := s.PG().WithdrawSource(ctx, s.Scope(), "src-pi-demo"); err != nil {
+			t.Fatal(err)
+		}
+		modelCalls := make(chan struct{}, 1)
+		model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			modelCalls <- struct{}{}
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"unexpected"}}]}`)
+		}))
+		defer model.Close()
+		llmSvc.UpdateConfig(config.LLMConfig{BaseURL: model.URL, Enabled: true, Provider: "example"})
+		defer llmSvc.UpdateConfig(cfg.LLM)
+		a.status.LLM = llmSvc.Status()
+		tt.Frame()
+		click("Ask or search")
+		tt.Type("Explain")
+		click("Ask model")
+		waitCondition(t, tt, func() bool { return !a.ai.pending && !a.closureChecking })
+		if len(modelCalls) != 0 || a.ai.failure == "" {
+			t.Error("withdrawal must block the send")
+		}
+		savePNG(t, captureDir, "ai-denied.png", tt)
+		if visible(m.Body) || a.canAsk() {
+			t.Error("rejected question retained preview")
+		}
+		a.goBack()
+		waitCondition(t, tt, func() bool { return !a.memoryLoading })
+		if visible(m.Title) || visible("Visible_T") || visible("2 verified entries") {
+			t.Error("cached reader leaked withdrawn content")
+		}
+		savePNG(t, captureDir, "withheld.png", tt)
+		a.goForward()
+		waitCondition(t, tt, func() bool { return visible("Context withheld") })
+		if visible(m.Body) || a.canAsk() {
+			t.Error("stale AI context survived withdrawal")
+		}
+		savePNG(t, captureDir, "blocked-ask.png", tt)
+		a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: "pi:demo-1", Title: "Build SmashMem 3-Layer Graph", Workspace: "/projects/SmashMem"}})
+		waitCondition(t, tt, func() bool { return !a.threadLoading })
+		savePNG(t, captureDir, "withdrawn-thread.png", tt)
+		if visible("Build SmashMem 3-Layer Graph") || visible("Distill") || visible("/projects/SmashMem") {
+			t.Error("withdrawn thread exposes cached title or actions")
+		}
+		a.selectPage(pageGraph)
+		tt.Frame()
+		if visible("Open memory") || visible("Open conversation") {
+			t.Error("stale graph actions available before verification")
 		}
 	})
 	// Verify API Inspector live Try-It execution

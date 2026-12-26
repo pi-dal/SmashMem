@@ -35,11 +35,11 @@ type OverlayNode struct {
 }
 
 type OverlayEdge struct {
-	ID        int64          `json:"id,omitempty"`
-	OverlayID string         `json:"overlay_id"`
-	SrcNodeID string         `json:"src_node_id"`
-	DstNodeID string         `json:"dst_node_id"`
-	Relation  string         `json:"relation"`
+	ID         int64          `json:"id,omitempty"`
+	OverlayID  string         `json:"overlay_id"`
+	SrcNodeID  string         `json:"src_node_id"`
+	DstNodeID  string         `json:"dst_node_id"`
+	Relation   string         `json:"relation"`
 	Properties map[string]any `json:"properties,omitempty"`
 }
 
@@ -312,24 +312,58 @@ func (backtraceAnalyzer) Run(ctx context.Context, s *Store, req AnalysisRequest)
 		return AnalysisResult{}, err
 	}
 	highlight := map[string]bool{"D:" + anchor.Doc: true}
-	delivery, delErr := s.pg.ReadDelivery(ctx, s.scope, []pgstore.Anchor{anchor}, pgstore.DefaultBudgets())
-	if delErr == nil {
-		for _, n := range delivery.Closure.Nodes {
-			highlight["D:"+n.Anchor.Doc] = true
+	delivery, err := s.ReadDelivery(ctx, []string{anchor.String()})
+	if err != nil {
+		return AnalysisResult{}, err
+	}
+	if len(delivery.Withheld) > 0 {
+		return AnalysisResult{}, ErrMemoryWithdrawn
+	}
+	for _, n := range delivery.Closure.Nodes {
+		highlight["D:"+n.Anchor.Doc] = true
+	}
+	hgRes, err := s.pg.BacktraceFromEntry(ctx, s.scope, anchor, 64*1024, pgstore.DefaultGateLimits())
+	if err != nil {
+		return AnalysisResult{}, err
+	}
+	projSet := map[string]bool{}
+	selected := map[string]map[string]bool{}
+	for _, r := range hgRes {
+		for _, a := range r.Selected {
+			if a.ProjectionID == "" {
+				continue
+			}
+			projSet[a.ProjectionID] = true
+			if selected[a.ProjectionID] == nil {
+				selected[a.ProjectionID] = map[string]bool{}
+			}
+			selected[a.ProjectionID][a.ID] = true
 		}
 	}
-	hgRes, hgErr := s.pg.BacktraceFromEntry(ctx, s.scope, anchor, 64*1024, pgstore.DefaultGateLimits())
-	projSet := map[string]bool{}
+	// The kernel returns projection and artifact IDs. Resolve both together
+	// so a repeated artifact ID cannot highlight a different session.
 	artCount := 0
-	if hgErr == nil {
-		for _, r := range hgRes {
-			for _, a := range r.Selected {
-				highlight["E:"+a.ID] = true
-				artCount++
-				if a.ProjectionID != "" {
-					projSet[a.ProjectionID] = true
-				}
+	if len(projSet) > 0 {
+		rows, err := s.db.Query(ctx, `SELECT a.session_id,a.artifact_id,a.projection_id,p.source_id
+			FROM pm_hg_artifacts a JOIN pm_projections p USING(scope,projection_id)
+			WHERE a.scope=$1 AND a.projection_id=ANY($2)`, s.scope, sortedKeys(projSet))
+		if err != nil {
+			return AnalysisResult{}, err
+		}
+		for rows.Next() {
+			var session, id, proj, source string
+			if err := rows.Scan(&session, &id, &proj, &source); err != nil {
+				rows.Close()
+				return AnalysisResult{}, err
 			}
+			if selected[proj][id] {
+				highlight[ExecutionNodeID(session, id)] = true
+				highlight["M0:"+source] = true
+				artCount++
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return AnalysisResult{}, err
 		}
 	}
 	// Also include direct M0 projections from pm_entry_manifest.
@@ -353,11 +387,11 @@ func (backtraceAnalyzer) Run(ctx context.Context, s *Store, req AnalysisRequest)
 		Summary:        fmt.Sprintf("Backtraced %s across %d closure nodes, %d E-layer artifacts, %d M0 projections", anchor.String(), len(delivery.Closure.Nodes), artCount, len(projSet)),
 		HighlightNodes: nodes,
 		Details: map[string]any{
-			"anchor":             anchor,
-			"closure_nodes":      len(delivery.Closure.Nodes),
-			"withheld_seeds":     delivery.Withheld,
-			"hypergraph_traces":  hgRes,
-			"projection_count":   len(projSet),
+			"anchor":            anchor,
+			"closure_nodes":     len(delivery.Closure.Nodes),
+			"withheld_seeds":    delivery.Withheld,
+			"hypergraph_traces": hgRes,
+			"projection_count":  len(projSet),
 		},
 	}, nil
 }
@@ -377,13 +411,22 @@ func (blastRadiusAnalyzer) Run(ctx context.Context, s *Store, req AnalysisReques
 	if idx := strings.IndexByte(cleanID, ':'); idx > 0 {
 		cleanID = cleanID[idx+1:]
 	}
+	// Execution IDs are session scoped. Resolve the precise projection.
+	execution := strings.HasPrefix(req.NodeID, "E:")
+	if execution {
+		session, artifact := executionKey(req.NodeID)
+		if err := s.db.QueryRow(ctx, `SELECT projection_id FROM pm_hg_artifacts
+			WHERE scope=$1 AND session_id=$2 AND artifact_id=$3`, s.scope, session, artifact).Scan(&cleanID); err != nil {
+			return AnalysisResult{}, err
+		}
+	}
 	// Find D entries citing this source_id or projection_id.
 	rows, err := s.db.Query(ctx, `
 		SELECT DISTINCT em.doc_id
 		FROM pm_entry_manifest em
 		JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
 		JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
-		WHERE em.scope=$1 AND (p.source_id=$2 OR p.projection_id=$2)`, s.scope, cleanID)
+		WHERE em.scope=$1 AND ((NOT $3 AND p.source_id=$2) OR p.projection_id=$2)`, s.scope, cleanID, execution)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
@@ -398,7 +441,7 @@ func (blastRadiusAnalyzer) Run(ctx context.Context, s *Store, req AnalysisReques
 		SELECT DISTINCT l.doc_id
 		FROM pm_links l
 		JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision
-		WHERE l.scope=$1 AND l.dst_doc_id=$2`, s.scope, cleanID)
+		WHERE l.scope=$1 AND l.dst_doc_id=$2 AND NOT $3`, s.scope, cleanID, execution)
 	if err == nil {
 		defer lrows.Close()
 		for lrows.Next() {

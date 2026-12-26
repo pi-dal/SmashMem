@@ -106,6 +106,7 @@ type application struct {
 	searchTab, searchError                                        string
 	searchLoading, memoryLoading                                  bool
 	searchRequest, memoryRequest, graphRequest, collectionRequest uint64
+	aiRequest                                                     uint64
 	timelineFilter, timelineQuery                                 string
 	homeMemories                                                  []store.Memory
 	homeThreads                                                   []store.Thread
@@ -132,22 +133,24 @@ type application struct {
 	proposals []store.Proposal
 
 	// Three-Layer Graph Workbench
-	graphData      store.ThreeLayerGraph
-	graphMode      string // "layered" | "force"
-	forceState     graph.State
-	showD          bool
-	showE          bool
-	showM0         bool
-	showOverlays   bool
-	graphSearch    string
-	selectedNodeID string
-	hoveredNodeID  string
-	hitBoxes       []canvasHitBox
-	highlightNodes map[string]bool
-	analysisResult *store.AnalysisResult
-	closureResult  *pgstore.Delivery
-	newEdgeName    string
-	newOverlayName string
+	graphData                       store.ThreeLayerGraph
+	graphMode                       string // "layered" | "force"
+	forceState                      graph.State
+	showD                           bool
+	showE                           bool
+	showM0                          bool
+	showOverlays                    bool
+	graphSearch                     string
+	selectedNodeID                  string
+	hoveredNodeID                   string
+	hitBoxes                        []canvasHitBox
+	highlightNodes                  map[string]bool
+	analysisResult                  *store.AnalysisResult
+	closureResult                   *pgstore.Delivery
+	closureRequest, analyzerRequest uint64
+	closureChecking                 bool
+	newEdgeName                     string
+	newOverlayName                  string
 
 	// Memories (Layer D)
 	memories       []store.Memory
@@ -170,6 +173,7 @@ type application struct {
 	threadTotal      int
 	threadCapped     bool
 	threadLoading    bool
+	threadVerified   bool
 	threadRequest    uint64
 	threadMsgSearch  string
 	threadShowTools  bool
@@ -349,6 +353,11 @@ func (a *application) moveTo(index int) {
 	if index < 0 || index >= len(a.history) {
 		return
 	}
+	// Never revive cached evidence or late model responses through history.
+	if a.page == pageAI {
+		a.aiRequest++
+		a.ai = assistantState{query: a.ai.query, seed: a.ai.seed}
+	}
 	a.historyIndex = index
 	dest := a.history[index]
 	a.page, a.selectedThread, a.selectedMemory = dest.page, dest.thread, dest.memory
@@ -358,6 +367,7 @@ func (a *application) moveTo(index int) {
 	a.memoryRequest++
 	a.collectionRequest++
 	a.graphRequest++
+	a.clearAnalysis()
 	a.collectionQuery = ""
 	a.searchOpen = false
 	a.threadRequest++
@@ -415,6 +425,10 @@ func (a *application) refreshAll() {
 
 func (a *application) refreshCurrentPage() {
 	switch a.page {
+	case pageAI:
+		if a.ai.seed != "" {
+			a.runClosureCheck(a.ai.seed)
+		}
 	case pageThreads:
 		a.refreshThreads()
 	case pageMemories:
@@ -601,11 +615,33 @@ func (a *application) requestProposals(path string) {
 	})
 }
 
+func (a *application) clearAnalysis() {
+	a.analyzerRequest++
+	a.closureRequest++
+	a.closureChecking = false
+	a.analysisResult = nil
+	a.closureResult = nil
+	a.highlightNodes = map[string]bool{}
+}
+
+func (a *application) inspectNode(id string) {
+	if a.selectedNodeID != id {
+		a.clearAnalysis()
+		a.noticeMsg = ""
+	}
+	a.selectedNodeID = id
+}
+
 func (a *application) runAnalyzer(name, nodeID string) {
+	a.analyzerRequest++
+	req := a.analyzerRequest
 	go func() {
 		var res store.AnalysisResult
 		err := a.postJSON("/api/v1/graph/analyzers/"+url.PathEscape(name)+"/run", store.AnalysisRequest{NodeID: nodeID}, &res)
 		a.post(func() {
+			if req != a.analyzerRequest {
+				return
+			}
 			if err != nil {
 				a.errMsg = err.Error()
 				return
@@ -622,16 +658,24 @@ func (a *application) runAnalyzer(name, nodeID string) {
 }
 
 func (a *application) runClosureCheck(doc string) {
+	a.closureRequest++
+	request := a.closureRequest
+	a.closureChecking = true
+	a.closureResult = nil
+	a.errMsg = ""
 	go func() {
 		var del pgstore.Delivery
 		err := a.postJSON("/api/v1/graph/closure", map[string]any{"docs": []string{doc}}, &del)
 		a.post(func() {
+			if request != a.closureRequest {
+				return
+			}
+			a.closureChecking = false
 			if err != nil {
 				a.errMsg = err.Error()
 				return
 			}
 			a.closureResult = &del
-			a.noticeMsg = fmt.Sprintf("Cl_T(%s): %d admitted, %d withheld", doc, len(del.Closure.Nodes), len(del.Withheld))
 		})
 	}()
 }
@@ -684,6 +728,8 @@ func (a *application) refreshThreads() {
 	a.threadRequest++
 	request := a.threadRequest
 	a.threadLoading = true
+	a.threadVerified = false
+	a.threadSteps, a.threadArtifacts = nil, nil
 	a.errMsg = ""
 	detail := a.selectedThread
 	offset := a.threadPage * threadPageSize
@@ -717,10 +763,15 @@ func (a *application) refreshThreads() {
 			}
 			a.threadLoading = false
 			if err != nil {
+				if detail != nil && strings.HasPrefix(err.Error(), "HTTP 404:") {
+					a.errMsg = "Conversation unavailable. The source may have been withdrawn."
+					return
+				}
 				a.errMsg = err.Error()
 				return
 			}
 			if detail != nil {
+				a.threadVerified = true
 				a.selectedThread = &out.Thread
 				a.threadArtifacts, a.threadSteps = out.Artifacts, out.Steps
 				return

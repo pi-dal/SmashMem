@@ -182,7 +182,9 @@ func (s *Server) toolSchemas() []map[string]any {
 	}
 	str := func(d string) map[string]any { return map[string]any{"type": "string", "description": d} }
 	num := func(d string) map[string]any { return map[string]any{"type": "integer", "description": d} }
-	arr := func(d string) map[string]any { return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": d} }
+	arr := func(d string) map[string]any {
+		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": d}
+	}
 	bl := func(d string) map[string]any { return map[string]any{"type": "boolean", "description": d} }
 
 	return []map[string]any{
@@ -209,7 +211,7 @@ func (s *Server) toolSchemas() []map[string]any {
 		t("read_working_memory", "Read today's (or specified day's) Working Memory briefing.", map[string]any{"day_key": str("YYYY-MM-DD")}),
 		t("update_working_memory", "Write or refresh Working Memory briefing.", map[string]any{"day_key": str("YYYY-MM-DD"), "content": str("Markdown content; omit with refresh=true to synthesize"), "refresh": bl("Synthesize via Hybrid LLM / deterministic brief")}),
 		t("graph_three_layer", "Query SmashMem's unified Three-Layer Extensible Graph (M0 / E / D + active Overlays).", map[string]any{
-			"query": str("Optional filter"), "include_d": bl("Include Layer D"), "include_e": bl("Include Layer E"), "include_m0": bl("Include Layer M0"), "limit_per_layer": num("Node cap per layer"),
+			"focus": str("Prioritize a node ID, e.g. D:mem-1"), "query": str("Optional filter"), "include_d": bl("Include Layer D"), "include_e": bl("Include Layer E"), "include_m0": bl("Include Layer M0"), "limit_per_layer": num("Node cap per layer"),
 		}),
 		t("graph_closure", "Compute SMASH all-or-nothing dependency closure Cl_T(S) and fail-closed withheld reasons.", map[string]any{
 			"docs": arr("Seed memory doc IDs or anchors"),
@@ -338,6 +340,7 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 		opt := store.DefaultGraphOptions()
 		var a struct {
 			Query         string `json:"query"`
+			Focus         string `json:"focus"`
 			IncludeD      *bool  `json:"include_d"`
 			IncludeE      *bool  `json:"include_e"`
 			IncludeM0     *bool  `json:"include_m0"`
@@ -345,6 +348,7 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 		}
 		_ = json.Unmarshal(raw, &a)
 		opt.Query = a.Query
+		opt.Focus = a.Focus
 		if a.IncludeD != nil {
 			opt.IncludeD = *a.IncludeD
 		}

@@ -15,12 +15,26 @@ import (
 	"github.com/pi-dal/smashmem/internal/api"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/llm"
+	"github.com/pi-dal/smashmem/internal/store"
 	"github.com/pi-dal/smashmem/internal/syncer"
 )
 
 func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 	if a.selectedThread == nil {
 		a.threadDirectory(c, p)
+		return
+	}
+	if !a.threadVerified {
+		readingPage(c, func() {
+			ui.Row(c).Children(func() {
+				quietPillBtn(c, p, lucide.ChevronLeft(), "All threads", func() { a.showDirectory(pageThreads) })
+			})
+			if a.threadLoading {
+				ui.Text(c, "Loading conversation…").TextColor(p.Muted)
+			} else {
+				serifSectionTitle(c, p, "Conversation unavailable")
+			}
+		})
 		return
 	}
 	ui.Column(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Center).Children(func() {
@@ -53,7 +67,9 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 							if toolCount > 0 {
 								softTag(c, p, "label", fmt.Sprintf("%d tools", toolCount))
 							}
-							softTag(c, p, "ok", "M0 anchored")
+							if len(a.threadSteps) > 0 && a.threadSteps[0].Digest != "" {
+								softTag(c, p, "ok", "M0 anchored")
+							}
 						})
 						serifSectionTitle(c, p, t.Title).SingleLine().Ellipsis("…")
 						ui.Text(c, t.Workspace).FontSize(12).TextColor(p.Tertiary).SingleLine().Ellipsis("…").Selectable()
@@ -99,9 +115,7 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 			components.ScrollView(c, components.ScrollViewOptions{}).Grow(1).FillWidth().MinHeight(0).Children(func() {
 				ui.Column(c).FillWidth().Padding(22, 34, 36, 34).Gap(16).Children(func() {
 					if len(a.threadSteps) == 0 {
-						if a.threadLoading {
-							ui.Text(c, "Loading conversation…").FontSize(13).TextColor(p.Muted)
-						} else if a.errMsg == "" {
+						if a.errMsg == "" {
 							ui.Text(c, "No messages in this thread.").FontSize(13).TextColor(p.Muted)
 						}
 						return
@@ -191,6 +205,15 @@ func (a *application) viewThreads(c *ui.Context, p nmemColors) {
 									}
 								})
 								renderMarkdown(c, p, st.Body)
+							})
+						}
+						if a.threadShowProv && st.ProjectionID != "" {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+								components.Icon(c, lucide.Link()).Size(14, 14).TextColor(p.LayerM0)
+								ui.Text(c, st.ProjectionID).FontSize(12).TextColor(p.Muted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Selectable()
+								quietPillBtn(c, p, lucide.GitGraph(), fmt.Sprintf("Trace step %d", st.Step), func() {
+									a.openGraphNode(store.ExecutionNodeID(t.SessionID, st.ID))
+								})
 							})
 						}
 					}

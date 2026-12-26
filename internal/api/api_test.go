@@ -67,6 +67,22 @@ func TestHTTPAPIAndDualMCPTransports(t *testing.T) {
 			t.Error("expected explicit consent check")
 		}
 	})
+	t.Run("graph focus beats recency", func(t *testing.T) {
+		for _, id := range []string{"older", "newer"} {
+			if _, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: id, Body: "Test " + id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r, err := http.Get(ts.URL + "/api/v1/graph/layers?limit=1&focus=D:older")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		var g store.ThreeLayerGraph
+		if err := json.NewDecoder(r.Body).Decode(&g); err != nil || len(g.Nodes) == 0 || g.Nodes[0].ID != "D:older" {
+			t.Errorf("missing selected older memory: %+v", g.Nodes)
+		}
+	})
 	// 1. OpenAPI 3.1 + /docs HTML explorer
 	resp, err := http.Get(ts.URL + "/openapi.json")
 	if err != nil || resp.StatusCode != 200 {
@@ -105,8 +121,8 @@ func TestHTTPAPIAndDualMCPTransports(t *testing.T) {
 		t.Fatalf("decode graph: %v", err)
 	}
 	gResp.Body.Close()
-	if g.Counts["D"] != 1 || g.Counts["M0"] != 1 {
-		t.Fatalf("expected D=1 M0=1 in graph, got %+v", g.Counts)
+	if g.Counts["D"] != 3 || g.Counts["M0"] != 3 {
+		t.Fatalf("expected D=3 M0=3 in graph, got %+v", g.Counts)
 	}
 
 	// 4. Refresh Working Memory (deterministic fallback offline)

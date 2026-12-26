@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -9,6 +11,82 @@ import (
 	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/pi-dal/smashmem/internal/store"
 )
+
+func TestExecutionVisibilityAndSearch(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"alpha", "zulu"} {
+		body := id + "-sensitive"
+		check(s.PG().PutSource(ctx, s.Scope(), id, []byte(body)))
+		check(s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "p-" + id, Source: id, Start: 0, End: len(body), Body: body}))
+		check(s.PG().PutArtifact(ctx, s.Scope(), id, pgstore.HGArtifact{ID: "step1", Kind: pgstore.HGMessage, Step: 1, Body: body, ProjectionID: "p-" + id}))
+		check(s.UpsertThread(ctx, store.Thread{ThreadID: id, SourceKind: "pi", SourceID: id, SessionID: id, Title: body}))
+	}
+	graph := func(q string, limit int) store.ThreeLayerGraph {
+		opt := store.DefaultGraphOptions()
+		opt.LimitPerLayer = limit
+		opt.Query = q
+		g, err := s.BuildThreeLayerGraph(ctx, opt)
+		check(err)
+		return g
+	}
+	if g := graph("", 10); g.Counts["E"] != 2 {
+		t.Errorf("same step ID in distinct sessions merged: %v", g.Counts)
+	}
+	if g := graph("alpha-sensitive", 1); g.Counts["E"] != 1 || g.Counts["M0"] != 1 {
+		t.Errorf("query must filter before limit: %v", g.Counts)
+	}
+	first, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: "first", Body: "first", ProjectionID: "p-alpha"})
+	check(err)
+	dep, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: "dep", Body: "dependency", ProjectionID: "p-zulu"})
+	check(err)
+	_, err = s.LinkMemories(ctx, first.Doc, pgstore.Requires, dep.Doc)
+	check(err)
+	_, err = s.AddMemory(ctx, store.AddMemoryInput{Doc: "other", Body: "new unrelated memory"})
+	check(err)
+	for _, focus := range []string{"M0:alpha", "E:alpha/step1"} {
+		opt := store.DefaultGraphOptions()
+		opt.Focus, opt.LimitPerLayer = focus, 1
+		g, err := s.BuildThreeLayerGraph(ctx, opt)
+		check(err)
+		if !slices.ContainsFunc(g.Nodes, func(n store.GraphNode) bool { return n.ID == "D:first" }) {
+			t.Errorf("%s lost citing memory at limit 1", focus)
+		}
+	}
+	impact, err := s.RunAnalyzer(ctx, "blast_radius", store.AnalysisRequest{NodeID: "E:alpha/step1"})
+	check(err)
+	if !slices.Contains(impact.HighlightNodes, "D:first") || slices.Contains(impact.HighlightNodes, "D:dep") {
+		t.Errorf("unexpected execution impact: %v", impact.HighlightNodes)
+	}
+	check(s.PG().WithdrawSource(ctx, s.Scope(), "zulu"))
+	if _, arts, err := s.GetThread(ctx, "zulu"); err == nil || len(arts) > 0 {
+		t.Error("withdrawn thread returned")
+	}
+	threads, total, err := s.ThreadPage(ctx, "", "zulu-sensitive", 10, 0)
+	check(err)
+	if total != 0 || len(threads) != 0 {
+		t.Error("withdrawn title remains searchable")
+	}
+	if _, arts, err := s.GetThread(ctx, "alpha"); err == nil && len(arts) > 0 {
+		t.Error("dependent artifact bypassed entry gate")
+	}
+	g := graph("", 10)
+	for _, n := range g.Nodes {
+		raw, _ := json.Marshal(n)
+		if strings.Contains(string(raw), "zulu-sensitive") || n.Layer == "E" && strings.Contains(string(raw), "alpha-sensitive") {
+			t.Errorf("graph leaked protected %s payload", n.Layer)
+		}
+	}
+	if g := graph("alpha-sensitive", 10); g.Counts["E"] != 0 {
+		t.Error("blocked artifact still searchable")
+	}
+}
 
 // Reproduces Bug #2 (withdrawn source leaks body & body-derived title in GetMemory/ListMemories/Graph),
 // Bug #4b (LinkMemories resurrects withdrawn memory),

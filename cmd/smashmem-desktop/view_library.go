@@ -41,7 +41,7 @@ func (a *application) openGraphNode(id string) {
 	a.graphSearch = ""
 	a.showD, a.showE, a.showM0 = true, true, true
 	a.searchOpen = false
-	a.selectedNodeID = id
+	a.inspectNode(id)
 	a.selectPage(pageGraph)
 }
 
@@ -68,9 +68,9 @@ func (a *application) refreshCollection() {
 }
 
 func (a *application) viewCollection(c *ui.Context, p nmemColors) {
-	kind, icon := "Imported sources", lucide.BookOpen()
+	kind, icon := "E · Execution artifacts", lucide.BookOpen()
 	if a.page == pageArtifacts {
-		kind, icon = "Execution artifacts", lucide.FileText()
+		icon = lucide.FileText()
 	}
 	directory(c, p, a.page, func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(14).Children(func() {
@@ -93,7 +93,7 @@ func (a *application) viewCollection(c *ui.Context, p nmemColors) {
 			return
 		}
 		if len(a.collection) == 0 {
-			ui.Text(c, "No matches in the latest 200 items.").TextColor(p.Muted)
+			ui.Text(c, "No matching records.").TextColor(p.Muted)
 		}
 		nodes := a.collection
 		grouped := a.page == pageLibrary && a.libraryByAgent
@@ -113,7 +113,11 @@ func (a *application) viewCollection(c *ui.Context, p nmemColors) {
 				})
 			}
 			ui.Row(c.Key(node.ID)).FillWidth().Padding(16, 20).Gap(14).Radius(16).Background(p.Card).Border(1, p.Border).AlignItems(ui.Center).Children(func() {
-				components.Icon(c, icon).Size(20, 20).TextColor(p.Muted)
+				if node.Status == "withheld" {
+					components.Icon(c, lucide.Shield()).Size(20, 20).TextColor(p.Warn)
+				} else {
+					components.Icon(c, icon).Size(20, 20).TextColor(p.Muted)
+				}
 				ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
 					ui.Text(c, node.Label).FontSize(15).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")
 					ui.Text(c, strings.TrimSpace(node.Subtitle)).FontSize(14).TextColor(p.Muted).SingleLine().Ellipsis("…")
@@ -128,13 +132,16 @@ func (a *application) viewCollection(c *ui.Context, p nmemColors) {
 
 func (a *application) refreshGraph() {
 	a.graphRequest++
+	a.graphData = store.ThreeLayerGraph{}
 	request := a.graphRequest
 	path := fmt.Sprintf("/api/v1/graph/layers?d=%s&e=%s&m0=%s&q=%s", bool01(a.showD), bool01(a.showE), bool01(a.showM0), url.QueryEscape(a.graphSearch))
 	if !a.showOverlays {
 		path += "&overlays=none"
 	}
+	focus := ""
 	if a.selectedNodeID != "" && a.graphSearch == "" {
-		path += "&limit=200"
+		focus = a.selectedNodeID
+		path += "&focus=" + url.QueryEscape(focus)
 	}
 	go func() {
 		var g store.ThreeLayerGraph
@@ -153,9 +160,14 @@ func (a *application) refreshGraph() {
 					return
 				}
 			}
-			a.selectedNodeID = ""
+			if focus != "" && focus == a.selectedNodeID && ((strings.HasPrefix(focus, "E:") && a.showE) || (strings.HasPrefix(focus, "D:") && a.showD) || (strings.HasPrefix(focus, "M0:") && a.showM0)) {
+				a.clearAnalysis()
+				a.errMsg = "Selected node unavailable. Check its source and engine version."
+				return
+			}
+			a.inspectNode("")
 			if len(g.Nodes) > 0 {
-				a.selectedNodeID = g.Nodes[0].ID
+				a.inspectNode(g.Nodes[0].ID)
 			}
 		})
 	}()

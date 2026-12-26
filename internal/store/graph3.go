@@ -4,18 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
+
+	"github.com/buildsense-ai/pledge-mem/pgstore"
 )
 
 // GraphNode is a unified node in SmashMem's Three-Layer Extensible Graph (M0 / E / D / OVERLAY).
 type GraphNode struct {
-	ID         string         `json:"id"`          // Prefixed: "D:<doc>", "E:<session>/<artifact>", "M0:<source>", "OV:<overlay>/<node>"
+	ID         string         `json:"id"` // Prefixed: "D:<doc>", "E:<session>/<artifact>", "M0:<source>", "OV:<overlay>/<node>"
 	RawID      string         `json:"raw_id"`
-	Layer      string         `json:"layer"`       // "D" | "E" | "M0" | "OVERLAY"
-	SubKind    string         `json:"sub_kind"`    // e.g. decision, tool_call, pi, entities
+	Layer      string         `json:"layer"`    // "D" | "E" | "M0" | "OVERLAY"
+	SubKind    string         `json:"sub_kind"` // e.g. decision, tool_call, pi, entities
 	Label      string         `json:"label"`
 	Subtitle   string         `json:"subtitle"`
-	Status     string         `json:"status"`      // "visible" | "withheld" | "active"
+	Status     string         `json:"status"` // "visible" | "withheld" | "active"
 	Reason     string         `json:"reason,omitempty"`
 	OverlayID  string         `json:"overlay_id,omitempty"`
 	Properties map[string]any `json:"properties,omitempty"`
@@ -34,13 +37,13 @@ type GraphEdge struct {
 
 // ThreeLayerGraph is the complete snapshot rendered by SmashMem Desktop, CLI, MCP, and HTTP API.
 type ThreeLayerGraph struct {
-	Scope      string        `json:"scope"`
-	Layers     []string      `json:"layers"`
-	Nodes      []GraphNode   `json:"nodes"`
-	Edges      []GraphEdge   `json:"edges"`
-	Counts     map[string]int `json:"counts"`
-	EdgeTypes  []EdgeTypeDef `json:"edge_types"`
-	Overlays   []OverlayDef  `json:"overlays"`
+	Scope     string         `json:"scope"`
+	Layers    []string       `json:"layers"`
+	Nodes     []GraphNode    `json:"nodes"`
+	Edges     []GraphEdge    `json:"edges"`
+	Counts    map[string]int `json:"counts"`
+	EdgeTypes []EdgeTypeDef  `json:"edge_types"`
+	Overlays  []OverlayDef   `json:"overlays"`
 }
 
 // GraphQueryOptions filters which layers, overlays, and node caps are included in the 3-layer graph snapshot.
@@ -51,6 +54,28 @@ type GraphQueryOptions struct {
 	IncludeOverlays []string // empty means all enabled overlays
 	LimitPerLayer   int
 	Query           string
+	Focus           string // Fully qualified node to prioritize in the bounded view.
+}
+
+// Artifact IDs are unique only inside a session.
+func ExecutionNodeID(session, artifact string) string {
+	return "E:" + url.PathEscape(session) + "/" + url.PathEscape(artifact)
+}
+
+func executionKey(id string) (string, string) {
+	if !strings.HasPrefix(id, "E:") {
+		return "", ""
+	}
+	session, artifact, ok := strings.Cut(id[2:], "/")
+	if !ok {
+		return "", ""
+	}
+	session, e1 := url.PathUnescape(session)
+	artifact, e2 := url.PathUnescape(artifact)
+	if e1 != nil || e2 != nil {
+		return "", ""
+	}
+	return session, artifact
 }
 
 // DefaultGraphOptions returns all three layers enabled with sensible node limits for interactive viewing.
@@ -131,8 +156,8 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 
 	qFilter := strings.ToLower(strings.TrimSpace(opt.Query))
 
+	focusSession, focusArt := executionKey(opt.Focus)
 	// 1. Layer D: Active head memories in pm_documents + pm_entries
-	dDocs := map[string]int{} // doc_id -> head_revision
 	if opt.IncludeD {
 		rows, err := s.db.Query(ctx, `
 			SELECT d.doc_id, d.head_revision, e.eid, e.body,
@@ -142,8 +167,17 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
 			LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
 			WHERE d.scope=$1 AND e.status='active'
-			ORDER BY COALESCE(mm.created_at, now()) DESC, d.doc_id DESC
-			LIMIT $2`, s.scope, opt.LimitPerLayer)
+				AND ($3='' OR strpos(lower(d.doc_id),$3)>0 OR
+					(pm_entry_reason($1,e.doc_id,e.revision,e.eid) IS NULL AND strpos(lower(concat_ws(' ',mm.title,e.body)),$3)>0))
+			ORDER BY ('D:'||d.doc_id=$4) DESC,
+				((d.doc_id,d.head_revision,e.eid) IN (
+				 SELECT em.doc_id,em.revision,em.eid FROM pm_entry_manifest em
+				 JOIN pm_projections p USING(scope,projection_id)
+				 WHERE em.scope=$1 AND ('M0:'||p.source_id=$4 OR em.projection_id IN (
+				   SELECT projection_id FROM pm_hg_artifacts WHERE scope=$1 AND session_id=$5 AND artifact_id=$6
+				 )))) DESC,
+				COALESCE(mm.created_at, now()) DESC, d.doc_id DESC
+			LIMIT $2`, s.scope, opt.LimitPerLayer, qFilter, opt.Focus, focusSession, focusArt)
 		if err != nil {
 			return res, err
 		}
@@ -166,10 +200,6 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				title = "[withheld: " + doc + "]"
 				body = ""
 			}
-			if qFilter != "" && !strings.Contains(strings.ToLower(title+" "+body+" "+doc), qFilter) {
-				continue
-			}
-			dDocs[doc] = rev
 			addNode(GraphNode{
 				ID:       "D:" + doc,
 				RawID:    doc,
@@ -180,6 +210,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				Status:   status,
 				Reason:   why,
 				Properties: map[string]any{
+					"anchor":   pgstore.Anchor{Doc: doc, Revision: rev, EID: eid}.String(),
 					"doc":      doc,
 					"revision": rev,
 					"eid":      eid,
@@ -190,79 +221,110 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 	}
 
 	// 2. Layer E: Session Execution Hypergraph artifacts (pm_hg_artifacts)
-	eProjToArt := map[string]string{} // projection_id -> E node ID
+	eProjToArt := map[string][]string{}
+	eAliases := map[string]string{}
 	if opt.IncludeE {
 		rows, err := s.db.Query(ctx, `
-			SELECT session_id, artifact_id, kind, step_idx, body, COALESCE(projection_id, '')
-			FROM pm_hg_artifacts
-			WHERE scope=$1
-			ORDER BY session_id DESC, step_idx DESC
-			LIMIT $2`, s.scope, opt.LimitPerLayer)
+			SELECT a.session_id,a.artifact_id,a.kind,a.step_idx,a.body,COALESCE(a.projection_id,''),
+				COALESCE(p.source_id,''),COALESCE(t.thread_id,''),count(*) OVER (PARTITION BY a.artifact_id),
+				COALESCE(p.byte_start,0),COALESCE(p.byte_end,0),COALESCE(encode(p.digest,'hex'),'')
+			FROM pm_hg_artifacts a
+			LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+			LEFT JOIN sm_threads t ON t.scope=a.scope AND t.session_id=a.session_id AND t.source_id=p.source_id
+			WHERE a.scope=$1 AND ($3='' OR strpos(lower(concat_ws(' ',a.artifact_id,a.body,a.session_id,a.kind)),$3)>0)
+			ORDER BY (a.session_id=$4 AND a.artifact_id=$5) DESC,
+				COALESCE('M0:'||p.source_id=$6,false) DESC,
+				(a.projection_id IN (SELECT em.projection_id FROM pm_entry_manifest em
+				 JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
+				 WHERE em.scope=$1 AND 'D:'||em.doc_id=$6)) DESC NULLS LAST,
+				t.updated_at DESC NULLS LAST,a.session_id DESC,a.step_idx DESC,a.artifact_id
+			LIMIT $2`, s.scope, opt.LimitPerLayer, qFilter, focusSession, focusArt, opt.Focus)
 		if err != nil {
 			return res, err
 		}
+		var nodes []GraphNode
+		var ids []string
 		for rows.Next() {
-			var sess, aid, kind, body, projID string
-			var step int
-			if err := rows.Scan(&sess, &aid, &kind, &step, &body, &projID); err != nil {
+			var sess, aid, kind, body, pid, source, thread string
+			var step, duplicates, start, end int
+			var digest string
+			if err := rows.Scan(&sess, &aid, &kind, &step, &body, &pid, &source, &thread, &duplicates, &start, &end, &digest); err != nil {
 				rows.Close()
 				return res, err
 			}
-			if qFilter != "" && !strings.Contains(strings.ToLower(aid+" "+body+" "+sess), qFilter) {
-				continue
+			id := ExecutionNodeID(sess, aid)
+			if duplicates == 1 {
+				eAliases["E:"+aid] = id
 			}
-			nid := "E:" + aid
-			if projID != "" {
-				eProjToArt[projID] = nid
-			}
-			addNode(GraphNode{
-				ID:       nid,
-				RawID:    aid,
-				Layer:    "E",
-				SubKind:  kind,
-				Label:    firstLine(body, 46),
-				Subtitle: fmt.Sprintf("step %d %s", step, kind),
-				Status:   "visible",
-				Properties: map[string]any{
-					"session_id":    sess,
-					"artifact_id":   aid,
-					"step":          step,
-					"projection_id": projID,
-				},
-			})
+			ids = append(ids, pid)
+			nodes = append(nodes, GraphNode{ID: id, RawID: aid, Layer: "E", SubKind: kind, Label: firstLine(body, 46), Subtitle: fmt.Sprintf("step %d · %s", step, kind), Status: "visible",
+				Properties: map[string]any{"session_id": sess, "artifact_id": aid, "step": step, "projection_id": pid, "source_id": source, "thread_id": thread, "byte_start": start, "byte_end": end, "digest": digest}})
 		}
-		rows.Close()
+		if err := rows.Err(); err != nil {
+			return res, err
+		}
+		allowed, err := s.admittedProjections(ctx, ids)
+		if err != nil {
+			return res, err
+		}
+		for i, n := range nodes {
+			if !allowed[ids[i]] {
+				if qFilter != "" {
+					continue
+				}
+				n.Label, n.Status, n.Reason = "[withheld]", "withheld", "Evidence unavailable or dependency withheld"
+				n.Properties = nil
+			}
+			eProjToArt[ids[i]] = append(eProjToArt[ids[i]], n.ID)
+			addNode(n)
+		}
+	}
+	// Resolve old overlay and extension references only when unambiguous.
+	resolveNode := func(layer, raw string) string {
+		if layer == "D" {
+			raw = stripAnchorRevision(raw)
+		}
+		id := layer + ":" + raw
+		if alias, ok := eAliases[id]; ok && !nodeSet[id] {
+			return alias
+		}
+		return id
 	}
 
 	// 3. Layer M0: Immutable Raw Sources (pm_sources + sm_threads enrichment)
 	if opt.IncludeM0 {
 		rows, err := s.db.Query(ctx, `
 			SELECT s.source_id, octet_length(s.body), s.withdrawn,
-				COALESCE(t.source_kind, 'source'), COALESCE(t.title, s.source_id), COALESCE(t.workspace, '')
+				COALESCE(t.source_kind, 'source'), COALESCE(t.title, s.source_id), COALESCE(t.workspace, ''), COALESCE(t.thread_id, '')
 			FROM pm_sources s
 			LEFT JOIN sm_threads t ON t.scope=s.scope AND t.source_id=s.source_id
 			WHERE s.scope=$1
-			ORDER BY COALESCE(t.updated_at, now()) DESC, s.source_id DESC
-			LIMIT $2`, s.scope, opt.LimitPerLayer)
+				AND ($3='' OR (NOT s.withdrawn AND strpos(lower(concat_ws(' ',t.title,s.source_id,t.workspace,t.source_kind)),$3)>0))
+			ORDER BY ('M0:'||s.source_id=$4) DESC,
+			  (s.source_id IN (SELECT p.source_id FROM pm_projections p JOIN pm_hg_artifacts a
+			   ON a.scope=p.scope AND a.projection_id=p.projection_id WHERE p.scope=$1 AND a.session_id=$5 AND a.artifact_id=$6)) DESC,
+			  (s.source_id IN (SELECT p.source_id FROM pm_projections p JOIN pm_entry_manifest em
+			   ON em.scope=p.scope AND em.projection_id=p.projection_id JOIN pm_documents d ON d.scope=em.scope
+			   AND d.doc_id=em.doc_id AND d.head_revision=em.revision WHERE em.scope=$1 AND 'D:'||em.doc_id=$4)) DESC,
+			  COALESCE(t.updated_at, now()) DESC, s.source_id DESC
+			LIMIT $2`, s.scope, opt.LimitPerLayer, qFilter, opt.Focus, focusSession, focusArt)
 		if err != nil {
 			return res, err
 		}
 		for rows.Next() {
-			var srcID, kind, title, ws string
+			var srcID, kind, title, ws, thread string
 			var byteLen int
 			var withdrawn bool
-			if err := rows.Scan(&srcID, &byteLen, &withdrawn, &kind, &title, &ws); err != nil {
+			if err := rows.Scan(&srcID, &byteLen, &withdrawn, &kind, &title, &ws, &thread); err != nil {
 				rows.Close()
 				return res, err
-			}
-			if qFilter != "" && !strings.Contains(strings.ToLower(title+" "+srcID+" "+ws+" "+kind), qFilter) {
-				continue
 			}
 			status := "visible"
 			why := ""
 			if withdrawn {
 				status = "withheld"
 				why = "source_withdrawn"
+				title, ws, thread = "[withheld]", "", ""
 			}
 			addNode(GraphNode{
 				ID:       "M0:" + srcID,
@@ -276,6 +338,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				Properties: map[string]any{
 					"source_id": srcID,
 					"workspace": ws,
+					"thread_id": thread,
 					"bytes":     byteLen,
 				},
 			})
@@ -338,7 +401,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			}
 			rows.Close()
 			for _, a := range anchors {
-				target := a.anchorLayer + ":" + stripAnchorRevision(a.anchorID)
+				target := resolveNode(a.anchorLayer, a.anchorID)
 				addEdge(a.ovNodeID, target, "overlay_anchor", true, false, "#6d4aff")
 			}
 		}
@@ -377,17 +440,22 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 
 	// 6. Intra-E Execution Hyperedges (pm_hg_vis -> pm_hg_out)
 	if opt.IncludeE {
+		var eRawIDs []string
+		for _, n := range res.Nodes {
+			if n.Layer == "E" {
+				eRawIDs = append(eRawIDs, n.RawID)
+			}
+		}
 		hrows, err := s.db.Query(ctx, `
-			SELECT v.artifact_id, o.artifact_id
+			SELECT v.session_id,v.artifact_id, o.artifact_id
 			FROM pm_hg_vis v
 			JOIN pm_hg_out o ON o.scope=v.scope AND o.session_id=v.session_id AND o.edge_id=v.edge_id
-			WHERE v.scope=$1
-			LIMIT 200`, s.scope)
+			WHERE v.scope=$1 AND v.artifact_id=ANY($2) AND o.artifact_id=ANY($2)`, s.scope, eRawIDs)
 		if err == nil {
 			for hrows.Next() {
-				var visID, outID string
-				if hrows.Scan(&visID, &outID) == nil {
-					addEdge("E:"+visID, "E:"+outID, "vis_to_out", false, false, "#0c6c86")
+				var sess, visID, outID string
+				if hrows.Scan(&sess, &visID, &outID) == nil {
+					addEdge(ExecutionNodeID(sess, visID), ExecutionNodeID(sess, outID), "vis_to_out", false, false, "#0c6c86")
 				}
 			}
 			hrows.Close()
@@ -406,10 +474,12 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			for mrows.Next() {
 				var doc, projID, srcID string
 				if mrows.Scan(&doc, &projID, &srcID) == nil {
-					if eNode, ok := eProjToArt[projID]; ok && opt.IncludeE {
-						addEdge("D:"+doc, eNode, "provenance", true, true, "#3451b2")
+					if nodes := eProjToArt[projID]; len(nodes) > 0 {
+						for _, node := range nodes {
+							addEdge("D:"+doc, node, "provenance", true, false, "#3451b2")
+						}
 					} else if opt.IncludeM0 {
-						addEdge("D:"+doc, "M0:"+srcID, "anchors_to", true, true, "#3451b2")
+						addEdge("D:"+doc, "M0:"+srcID, "anchors_to", true, false, "#3451b2")
 					}
 				}
 			}
@@ -417,19 +487,12 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 		}
 	}
 	if opt.IncludeE && opt.IncludeM0 {
-		erows, err := s.db.Query(ctx, `
-			SELECT a.artifact_id, p.source_id
-			FROM pm_hg_artifacts a
-			JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
-			WHERE a.scope=$1 AND a.projection_id IS NOT NULL`, s.scope)
-		if err == nil {
-			for erows.Next() {
-				var aid, srcID string
-				if erows.Scan(&aid, &srcID) == nil {
-					addEdge("E:"+aid, "M0:"+srcID, "anchors_to", true, false, "#0c6c86")
+		for _, n := range res.Nodes {
+			if n.Layer == "E" {
+				if src, _ := n.Properties["source_id"].(string); src != "" {
+					addEdge(n.ID, "M0:"+src, "anchors_to", true, false, "#0c6c86")
 				}
 			}
-			erows.Close()
 		}
 	}
 
@@ -439,8 +502,8 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 		for xrows.Next() {
 			var sl, sid, dl, did, et string
 			if xrows.Scan(&sl, &sid, &dl, &did, &et) == nil {
-				src := sl + ":" + stripAnchorRevision(sid)
-				dst := dl + ":" + stripAnchorRevision(did)
+				src := resolveNode(sl, sid)
+				dst := resolveNode(dl, did)
 				addEdge(src, dst, et, sl != dl, edgeTypeClosure[et], edgeTypeColor[et])
 			}
 		}

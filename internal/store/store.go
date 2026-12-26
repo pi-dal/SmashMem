@@ -189,23 +189,24 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 
 // Memory represents a Layer-D memory entry with its SMASH anchor, revision, and metadata.
 type Memory struct {
-	ID            string         `json:"id"` // Anchor string: doc@rev#eid
-	Doc           string         `json:"doc"`
-	Revision      int            `json:"revision"`
-	EID           string         `json:"eid"`
-	Title         string         `json:"title"`
-	Body          string         `json:"body"`
-	Status        string         `json:"status"`
-	UnitType      string         `json:"unit_type"`
-	Importance    float64        `json:"importance"`
-	Labels        []string       `json:"labels"`
-	Origin        string         `json:"origin"`
-	ThreadID      string         `json:"thread_id,omitempty"`
-	Projections   []string       `json:"projections"`
-	Links         []pgstore.Link `json:"links,omitempty"`
-	Visible       bool           `json:"visible"`
-	WithheldWhy   string         `json:"withheld_reason,omitempty"`
-	CreatedAt     time.Time      `json:"created_at"`
+	ID                string            `json:"id"` // Anchor string: doc@rev#eid
+	Doc               string            `json:"doc"`
+	Revision          int               `json:"revision"`
+	EID               string            `json:"eid"`
+	Title             string            `json:"title"`
+	Body              string            `json:"body"`
+	Status            string            `json:"status"`
+	UnitType          string            `json:"unit_type"`
+	Importance        float64           `json:"importance"`
+	Labels            []string          `json:"labels"`
+	Origin            string            `json:"origin"`
+	ThreadID          string            `json:"thread_id,omitempty"`
+	Projections       []string          `json:"projections"`
+	ProjectionSources map[string]string `json:"projection_sources,omitempty"`
+	Links             []pgstore.Link    `json:"links,omitempty"`
+	Visible           bool              `json:"visible"`
+	WithheldWhy       string            `json:"withheld_reason,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
 }
 
 // AddMemoryInput creates a new Layer-D memory anchored to M0 projections.
@@ -347,16 +348,29 @@ func (s *Store) GetMemory(ctx context.Context, doc string, rev int, eid string) 
 		m.Body = ""
 		m.Title = "[withheld: " + m.Doc + "]"
 	}
-	// Projections
-	prows, err := s.db.Query(ctx, `SELECT projection_id FROM pm_entry_manifest WHERE scope=$1 AND doc_id=$2 AND revision=$3 AND eid=$4 ORDER BY projection_id`, s.scope, doc, rev, eid)
-	if err == nil {
-		defer prows.Close()
-		for prows.Next() {
-			var p string
-			if prows.Scan(&p) == nil {
-				m.Projections = append(m.Projections, p)
-			}
+	// Keep the manifest for writes; only visible revisions link to sources.
+	prows, err := s.db.Query(ctx, `SELECT em.projection_id, COALESCE(p.source_id,'')
+		FROM pm_entry_manifest em LEFT JOIN pm_projections p USING (scope,projection_id)
+		WHERE em.scope=$1 AND em.doc_id=$2 AND em.revision=$3 AND em.eid=$4 ORDER BY em.projection_id`, s.scope, doc, rev, eid)
+	if err != nil {
+		return Memory{}, err
+	}
+	for prows.Next() {
+		var pid, source string
+		if err := prows.Scan(&pid, &source); err != nil {
+			prows.Close()
+			return Memory{}, err
 		}
+		m.Projections = append(m.Projections, pid)
+		if m.Visible && source != "" {
+			if m.ProjectionSources == nil {
+				m.ProjectionSources = make(map[string]string)
+			}
+			m.ProjectionSources[pid] = source
+		}
+	}
+	if err := prows.Err(); err != nil {
+		return Memory{}, err
 	}
 	// Links
 	lrows, err := s.db.Query(ctx, `SELECT src_eid, kind, dst_doc_id, dst_revision, dst_eid FROM pm_links WHERE scope=$1 AND doc_id=$2 AND revision=$3 AND src_eid=$4`, s.scope, doc, rev, eid)
@@ -657,8 +671,9 @@ func (s *Store) ThreadPage(ctx context.Context, sourceKind, query string, limit,
 	if strings.TrimSpace(query) != "" {
 		qLike = "%" + strings.TrimSpace(query) + "%"
 	}
-	const filter = ` FROM sm_threads
+	const filter = ` FROM sm_threads t
 		WHERE scope=$1
+			AND EXISTS (SELECT 1 FROM pm_sources s WHERE s.scope=t.scope AND s.source_id=t.source_id AND NOT s.withdrawn)
 			AND ($2 = '' OR source_kind = $2)
 			AND ($3 = '' OR title ILIKE $3 OR workspace ILIKE $3 OR thread_id ILIKE $3)`
 	rows, err := s.db.Query(ctx, `
@@ -693,6 +708,17 @@ func (s *Store) ThreadPage(ctx context.Context, sourceKind, query string, limit,
 	return out, total, err
 }
 
+// ThreadSourceID is used only to choose the next immutable import version.
+// The importer must still see that a withdrawn version exists.
+func (s *Store) ThreadSourceID(ctx context.Context, id string) (string, error) {
+	var source string
+	err := s.db.QueryRow(ctx, "SELECT source_id FROM sm_threads WHERE scope=$1 AND thread_id=$2", s.scope, id).Scan(&source)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return source, err
+}
+
 // GetThread returns one thread plus its Layer-E session artifacts (ordered by step).
 func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgstore.HGArtifact, error) {
 	var t Thread
@@ -700,7 +726,8 @@ func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgsto
 	err := s.db.QueryRow(ctx, `
 		SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
 			turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata
-		FROM sm_threads WHERE scope=$1 AND thread_id=$2`, s.scope, threadID).Scan(
+		FROM sm_threads t WHERE scope=$1 AND thread_id=$2
+		  AND EXISTS (SELECT 1 FROM pm_sources s WHERE s.scope=t.scope AND s.source_id=t.source_id AND NOT s.withdrawn)`, s.scope, threadID).Scan(
 		&t.ThreadID, &t.SourceKind, &t.SourceID, &t.SessionID, &t.Title, &t.Workspace,
 		&t.SourcePath, &t.TurnCount, &t.ArtifactCount, &t.Favorite, &t.StartedAt, &t.UpdatedAt, &t.ImportedAt, &meta)
 	if err != nil {
@@ -726,7 +753,52 @@ func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgsto
 		a.Kind = pgstore.HGKind(kind)
 		arts = append(arts, a)
 	}
-	return t, arts, rows.Err()
+	if err := rows.Err(); err != nil {
+		return Thread{}, nil, err
+	}
+	ids := make([]string, len(arts))
+	for i, a := range arts {
+		ids[i] = a.ProjectionID
+	}
+	allowed, err := s.admittedProjections(ctx, ids)
+	if err != nil {
+		return Thread{}, nil, err
+	}
+	for _, id := range ids {
+		if !allowed[id] {
+			return Thread{}, nil, ErrThreadWithheld
+		}
+	}
+	return t, arts, nil
+}
+
+var ErrThreadWithheld = errors.New("conversation withheld because execution evidence could not be verified")
+
+// The kernel limits gate calls to one page. Never return a partial decision
+// on a gate error, and never treat a missing projection as verified.
+func (s *Store) admittedProjections(ctx context.Context, ids []string) (map[string]bool, error) {
+	lim := pgstore.DefaultGateLimits()
+	ok := make(map[string]bool, len(ids))
+	var candidates []pgstore.Candidate
+	for _, id := range ids {
+		if _, seen := ok[id]; seen || id == "" {
+			continue
+		}
+		ok[id] = false
+		candidates = append(candidates, pgstore.Candidate{Projection: id})
+	}
+	for len(candidates) > 0 {
+		page := candidates[:min(len(candidates), lim.MaxCandidates)]
+		allowed, err := s.pg.Gate(ctx, s.scope, page, pgstore.GateEntryAware, lim)
+		if err != nil {
+			return nil, err
+		}
+		for i, c := range page {
+			ok[c.Projection] = allowed[i]
+		}
+		candidates = candidates[len(page):]
+	}
+	return ok, nil
 }
 
 // ThreadStep is an enriched Layer-E / M0 conversation turn for rich GUI & TUI session previews.
@@ -750,6 +822,20 @@ func (s *Store) GetThreadSteps(ctx context.Context, threadID string) (Thread, []
 		return Thread{}, nil, err
 	}
 	// Load M0 projection byte bounds, SHA-256 digests, and canonical prefixed bodies in one query.
+	return s.threadSteps(ctx, t, arts)
+}
+
+// ThreadDetail uses the same verified artifacts for the raw and rendered views.
+func (s *Store) ThreadDetail(ctx context.Context, id string) (Thread, []pgstore.HGArtifact, []ThreadStep, error) {
+	t, arts, err := s.GetThread(ctx, id)
+	if err != nil {
+		return Thread{}, nil, nil, err
+	}
+	_, steps, err := s.threadSteps(ctx, t, arts)
+	return t, arts, steps, err
+}
+
+func (s *Store) threadSteps(ctx context.Context, t Thread, arts []pgstore.HGArtifact) (Thread, []ThreadStep, error) {
 	type projMeta struct {
 		start  int
 		end    int
@@ -761,15 +847,20 @@ func (s *Store) GetThreadSteps(ctx context.Context, threadID string) (Thread, []
 		SELECT projection_id, byte_start, byte_end, encode(digest, 'hex'), body
 		FROM pm_projections
 		WHERE scope=$1 AND source_id=$2`, s.scope, t.SourceID)
-	if err == nil {
-		defer prows.Close()
-		for prows.Next() {
-			var pid, dig, pbody string
-			var bs, be int
-			if prows.Scan(&pid, &bs, &be, &dig, &pbody) == nil {
-				projs[pid] = projMeta{start: bs, end: be, digest: dig, body: pbody}
-			}
+	if err != nil {
+		return Thread{}, nil, err
+	}
+	defer prows.Close()
+	for prows.Next() {
+		var pid string
+		var pm projMeta
+		if err := prows.Scan(&pid, &pm.start, &pm.end, &pm.digest, &pm.body); err != nil {
+			return Thread{}, nil, err
 		}
+		projs[pid] = pm
+	}
+	if err := prows.Err(); err != nil {
+		return Thread{}, nil, err
 	}
 
 	steps := make([]ThreadStep, 0, len(arts))

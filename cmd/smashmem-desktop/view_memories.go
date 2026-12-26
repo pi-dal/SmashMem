@@ -19,6 +19,7 @@ func (a *application) refreshMemories() {
 	detail := a.selectedMemory
 	path := "/api/v1/memories?limit=200&q=" + url.QueryEscape(strings.TrimSpace(a.memSearch)) + "&unit_type=" + url.QueryEscape(a.memTypeFilter)
 	if detail != nil {
+		a.memHistory = nil
 		path = "/api/v1/memories/" + url.PathEscape(detail.Doc) + "/history"
 	}
 	go func() {
@@ -34,7 +35,16 @@ func (a *application) refreshMemories() {
 				return
 			}
 			if detail != nil {
-				a.memHistory = out.Revisions
+				for i := range out.Revisions {
+					fresh := &out.Revisions[i]
+					if fresh.ID == detail.ID {
+						a.memHistory = out.Revisions
+						a.selectedMemory = fresh
+						a.history[a.historyIndex].memory = fresh
+						return
+					}
+				}
+				a.errMsg = "This revision is no longer available."
 			} else {
 				a.memories = out.Memories
 			}
@@ -140,31 +150,48 @@ func (a *application) memoryReader(c *ui.Context, p nmemColors) {
 		ui.Row(c).Children(func() {
 			quietPillBtn(c, p, lucide.ChevronLeft(), "All memories", func() { a.showDirectory(pageMemories) })
 		})
+		if a.memoryLoading {
+			ui.Text(c, "Verifying memory…").TextColor(p.Muted)
+			return
+		}
 		m := a.selectedMemory
+		if len(a.memHistory) == 0 {
+			return
+		}
+		if !m.Visible {
+			serifSectionTitle(c, p, "Memory withheld")
+			ui.Text(c, m.ID+" · "+m.WithheldWhy).FontSize(14).TextColor(p.Warn)
+			return
+		}
 		ui.Row(c).Gap(6).Children(func() {
 			softTag(c, p, "type", m.UnitType)
-			if m.Visible {
-				softTag(c, p, "ok", "Visible_T")
-			} else {
-				softTag(c, p, "warn", m.WithheldWhy)
-			}
+			softTag(c, p, "ok", "Visible_T")
 		})
 		serifSectionTitle(c, p, m.Title).FontSize(32)
 		ui.Text(c, m.ID).FontSize(12).TextColor(p.Tertiary).Selectable()
 
 		renderMarkdown(c, p, m.Body)
 
-		ui.Row(c).Gap(8).Padding(4, 0, 0, 0).Children(func() {
+		ui.Row(c).FillWidth().Wrap().Gap(8).Padding(4, 0, 0, 0).Children(func() {
 			primaryPillBtn(c, p, "Trace in Graph", func() {
 				a.openGraphNode("D:" + m.Doc)
 				a.runAnalyzer("backtrace", "D:"+m.Doc)
 			})
+			quietPillBtn(c, p, lucide.ShieldCheck(), "Check dependencies", func() { a.runClosureCheck(m.ID) })
+			quietPillBtn(c, p, lucide.MessageCircle(), "Ask AI", func() {
+				if a.ai.pending {
+					return
+				}
+				a.ai = assistantState{seed: m.ID}
+				a.selectPage(pageAI)
+			}).Disabled(a.ai.pending)
 			quietPillBtn(c, p, lucide.Sparkles(), "Suggest links", func() {
 				a.requestProposals("/api/v1/llm/suggest-links/" + url.PathEscape(m.Doc))
 			})
 			quietPillBtn(c, p, lucide.Link(), "Link", func() { a.memLinkOpen = !a.memLinkOpen })
 		})
 
+		a.dependencySummary(c, p)
 		if a.memLinkOpen {
 			ui.Row(c).FillWidth().Gap(6).Children(func() {
 				components.TextBox(c, &a.memLinkDst, components.TextBoxOptions{}).Placeholder("Target doc ID (requires)").Grow(1)
@@ -189,18 +216,22 @@ func (a *application) memoryReader(c *ui.Context, p nmemColors) {
 		}
 
 		ui.Column(c).FillWidth().Gap(8).Padding(14, 0, 0, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Children(func() {
-			ui.Text(c, fmt.Sprintf("M0 Byte Projections (%d)", len(m.Projections))).FontSize(12).FontWeight(500).TextColor(p.Muted)
+			ui.Text(c, fmt.Sprintf("Source anchors · M0 (%d)", len(m.Projections))).FontSize(12).FontWeight(500).TextColor(p.Muted)
 			for _, pid := range m.Projections {
-				ui.Row(c).Padding(6, 10).Radius(8).Background(p.Card).Border(0.5, p.Border).
+				ui.Row(c.Key(pid)).FillWidth().Gap(8).Padding(6, 10).Radius(8).Background(p.Card).Border(0.5, p.Border).
 					AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-					ui.Text(c, pid).Font("SF Mono").FontSize(11.5).TextColor(p.Ink).Selectable()
-					softTag(c, p, "neutral", "M0")
+					ui.Text(c, pid).Font("SF Mono").FontSize(11.5).TextColor(p.Ink).Grow(1).MinWidth(0).Selectable()
+					if source := m.ProjectionSources[pid]; source != "" {
+						quietPillBtn(c, p, lucide.BookOpen(), "Open source", func() { a.openGraphNode("M0:" + source) })
+					} else {
+						softTag(c, p, "neutral", "M0")
+					}
 				})
 			}
 		})
 		if len(a.memHistory) > 0 {
 			ui.Column(c).FillWidth().Gap(4).Padding(12, 0, 0, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Children(func() {
-				ui.Text(c, fmt.Sprintf("EVOLVES History (%d)", len(a.memHistory))).FontSize(12).FontWeight(500).TextColor(p.Muted)
+				ui.Text(c, fmt.Sprintf("Revision history (%d)", len(a.memHistory))).FontSize(12).FontWeight(500).TextColor(p.Muted)
 				for _, rev := range a.memHistory {
 					ui.Text(c, fmt.Sprintf("rev %d · %s", rev.Revision, rev.Status)).FontSize(12).TextColor(p.Muted)
 				}

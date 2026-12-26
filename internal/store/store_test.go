@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/buildsense-ai/pledge-mem/core/guard"
@@ -182,6 +183,20 @@ func TestThreeLayerGraphClosureBacktraceAndWriteGuard(t *testing.T) {
 		t.Fatalf("expected >=3 highlighted nodes across D/E/M0, got %+v", bt.HighlightNodes)
 	}
 
+	for _, id := range bt.HighlightNodes {
+		if !strings.HasPrefix(id, "E:") {
+			continue
+		}
+		found := false
+		for _, node := range g.Nodes {
+			if id == node.ID {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("unreachable execution highlight %q", id)
+		}
+	}
 	// 6. Now withdraw M0 source and verify fail-closed:
 	//    - ReadDelivery withholds mem-restore whole
 	//    - drift_audit flags both active memories
