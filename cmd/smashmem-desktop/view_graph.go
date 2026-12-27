@@ -49,6 +49,9 @@ func (a *application) viewThreeLayerGraph(c *ui.Context, p deskColors) {
 						components.TextBox(c, &a.graphSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
 							Placeholder("Filter...").Radius(999).OnSubmit(func() { a.refreshCurrentPage() })
 					})
+					if a.graphMode == graphForce && len(a.graphData.Nodes) > 0 {
+						quietButton(c, p, lucide.Maximize(), "Fit graph", a.forceState.Fit)
+					}
 					quietButton(c, p, lucide.Shield(), "Audit", func() { a.runAnalyzer("drift_audit", "") })
 				})
 			})
@@ -434,7 +437,7 @@ func (a *application) renderForceGraph(c *ui.Context, p deskColors) {
 			Style:  graph.EdgeStyle{Color: edgeCol, Distance: 115, Width: 1.2, Opacity: 0.45},
 		})
 	}
-	ui.Column(c).Fill().Radius(12).Background(p.GraphCanvas).Border(1, p.Border).Children(func() {
+	ui.Column(c).Fill().Clip().Radius(14).Background(p.GraphCanvas).Border(1, p.Border).Children(func() {
 		graph.View(c, &a.forceState, data, graph.Options{
 			Label:     "SmashMem Three-Layer Force Graph",
 			EmptyText: "No graph nodes loaded",

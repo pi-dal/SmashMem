@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,6 +55,31 @@ func savePNG(t *testing.T, dir, name string, tt *ui.Tester) {
 	defer f.Close()
 	if err := png.Encode(f, tt.Image()); err != nil {
 		t.Fatalf("encode png: %v", err)
+	}
+}
+
+// Check the rendered content, including custom controls and popovers. A
+// 48px square with at least 30 of 36 samples on the opposite ground is a
+// panel-sized inversion. Sparse text, icons and yellow actions don't count.
+func checkSurface(t *testing.T, tt *ui.Tester, name string, dark bool) {
+	t.Helper()
+	im := tt.Image()
+	for y := 0; y+48 <= im.Bounds().Dy(); y += 48 {
+		for x := 0; x+48 <= im.Bounds().Dx(); x += 48 {
+			opposite := 0
+			for dy := 4; dy < 48; dy += 8 {
+				for dx := 4; dx < 48; dx += 8 {
+					p := im.RGBAAt(x+dx, y+dy)
+					if (dark && min(p.R, p.G, p.B) > 180) || (!dark && max(p.R, p.G, p.B) < 90) {
+						opposite++
+					}
+				}
+			}
+			if opposite >= 30 {
+				t.Errorf("%s: opposite-theme surface at (%d, %d)", name, x, y)
+				return
+			}
+		}
 	}
 }
 
@@ -162,6 +188,37 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 
 	waitCondition(t, tt, func() bool { return a.online })
 	captureDir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+	// Walk both appearances and the minimum window even without a capture
+	// directory. Finish on the original dark desktop for subsequent clicks.
+	checkView := func(name string) {
+		t.Helper()
+		name = strings.NewReplacer(" ", "-", "&", "and").Replace(strings.ToLower(name))
+		for _, theme := range []string{"light", "dark"} {
+			tt.SetDark(theme == "dark")
+			for _, size := range []struct {
+				name string
+				w, h int
+			}{{"narrow", 1040, 680}, {"wide", 1280, 760}} {
+				tt.SetSize(size.w, size.h)
+				// The graph camera processes resize events once per timestamp.
+				tt.Advance(16 * time.Millisecond)
+				tt.Frame()
+				if a.page == pageGraph && a.graphMode == graphForce {
+					before := a.forceState.Zoom()
+					if err := tt.Click("Fit graph"); err != nil {
+						t.Fatal(err)
+					}
+					tt.Frame()
+					if size.name == "narrow" && a.forceState.Zoom() >= before {
+						t.Error("fitting the narrower canvas did not zoom out")
+					}
+				}
+				file := fmt.Sprintf("matrix-%s-%s-%s.png", name, theme, size.name)
+				checkSurface(t, tt, file, theme == "dark")
+				savePNG(t, captureDir, file, tt)
+			}
+		}
+	}
 	click := func(label string) {
 		t.Helper()
 		if err := tt.Click(label); err != nil {
@@ -248,6 +305,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	a.selectPage(pageGraph)
 	waitCondition(t, tt, func() bool { return len(a.graphData.Nodes) >= 4 })
 	tt.Frame()
+	checkView("graph-default")
 	savePNG(t, captureDir, "01-graph-layered-dark.png", tt)
 	t.Run("narrow graph", func(t *testing.T) {
 		tt.SetSize(1040, 680)
@@ -276,6 +334,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	tt.Advance(150 * time.Millisecond)
 	tt.Frame()
 	savePNG(t, captureDir, "02-graph-force-dark.png", tt)
+	checkView("graph-force")
 
 	// Trigger Backtrace analyzer
 	click("3-Layer")
@@ -286,6 +345,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	waitCondition(t, tt, func() bool { return a.analysisResult != nil && len(a.highlightNodes) >= 3 })
 	tt.Frame()
 	savePNG(t, captureDir, "03-graph-backtrace-dark.png", tt)
+	checkView("graph-backtrace")
 
 	// Include a second page and tied timestamps so the directory exercises real offsets.
 	for i, title := range []string{
@@ -340,6 +400,22 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		waitCondition(t, tt, pg.ready)
 		tt.Frame()
 		savePNG(t, captureDir, pg.shot, tt)
+		if pg.name != pageSettings {
+			checkView("page-" + pg.name)
+		}
+		if pg.name == pageAPI {
+			for _, tag := range []struct{ label, key string }{
+				{"Memories", "memories"}, {"Threads", "threads"}, {"Graph", "three-layer-graph"}, {"LLM", "llm"},
+			} {
+				// The sidebar also contains Memories, Threads and Graph.
+				a.apiTagFilter = tag.key
+				checkView("api-" + tag.label)
+			}
+			click("All")
+			a.apiSearch = "closure"
+			checkView("api-search")
+			a.apiSearch = ""
+		}
 		if captureDir != "" {
 			tt.SetDark(false)
 			tt.Frame()
@@ -362,12 +438,14 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 				}
 				waitCondition(t, tt, func() bool { return visible("Trace in Graph") && len(a.memHistory) > 0 })
 				savePNG(t, captureDir, "05b-detail.png", tt)
+				checkView("memory-reader")
 				if !visible("Check dependencies") {
 					t.Error("memory reader lacks closure check")
 				} else {
 					click("Check dependencies")
 					waitCondition(t, tt, func() bool { return visible("1 verified entry") })
 					savePNG(t, captureDir, "memory-verified.png", tt)
+					checkView("dependency-preview")
 					if !visible("Open source") {
 						t.Error("memory projection cannot open M0")
 					} else {
@@ -399,12 +477,18 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 				}
 				tt.Frame()
 				savePNG(t, captureDir, "05c-compose.png", tt)
+				checkView("memory-composer")
 				tt.Key(0, ui.KeyEscape)
 				tt.Frame()
 				if visible("Save Memory") {
 					t.Error("Escape did not close composer")
 				}
 			})
+		}
+		if pg.name == pageGuard {
+			click("Evaluate Write Guard")
+			waitCondition(t, tt, func() bool { return a.guardResult != nil })
+			checkView("guard-evaluated")
 		}
 		if pg.name == pageThreads && captureDir != "" {
 			tt.SetSize(1280, 720)
@@ -431,20 +515,24 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			click("Build SmashMem 3-Layer Graph")
 			waitCondition(t, tt, func() bool { return len(a.threadSteps) == 4 && visible("Distill") })
 			savePNG(t, captureDir, "06c-conversation-dark.png", tt)
+			checkView("thread-reader")
 			click("Anchors")
 			if !visible("Trace step 1") {
 				t.Error("missing per-step graph navigation")
 			} else {
 				savePNG(t, captureDir, "anchors.png", tt)
+				checkView("thread-anchors")
 				click("Trace step 1")
 				waitCondition(t, tt, func() bool { return a.page == pageGraph && visible("E:sess-pi-demo/art-pi-1") })
 				savePNG(t, captureDir, "step-trace.png", tt)
+				checkView("graph-step")
 				if !visible("Open source") {
 					t.Error("missing jump to M0")
 				} else {
 					click("Open source")
 					waitCondition(t, tt, func() bool { return visible("M0:src-pi-demo") })
 					savePNG(t, captureDir, "source-trace.png", tt)
+					checkView("graph-source")
 				}
 				click("Open conversation")
 				waitCondition(t, tt, func() bool { return visible("Distill") })
@@ -464,11 +552,14 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			click("Search threads")
 			tt.Type("中文")
 			waitCondition(t, tt, func() bool { return visible("1 total") })
+			checkView("threads-filtered")
 			tt.Type("missing")
 			waitCondition(t, tt, func() bool { return visible("Clear filters") })
+			checkView("threads-empty")
 			click("Clear filters")
 			waitCondition(t, tt, func() bool { return visible("21 total") })
 			click("Thread actions")
+			checkView("thread-menu")
 			if !visible("View in graph") || visible("Distill") {
 				t.Fatalf("thread menu: %v", tt.Texts())
 			}
@@ -512,6 +603,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			}
 			waitCondition(t, tt, func() bool { return visible("View in graph") })
 			savePNG(t, captureDir, name+".png", tt)
+			checkView("library-" + strings.ToLower(name))
 		}
 	})
 	t.Run("AI workspace", func(t *testing.T) {
@@ -519,11 +611,13 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			t.Fatal("missing AI navigation")
 		}
 		click("AI Now")
+		checkView("ai-start")
 		click("Ask or search")
 		tt.Type("Closure")
 		click("Search locally")
 		waitCondition(t, tt, func() bool { return visible("REPEATABLE READ Closure Snapshot") })
 		savePNG(t, captureDir, "11-ai-now.png", tt)
+		checkView("ai-search-results")
 		click("REPEATABLE READ Closure Snapshot")
 		waitCondition(t, tt, func() bool { return !a.memoryLoading })
 		click("All memories")
@@ -538,26 +632,35 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			t.Fatal("missing agent profiles")
 		}
 		savePNG(t, captureDir, "13-identities.png", tt)
+		checkView("identities")
 		click("Context")
 		if !visible("Working memory") {
 			t.Error("missing Context navigation")
 		}
 		waitCondition(t, tt, func() bool { return visible("Edit") })
 		savePNG(t, captureDir, "12-context.png", tt)
+		checkView("context")
 		click("Pending reviews (0)")
+		checkView("pending-review-queue")
 		if !visible("Pending Reviews (0)") {
 			t.Fatal("missing review queue")
 		}
 		click("Working memory")
+		click("Edit")
+		checkView("working-memory-editor")
+		click("Cancel")
 		click("Skills")
 		waitCondition(t, tt, func() bool { return visible("Search skills") && visible("review-code") })
 		savePNG(t, captureDir, "14-skills.png", tt)
+		checkView("skills")
 		click("Search skills")
 		tt.Type("review")
 		tt.Frame()
 		if visible("search-memory") || !visible("review-code") {
 			t.Error("skill filter failed")
 		}
+		savePNG(t, captureDir, "14-skills-filtered.png", tt)
+		checkView("skills-filtered")
 		click("Library")
 		tt.Frame()
 		if !visible("Sources") || !visible("By agent") {
@@ -566,8 +669,10 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		click("By agent")
 		waitCondition(t, tt, func() bool { return visible("pi") && visible("View in graph") })
 		savePNG(t, captureDir, "library-agents.png", tt)
+		checkView("library-agent-grouping")
 		click("Workspace tools")
 		savePNG(t, captureDir, "menu.png", tt)
+		checkView("workspace-menu")
 		tt.Key(0, ui.KeyEscape)
 		tt.Frame()
 		click("Graph")
@@ -590,23 +695,43 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			t.Error("Cmd ] should go forward")
 		}
 	})
-	// Capture Settings > AI Models & Settings > Sync
 	a.selectPage(pageSettings)
 	waitCondition(t, tt, func() bool { return a.syncMode != "" })
-	for _, tab := range []string{settingsGeneral, settingsData, settingsExtensions, settingsAPIDocs, settingsSync, settingsAIModels} {
-		a.settingsTab = tab
+	for _, tab := range []string{settingsGeneral, settingsConnectors, settingsData, settingsExtensions, settingsAPIDocs, settingsSync, settingsAIModels} {
+		click(tab)
 		tt.SetDark(false)
 		tt.SetSize(1040, 680)
 		tt.Frame()
 		savePNG(t, captureDir, "settings-"+tab+".png", tt)
+		checkView("settings-" + tab)
+		switch tab {
+		case settingsConnectors:
+			for _, label := range []string{"MCP", "API Explorer", "AI Tools"} {
+				click(label)
+				if label != "AI Tools" {
+					checkView("connector-" + label)
+				}
+			}
+		case settingsSync:
+			savePNG(t, captureDir, "09c-settings-sync.png", tt)
+			click("Remote Peer")
+			checkView("sync-remote")
+			click("Both")
+			checkView("sync-both")
+			click("iCloud / Folder")
+		case settingsAIModels:
+			if !visible("Magpie Gateway") {
+				t.Fatal("Magpie capture missing gateway settings")
+			}
+			savePNG(t, captureDir, "09b-settings-ai-models-magpie.png", tt)
+			click("OpenAI-Compatible")
+			checkView("models-openai")
+			click("Offline")
+			checkView("models-offline")
+			click("Magpie")
+		}
 	}
-	tt.SetDark(true)
-	tt.SetSize(1280, 760)
-	tt.Frame()
-	savePNG(t, captureDir, "09b-settings-ai-models-magpie.png", tt)
-	a.settingsTab = settingsSync
-	tt.Frame()
-	savePNG(t, captureDir, "09c-settings-sync.png", tt)
+	click("Sync")
 
 	// Capture floating Search ⌘K modal
 	a.searchOpen = true
@@ -614,6 +739,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	waitCondition(t, tt, func() bool { return len(a.searchResults) >= 1 })
 	tt.Frame()
 	savePNG(t, captureDir, "10-search-modal-dark.png", tt)
+	checkView("global-search")
 	t.Run("thread search", func(t *testing.T) {
 		for _, kind := range []string{"Artifacts", "Library"} {
 			if err := tt.Click(kind); err != nil {
@@ -625,6 +751,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 				t.Fatalf("missing %s search results: %v", kind, tt.Texts())
 			}
 			savePNG(t, captureDir, "search-"+kind+".png", tt)
+			checkView("global-search-" + kind)
 		}
 		if err := tt.Click("Threads"); err != nil {
 			t.Fatal(err)
@@ -637,6 +764,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		if !visible("Build SmashMem 3-Layer Graph") {
 			t.Fatalf("thread results: %v %s", tt.Texts(), a.searchError)
 		}
+		checkView("global-search-threads")
 		if err := tt.Click("Build SmashMem 3-Layer Graph"); err != nil {
 			t.Fatal(err)
 		}
@@ -668,11 +796,13 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		click("Use as context")
 		waitCondition(t, tt, func() bool { return visible("1 verified entry") })
 		savePNG(t, captureDir, "ask-preview.png", tt)
+		checkView("ai-ask-preview")
 		click("Ask model")
 		waitCondition(t, tt, func() bool { return !a.ai.pending })
 		if len(modelCalls) != 1 || a.ai.answer != "Example answer" {
 			t.Fatalf("answer: %+v", a.ai)
 		}
+		checkView("ai-answer")
 		a.selectPage(pageMemories)
 		a.goBack()
 		waitCondition(t, tt, func() bool { return visible("1 verified entry") })
@@ -694,6 +824,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		click("Ask AI")
 		waitCondition(t, tt, func() bool { return visible("2 verified entries") })
 		savePNG(t, captureDir, "ask-dependencies.png", tt)
+		checkView("ai-closure-preview")
 		if err := s.PG().WithdrawSource(ctx, s.Scope(), "src-pi-demo"); err != nil {
 			t.Fatal(err)
 		}
@@ -715,6 +846,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			t.Error("withdrawal must block the send")
 		}
 		savePNG(t, captureDir, "ai-denied.png", tt)
+		checkView("ai-denied")
 		if visible(m.Body) || a.canAsk() {
 			t.Error("rejected question retained preview")
 		}
@@ -724,15 +856,18 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			t.Error("cached reader leaked withdrawn content")
 		}
 		savePNG(t, captureDir, "withheld.png", tt)
+		checkView("memory-withheld")
 		a.goForward()
 		waitCondition(t, tt, func() bool { return visible("Context withheld") })
 		if visible(m.Body) || a.canAsk() {
 			t.Error("stale AI context survived withdrawal")
 		}
 		savePNG(t, captureDir, "blocked-ask.png", tt)
+		checkView("ai-context-withheld")
 		a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: "pi:demo-1", Title: "Build SmashMem 3-Layer Graph", Workspace: "/projects/SmashMem"}})
 		waitCondition(t, tt, func() bool { return !a.threadLoading })
 		savePNG(t, captureDir, "withdrawn-thread.png", tt)
+		checkView("thread-withheld")
 		if visible("Build SmashMem 3-Layer Graph") || visible("Distill") || visible("/projects/SmashMem") {
 			t.Error("withdrawn thread exposes cached title or actions")
 		}
@@ -746,6 +881,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	a.selectPage(pageAPI)
 	a.sendAPIInspectorRequest()
 	waitCondition(t, tt, func() bool { return a.apiResponse != "" })
+	checkView("api-try-it")
 }
 
 // A page should keep the window's appearance even on top of artwork
