@@ -748,6 +748,28 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	waitCondition(t, tt, func() bool { return a.apiResponse != "" })
 }
 
+// A page should keep the window's appearance even on top of artwork
+// and when a filter is selected. Sample padding, not glyphs.
+func TestDesktopSurfaceContinuity(t *testing.T) {
+	a := newApplication("")
+	tt := ui.NewTester(a.view, 1280, 760)
+	for _, dark := range []bool{false, true, false} {
+		tt.SetDark(dark)
+		tt.Frame()
+		im := tt.Image()
+		for _, label := range []string{"Today", "Recent activity", "All timeline", "Search"} {
+			r, ok := tt.Find(label)
+			if !ok {
+				t.Fatalf("missing %q", label)
+			}
+			face := im.RGBAAt(int(r.X)-5, int(r.Y+r.H/2))
+			if (face.G < 128) != dark {
+				t.Errorf("dark=%v: %s surface inverts the window: %v", dark, label, face)
+			}
+		}
+	}
+}
+
 func TestThreadReturnTarget(t *testing.T) {
 	a := newApplication("")
 	a.selectedThread = &store.Thread{Title: "Loaded conversation"}

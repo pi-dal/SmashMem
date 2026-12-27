@@ -112,7 +112,7 @@ func parseInlineSpans(s string, p deskColors, size float32, baseColor ui.Color) 
 					Font:       "JetBrains Mono",
 					Size:       size - 1.5,
 					Color:      p.Ink,
-					Background: p.PillSelected,
+					Background: p.Well,
 					Radius:     4,
 					PaddingX:   4,
 					PaddingY:   1,

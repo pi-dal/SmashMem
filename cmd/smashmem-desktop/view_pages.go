@@ -365,7 +365,7 @@ func (a *application) viewAPIInspector(c *ui.Context, p deskColors) {
 	ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
 		// Left grouped OpenAPI 3.1 route directory (matching AI Models & Connectors card craft)
 		ui.Column(c).Width(356).FillHeight().MinHeight(0).Padding(50, 16, 16, 20).Gap(12).
-			Background(p.Sidebar.Alpha(0.5)).BorderWidth(0, 0.5, 0, 0).BorderColor(p.Border).Children(func() {
+			Background(p.Sidebar).BorderWidth(0, 0.5, 0, 0).BorderColor(p.Border).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Children(func() {
 				pageTitle(c, p, "API & MCP").FontSize(36)
 				quietButton(c, p, lucide.ExternalLink(), "View Docs", func() { openURL(a.apiURL + "/docs") })
@@ -400,7 +400,7 @@ func (a *application) viewAPIInspector(c *ui.Context, p deskColors) {
 						active := a.apiMethod == ep.Method && a.apiPathInput == ep.Path
 						rowBG := ui.Transparent
 						if active {
-							rowBG = p.PillSelected
+							rowBG = p.Selected
 						}
 						topB := float32(0)
 						if idx > 0 {
@@ -584,7 +584,7 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p deskColors) {
 				BorderWidth(topBorder, 0, 0, 0).BorderColor(p.Border).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 					ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
-						ui.Row(c).Size(26, 26).Radius(7).Background(p.PillSelected).Border(1, p.Border).
+						ui.Row(c).Size(26, 26).Radius(7).Background(p.Well).Border(1, p.Border).
 							AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
 							components.Icon(c, connectorIcon(r.key)).Size(15, 15).TextColor(p.Ink)
 						})
@@ -701,7 +701,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p deskColors) {
 	ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
 		ui.Row(c).FillWidth().Padding(16, 18).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(12).MinWidth(0).Grow(1).Children(func() {
-				ui.Row(c).Size(32, 32).Radius(8).Background(p.PillSelected).Border(1, p.Border).
+				ui.Row(c).Size(32, 32).Radius(8).Background(p.Well).Border(1, p.Border).
 					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
 					components.Icon(c, iconMagpie).Size(17, 17).TextColor(p.Ink)
 				})
@@ -775,7 +775,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p deskColors) {
 						}
 						rowBG := ui.Transparent
 						if selected {
-							rowBG = p.PillSelected
+							rowBG = p.Selected
 						}
 						ui.Row(c.Key("mp-m-"+mm.ID)).FillWidth().Padding(11, 16).Background(rowBG).
 							BorderWidth(topB, 0, 0, 0).BorderColor(p.Border).

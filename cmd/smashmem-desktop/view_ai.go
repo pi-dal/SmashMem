@@ -116,7 +116,7 @@ func (a *application) viewAssistant(c *ui.Context, p deskColors) {
 			ui.Text(c, "No matching memories").TextColor(p.Muted)
 		default:
 			for _, m := range a.ai.matches {
-				ui.Row(c.Key(m.ID)).FillWidth().Padding(16, 20).Gap(12).AlignItems(ui.Center).Radius(16).Border(1, p.Border).Children(func() {
+				ui.Row(c.Key(m.ID)).FillWidth().Padding(16, 20).Gap(12).AlignItems(ui.Center).Radius(16).Background(p.Card).Border(1, p.Border).Children(func() {
 					ui.Column(c).Grow(1).MinWidth(0).Gap(6).Focusable().Cursor(ui.CursorPointer).OnClick(func() { a.navigate(location{page: pageMemories, memory: &m}) }).Children(func() {
 						ui.Text(c, m.Title).FontSize(15).FontWeight(600).TextColor(p.Ink).SingleLine().Ellipsis("…")
 						ui.Text(c, firstSingleLine(m.Body, 200)).FontSize(14).TextColor(p.Muted).SingleLine().Ellipsis("…")

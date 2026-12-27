@@ -101,10 +101,10 @@ func (a *application) sidebar(c *ui.Context) {
 				return
 			}
 			ui.Row(c).Gap(3).Children(func() {
-				ui.Row(c).Padding(1, 5).Radius(4).Background(p.PillSelected).Children(func() {
+				ui.Row(c).Padding(1, 5).Radius(4).Background(p.Well).Children(func() {
 					ui.Text(c, "⌘").FontSize(12).TextColor(p.Tertiary)
 				})
-				ui.Row(c).Padding(1, 5).Radius(4).Background(p.PillSelected).Children(func() {
+				ui.Row(c).Padding(1, 5).Radius(4).Background(p.Well).Children(func() {
 					ui.Text(c, "K").FontSize(12).TextColor(p.Tertiary)
 				})
 			})
@@ -148,8 +148,8 @@ func (a *application) sidebar(c *ui.Context) {
 		// Workspace tools stay accessible without adding a third navigation group.
 		ui.Row(c).FillWidth().Padding(10, 8, 2, 8).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			trigger := ui.Row(c.Key("workspace-tools")).AlignItems(ui.Center).Gap(10).MinWidth(0).Grow(1).Focusable().Cursor(ui.CursorPointer).Label("Workspace tools").Children(func() {
-				ui.Row(c).Size(32, 32).Radius(10).Background(p.Ink).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-					components.Icon(c, smashBrandSVG).Size(22, 22).TextColor(p.Canvas)
+				ui.Row(c).Size(32, 32).Radius(10).Background(p.Selected).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+					components.Icon(c, smashBrandSVG).Size(22, 22).TextColor(p.Ink)
 				})
 				ui.Column(c).MinWidth(0).Gap(1).Children(func() {
 					ui.Text(c, "SmashMem").FontSize(14).FontWeight(500).TextColor(p.Ink)
@@ -179,16 +179,14 @@ func (a *application) sidebarItem(c *ui.Context, p deskColors, item navSpec) {
 	textCol := p.Ink
 	weight := 400
 	if active {
-		bg = p.Card
+		bg = p.Selected
 		iconCol = p.Ink
 		weight = 500
 	}
 	row := ui.Row(c.Key("nav-"+item.page)).FillWidth().Height(34).Padding(0, 10).Radius(10).
 		Background(bg).AlignItems(ui.Center).Justify(ui.SpaceBetween).
 		Focusable().Cursor(ui.CursorPointer).OnClick(func() { a.selectPage(item.page) })
-	if active {
-		row.Border(1, p.Border)
-	} else if row.Hovered() || row.FocusVisible() {
+	if !active && (row.Hovered() || row.FocusVisible()) {
 		row.Background(p.CardHover)
 	}
 	row.Children(func() {
@@ -238,7 +236,7 @@ func (a *application) settingsNavigation(c *ui.Context, p deskColors) {
 		active := a.settingsTab == it.tab
 		bg := ui.Transparent
 		if active {
-			bg = p.Card
+			bg = p.Selected
 		}
 		ui.Row(c.Key("set-"+it.tab)).FillWidth().Padding(8, 10).Radius(8).Background(bg).
 			AlignItems(ui.Center).Gap(10).Cursor(ui.CursorPointer).OnClick(func() { a.settingsTab = it.tab }).Children(func() {

@@ -9,18 +9,21 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AstraFoundry/design/packages/mygo/sunbeam"
 	"github.com/egoist/mygo/ui"
 	"github.com/oneo-me/onevra/source/components"
 	"github.com/oneo-me/onevra/source/icons/lucide"
 	"github.com/pi-dal/smashmem/internal/store"
 )
 
-// The still poster is local: no network access or motion behind reading text.
+// Both still posters are local: no network access or motion behind reading text.
 //
 //go:embed assets/sunbeam/night-pines.jpg
 var forestPoster []byte
 var forest, _ = ui.DecodeBitmap(forestPoster)
+
+//go:embed assets/sunbeam/ocean-reed.jpg
+var oceanPoster []byte
+var ocean, _ = ui.DecodeBitmap(oceanPoster)
 
 // Prefer the brief's own decisions and sessions over the duplicated
 // three-layer counts. Never substitute items from the live timeline.
@@ -65,24 +68,24 @@ func (a *application) viewHome(c *ui.Context, p deskColors) {
 			pageTitle(c, p, "Home")
 			primaryButton(c, p, "Add memory", func() { a.selectPage(pageMemories); a.memComposer = true })
 		})
-		ui.Box(c).FillWidth().Height(224).Radius(40).Clip().Background(sunbeam.Substrate).Children(func() {
-			if forest != nil {
-				ui.Image(c, forest).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover)
+		ui.Box(c).FillWidth().Height(224).Radius(40).Clip().Background(p.Sidebar).Children(func() {
+			if p.Artwork != nil {
+				ui.Image(c, p.Artwork).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover)
 			}
-			ui.Row(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).AlignItems(ui.Center).Padding(20).Gap(32).Background(p.Scrim.Alpha(.28)).Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).FillHeight().Radius(20).Padding(20, 24).Gap(10).Justify(ui.Center).Background(sunbeam.SubstrateFocus).Children(func() {
+			ui.Row(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).AlignItems(ui.Center).Padding(20).Gap(32).Background(p.ArtVeil).Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).FillHeight().Radius(20).Padding(20, 24).Gap(10).Justify(ui.Center).Background(p.Card).Border(1, p.Border).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 						label := "Today"
 						if a.wm.DayKey != "" && a.wm.DayKey != time.Now().Format("2006-01-02") {
 							label = "Latest focus"
 						}
-						ui.Text(c, label).FontSize(20).FontWeight(500).TextColor(sunbeam.SubstrateFocusInk)
-						ui.Text(c, a.wm.DayKey).FontSize(14).TextColor(sunbeam.Ink500)
+						ui.Text(c, label).FontSize(20).FontWeight(500).TextColor(p.Ink)
+						ui.Text(c, a.wm.DayKey).FontSize(14).TextColor(p.Muted)
 					})
-					ui.Text(c, briefPreview(a.wm)).MaxLines(4).LineHeight(1.6).FontSize(15).TextColor(sunbeam.Ink600).Ellipsis("…")
+					ui.Text(c, briefPreview(a.wm)).MaxLines(4).LineHeight(1.6).FontSize(15).TextColor(p.Ink).Ellipsis("…")
 				})
 				ui.Column(c).Width(206).Gap(8).Shrink(0).Children(func() {
-					ui.Text(c, "Recent activity").FontSize(16).FontWeight(500).TextColor(sunbeam.SubstrateHi)
+					ui.Text(c, "Recent activity").FontSize(16).FontWeight(500).TextColor(p.Ink)
 					// Daily activity in the loaded timeline, oldest day first.
 					var days [14]int
 					now := time.Now()
@@ -101,15 +104,15 @@ func (a *application) viewHome(c *ui.Context, p deskColors) {
 					}
 					ui.Row(c).Height(46).AlignItems(ui.End).Gap(5).Children(func() {
 						for _, n := range days {
-							col := sunbeam.SubstrateTintMuted.Alpha(.38)
+							col := p.Ink.Alpha(.25)
 							if n > 0 {
-								col = sunbeam.SubstrateHi
+								col = p.Ink
 							}
 							ui.Box(c).Width(8).Height(float32(min(46, 5+4*n))).Radius(3).Background(col)
 						}
 					})
 
-					ui.Text(c, "Last 14 days · recent items").FontSize(13).TextColor(sunbeam.SubstrateHi)
+					ui.Text(c, "Last 14 days · recent items").FontSize(13).TextColor(p.Ink)
 				})
 			})
 		})
@@ -131,7 +134,7 @@ func (a *application) viewHome(c *ui.Context, p deskColors) {
 				} {
 					cell := ui.Row(c.Key(item.label)).Grow(1).MinWidth(0).Padding(8, 10).Radius(10).Gap(10).AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable().OnClick(func() { a.selectPage(item.page) })
 					if cell.Hovered() || cell.FocusVisible() {
-						cell.Background(p.PillSelected)
+						cell.Background(p.CardHover)
 					}
 					cell.Children(func() {
 						ui.Text(c, fmt.Sprint(item.count)).FontSize(22).FontWeight(500).TextColor(p.Ink).SingleLine()

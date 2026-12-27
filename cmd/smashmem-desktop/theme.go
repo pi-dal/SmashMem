@@ -31,43 +31,50 @@ func init() {
 
 // Keep SMASH's evidence roles separate from Sunbeam's action colors.
 type deskColors struct {
-	Canvas, Sidebar, Card, CardHover, PillSelected              ui.Color
+	Canvas, Sidebar, Card, CardHover, Well, Selected            ui.Color
+	Artwork                                                     *ui.Bitmap
+	ArtVeil, Focus                                              ui.Color
 	GraphCanvas, GraphDot, GraphNodeBG, UserBubble, ToolSurface ui.Color
 	Border, BorderStrong, Ink, Muted, Tertiary                  ui.Color
 	LayerD, LayerE, LayerM0, LayerOV                            ui.Color
 	Ok, Warn, Danger, Link, Scrim                               ui.Color
 }
 
+// All reading surfaces, including the shell, graph and the Home artwork,
+// share the same paper or graphite ground. Never use text as a fill.
 func desktopPalette(dark bool) deskColors {
 	s := sunbeam.Light()
+	canvas, rail, card := ui.Hex("#F7F6F2"), ui.Hex("#F1F0EB"), ui.Hex("#FCFBF8")
+	ink, muted := ui.Hex("#292824"), ui.Hex("#66645D")
+	artwork, veil := ocean, canvas.Alpha(.59)
 	if dark {
 		s = sunbeam.Dark()
+		canvas, rail, card = ui.Hex("#1C1C1A"), ui.Hex("#191917"), ui.Hex("#262624")
+		ink, muted = ui.Hex("#F2F1EB"), ui.Hex("#BBBAB2")
+		artwork, veil = forest, canvas.Alpha(.4)
 	}
-	// Tint status ink toward the foreground for small text on either ground.
+	border := canvas.Mix(ink, .12)
+	well := canvas.Mix(ink, .065)
 	return deskColors{
-		Canvas: s.Background, Sidebar: s.Canvas, Card: s.Card, CardHover: s.Card.Mix(s.Foreground, .05),
-		PillSelected: s.Secondary, GraphCanvas: s.Canvas, GraphDot: s.CanvasDot.Alpha(.65), GraphNodeBG: s.Card,
-		UserBubble: s.Secondary, ToolSurface: s.Canvas, Border: s.Border, BorderStrong: s.Border.Mix(s.Foreground, .18),
-		Ink: s.Foreground, Muted: s.MutedForeground, Tertiary: s.MutedForeground,
-		LayerD: s.Foreground, LayerE: s.Info.Mix(s.Foreground, .45), LayerM0: s.MutedForeground, LayerOV: s.SecondaryForeground,
-		Ok: s.Success.Mix(s.Foreground, .4), Warn: s.Danger.Mix(s.MutedForeground, .45).Mix(s.Foreground, .32), Danger: s.Danger.Mix(s.Foreground, .35),
-		Link: s.Info.Mix(s.Foreground, .38), Scrim: s.Scrim,
+		Canvas: canvas, Sidebar: rail, Card: card, CardHover: card.Mix(ink, .045),
+		Well: well, Selected: canvas.Mix(ink, .105).Mix(s.Primary, .045),
+		Artwork: artwork, ArtVeil: veil, Focus: canvas.Mix(ink, .62),
+		GraphCanvas: canvas, GraphDot: canvas.Mix(ink, .16), GraphNodeBG: card,
+		UserBubble: well, ToolSurface: rail, Border: border, BorderStrong: canvas.Mix(ink, .24),
+		Ink: ink, Muted: muted, Tertiary: muted,
+		LayerD: ink, LayerE: s.Info.Mix(ink, .45), LayerM0: muted, LayerOV: ink,
+		Ok: s.Success.Mix(ink, .4), Warn: s.Danger.Mix(muted, .45).Mix(ink, .32), Danger: s.Danger.Mix(ink, .35),
+		Link: s.Info.Mix(ink, .38), Scrim: s.Scrim,
 	}
 }
 
 func smashTheme(c *ui.Context) *ui.Theme {
 	t := sunbeam.Theme(c.Theme().Dark)
-	// Ochre keeps dark ink in both appearances. Derive each state from
-	// the resting face so press and hover cannot double-darken it.
-	t.Accent = ui.Hex("#B48A4A")
-	t.Focus = ui.Hex("#936D36")
-	if t.Dark {
-		t.Accent = ui.Hex("#C49A58")
-		t.Focus = t.Accent
-	}
-	t.AccentText = sunbeam.Ink900
-	t.AccentHover = t.Accent.Mix(sunbeam.Ink50, .13)
-	t.AccentPressed = t.Accent.Mix(t.AccentText, .09)
+	p := desktopPalette(t.Dark)
+	t.Background, t.Surface, t.Border = p.Canvas, p.Card, p.Border
+	t.SurfaceHover, t.SurfacePressed = p.CardHover, p.Selected
+	t.Text, t.TextMuted, t.Focus = p.Ink, p.Muted, p.Focus
+	t.Success, t.Warning, t.Danger = p.Ok, p.Warn, p.Danger
 	t.Font = sunbeam.TypeBodyMD.Families[0]
 	t.FontSize = sunbeam.TypeBodySM.Size
 	t.Selection = t.Text.Alpha(.18)
@@ -84,22 +91,7 @@ func sectionTitle(c *ui.Context, p deskColors, title string) ui.Element {
 }
 
 func primaryButton(c *ui.Context, _ deskColors, text string, fn func()) ui.Element {
-	e := ui.ButtonBase(c).Height(34).Padding(0, 14).Radius(17).Center().Shrink(0).Cursor(ui.CursorPointer).OnClick(fn)
-	t := c.Theme()
-	bg := t.Accent
-	switch {
-	case e.Pressed():
-		bg = t.AccentPressed
-	case e.Hovered():
-		bg = t.AccentHover
-	}
-	if sunbeam.Current() == sunbeam.Raised {
-		s := sunbeam.Colors(c)
-		e.Border(1, s.RaisedPrimaryEdge).InsetShadow(0, 1, 0, 0, s.RaisedPrimaryHighlight)
-	}
-	return e.Background(bg).TextColor(t.AccentText).Children(func() {
-		ui.Text(c, text).FontSize(sunbeam.TypeLabelMD.Size).FontWeight(500).SingleLine()
-	})
+	return sunbeam.PrimaryButton(c, text).Height(34).Padding(0, 14).Shrink(0).OnClick(fn)
 }
 
 func quietButton(c *ui.Context, p deskColors, icon *ui.SVG, text string, fn func()) ui.Element {
@@ -117,10 +109,10 @@ func pillTab(c *ui.Context, p deskColors, label string, active bool, fn func()) 
 	e := ui.ButtonBase(c.Key("tab-"+label)).Height(32).Padding(0, 11).Radius(16).Center().Shrink(0).Cursor(ui.CursorPointer).OnClick(fn)
 	ink := p.Muted
 	if active {
-		e.Background(p.Ink)
-		ink = p.Canvas
+		e.Background(p.Selected)
+		ink = p.Ink
 	} else if e.Hovered() || e.FocusVisible() {
-		e.Background(p.PillSelected)
+		e.Background(p.Well)
 		ink = p.Ink
 	}
 	e.Children(func() { ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(ink).SingleLine() })
@@ -139,7 +131,7 @@ func softTag(c *ui.Context, p deskColors, kind, text string) {
 	case "danger":
 		status = p.Danger
 	default:
-		sunbeam.Badge(c, text).Shrink(0)
+		sunbeam.Badge(c, text).Background(p.Well).TextColor(p.Ink).Shrink(0)
 		return
 	}
 	ui.Row(c).Height(20).AlignItems(ui.Center).Gap(5).Padding(0, 6).Shrink(0).Children(func() {
@@ -154,5 +146,7 @@ func surface(c *ui.Context, p deskColors) ui.Element {
 
 // Floating surfaces and their controls use raised material together.
 func floatingPanel(c *ui.Context, e ui.Element, build func()) {
-	sunbeam.PanelSurface(c, e).Children(func() { sunbeam.Layer(sunbeam.Raised, build) })
+	p := desktopPalette(c.Theme().Dark)
+	sunbeam.PanelSurface(c, e).Gradient(p.Card, p.Canvas, 180).Border(1, p.Border).TextColor(p.Ink).
+		Children(func() { sunbeam.Layer(sunbeam.Raised, build) })
 }

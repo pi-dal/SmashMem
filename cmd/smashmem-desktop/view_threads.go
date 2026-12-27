@@ -49,7 +49,7 @@ func (a *application) threadToolbar(c *ui.Context, p deskColors) {
 		if label == "" {
 			label = "All"
 		}
-		filter := ui.Row(c.Key("thread-source")).Padding(7, 12).Radius(16).Background(p.PillSelected).Gap(6).AlignItems(ui.Center).Focusable().Cursor(ui.CursorPointer).Children(func() {
+		filter := ui.Row(c.Key("thread-source")).Padding(7, 12).Radius(16).Background(p.Well).Gap(6).AlignItems(ui.Center).Focusable().Cursor(ui.CursorPointer).Children(func() {
 			ui.Text(c, label).FontSize(14).FontWeight(500).TextColor(p.Ink)
 			components.Icon(c, lucide.ChevronDown()).Size(12, 12).TextColor(p.Muted)
 		})
@@ -76,7 +76,7 @@ func (a *application) threadRow(c *ui.Context, p deskColors, t store.Thread) {
 		row.Background(p.CardHover).Border(1, p.BorderStrong)
 	}
 	row.Children(func() {
-		ui.Row(c).Size(38, 38).Shrink(0).Radius(10).Background(p.PillSelected).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+		ui.Row(c).Size(38, 38).Shrink(0).Radius(10).Background(p.Well).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 			components.Icon(c, connectorIcon(t.SourceKind)).Size(21, 21).TextColor(p.Ink)
 		})
 		ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
@@ -129,7 +129,7 @@ func (a *application) threadPager(c *ui.Context, p deskColors) {
 			if disabled {
 				color = p.Tertiary
 			} else if active {
-				btn.Background(p.PillSelected)
+				btn.Background(p.Selected)
 			} else {
 				btn.Focusable().Cursor(ui.CursorPointer).OnClick(func() { a.showThreadPage(target - 1) })
 				if btn.Hovered() || btn.FocusVisible() {
