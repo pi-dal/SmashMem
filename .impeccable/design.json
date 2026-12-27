@@ -1,12 +1,14 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-26T11:18:59Z",
+  "generatedAt": "2026-12-27T05:08:45Z",
   "title": "Design System: SmashMem desktop",
   "extensions": {
     "colorMeta": {
       "primary": {
         "role": "primary",
-        "displayName": "Sunbeam yellow"
+        "displayName": "SmashMem ochre",
+        "canonical": "#b48a4a",
+        "tonalRamp": ["#c49a58", "#b48a4a", "#936d36"]
       }
     },
     "typographyMeta": {
@@ -29,7 +31,7 @@
       "refersTo": "button-primary",
       "description": "One emphasized action per layer.",
       "html": "<button class=\"sm-action\">Add memory</button>",
-      "css": ".sm-action{background:#fc0;color:#14110f;border:0;border-radius:20px;font:500 14px \"IBM Plex Sans\",sans-serif;height:34px;padding:0 14px}"
+      "css": ".sm-action{background:#b48a4a;color:#14110f;border:0;border-radius:17px;font:500 14px \"IBM Plex Sans\",sans-serif;height:34px;padding:0 14px}@media(prefers-color-scheme:dark){.sm-action{background:#c49a58}}"
     },
     {
       "name": "Evidence surface",

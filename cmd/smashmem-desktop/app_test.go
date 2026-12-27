@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/png"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -745,6 +746,83 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	a.selectPage(pageAPI)
 	a.sendAPIInspectorRequest()
 	waitCondition(t, tt, func() bool { return a.apiResponse != "" })
+}
+
+func TestThreadReturnTarget(t *testing.T) {
+	a := newApplication("")
+	a.selectedThread = &store.Thread{Title: "Loaded conversation"}
+	a.threadLoading = true
+	tt := ui.NewTester(func(c *ui.Context) { c.SetTheme(smashTheme(c)); a.viewThreads(c, desktopPalette(c.Theme().Dark)) }, 1020, 760)
+	target := func() ui.Rect {
+		tt.Frame()
+		r, ok := tt.Find("All threads")
+		if !ok {
+			t.Fatal("missing directory link")
+		}
+		return r
+	}
+	before := target()
+	savePNG(t, os.Getenv("SMASHMEM_CAPTURE_DIR"), "thread-loading.png", tt)
+	a.threadLoading, a.threadVerified = false, true
+	after := target()
+	savePNG(t, os.Getenv("SMASHMEM_CAPTURE_DIR"), "thread-ready.png", tt)
+	if before != after {
+		t.Errorf("directory link moved when verified: %v → %v", before, after)
+	}
+}
+
+// Measure actual label ink against the surrounding button face, not just
+// theme values: a child label can inherit the wrong foreground.
+func TestPrimaryButtonContrast(t *testing.T) {
+	linear := func(c uint8) float64 {
+		v := float64(c) / 255
+		if v <= .04045 {
+			return v / 12.92
+		}
+		return math.Pow((v+.055)/1.055, 2.4)
+	}
+	for _, dark := range []bool{false, true} {
+		tt := ui.NewTester(func(c *ui.Context) {
+			c.SetTheme(smashTheme(c))
+			p := desktopPalette(c.Theme().Dark)
+			ui.Row(c).Fill().Center().Background(p.Canvas).Children(func() {
+				primaryButton(c, p, "Add memory", func() {})
+			})
+		}, 220, 72)
+		tt.SetDark(dark)
+		tt.Frame()
+		r, ok := tt.Find("Add memory")
+		if !ok {
+			t.Fatal("missing action")
+		}
+		cx, cy := r.X+r.W/2, r.Y+r.H/2
+		for _, state := range []string{"rest", "hover", "press"} {
+			switch state {
+			case "hover":
+				tt.Move(cx, cy)
+			case "press":
+				tt.Press(cx, cy)
+			}
+			tt.Frame()
+			im := tt.Image()
+			lum := func(x, y int) float64 {
+				c := im.RGBAAt(x, y)
+				return .2126*linear(c.R) + .7152*linear(c.G) + .0722*linear(c.B) + .05
+			}
+			bg := lum(int(r.X)-5, int(cy))
+			var contrast float64
+			for y := int(r.Y); y < int(r.Y+r.H); y++ {
+				for x := int(r.X); x < int(r.X+r.W); x++ {
+					v := lum(x, y)
+					contrast = max(contrast, v/bg, bg/v)
+				}
+			}
+			t.Logf("dark=%v %s %.2f:1", dark, state, contrast)
+			if contrast < 4.5 {
+				t.Errorf("dark=%v %s: insufficient label contrast", dark, state)
+			}
+		}
+	}
 }
 
 func TestProposalFailureIsVisible(t *testing.T) {

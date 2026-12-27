@@ -24,21 +24,22 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 		a.threadDirectory(c, p)
 		return
 	}
-	if !a.threadVerified {
-		readingPage(c, func() {
-			ui.Row(c).Children(func() {
-				quietButton(c, p, lucide.ChevronLeft(), "All threads", func() { a.showDirectory(pageThreads) })
-			})
-			if a.threadLoading {
-				ui.Text(c, "Loading conversation…").TextColor(p.Muted)
-			} else {
-				sectionTitle(c, p, "Conversation unavailable")
-			}
-		})
-		return
-	}
 	ui.Column(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Center).Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(928).FillHeight().MinHeight(0).Children(func() {
+			// Keep the return target stationary while the server checks evidence.
+			ui.Row(c).Padding(24, 34, 10, 34).Children(func() {
+				quietButton(c, p, lucide.ChevronLeft(), "All threads", func() { a.showDirectory(pageThreads) })
+			})
+			if !a.threadVerified {
+				ui.Column(c).FillWidth().Padding(10, 34).Children(func() {
+					if a.threadLoading {
+						ui.Text(c, "Loading conversation…").TextColor(p.Muted)
+					} else {
+						sectionTitle(c, p, "Conversation unavailable")
+					}
+				})
+				return
+			}
 			t := a.selectedThread
 			msgCount, toolCount := 0, 0
 			for _, st := range a.threadSteps {
@@ -50,11 +51,8 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 			}
 
 			// Serene Conversation Header
-			ui.Column(c).FillWidth().Padding(24, 34, 14, 34).Gap(10).
+			ui.Column(c).FillWidth().Padding(0, 34, 14, 34).Gap(10).
 				BorderWidth(0, 0, 0.5, 0).BorderColor(p.Border).Children(func() {
-				ui.Row(c).Children(func() {
-					quietButton(c, p, lucide.ChevronLeft(), "All threads", func() { a.showDirectory(pageThreads) })
-				})
 				ui.Row(c).FillWidth().AlignItems(ui.Start).Justify(ui.SpaceBetween).Gap(12).Children(func() {
 					ui.Column(c).Gap(6).MinWidth(0).Grow(1).Children(func() {
 						ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {

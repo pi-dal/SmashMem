@@ -57,6 +57,17 @@ func desktopPalette(dark bool) deskColors {
 
 func smashTheme(c *ui.Context) *ui.Theme {
 	t := sunbeam.Theme(c.Theme().Dark)
+	// Ochre keeps dark ink in both appearances. Derive each state from
+	// the resting face so press and hover cannot double-darken it.
+	t.Accent = ui.Hex("#B48A4A")
+	t.Focus = ui.Hex("#936D36")
+	if t.Dark {
+		t.Accent = ui.Hex("#C49A58")
+		t.Focus = t.Accent
+	}
+	t.AccentText = sunbeam.Ink900
+	t.AccentHover = t.Accent.Mix(sunbeam.Ink50, .13)
+	t.AccentPressed = t.Accent.Mix(t.AccentText, .09)
 	t.Font = sunbeam.TypeBodyMD.Families[0]
 	t.FontSize = sunbeam.TypeBodySM.Size
 	t.Selection = t.Text.Alpha(.18)
@@ -73,7 +84,22 @@ func sectionTitle(c *ui.Context, p deskColors, title string) ui.Element {
 }
 
 func primaryButton(c *ui.Context, _ deskColors, text string, fn func()) ui.Element {
-	return sunbeam.PrimaryButton(c, text).Height(34).Padding(0, 14).Shrink(0).OnClick(fn)
+	e := ui.ButtonBase(c).Height(34).Padding(0, 14).Radius(17).Center().Shrink(0).Cursor(ui.CursorPointer).OnClick(fn)
+	t := c.Theme()
+	bg := t.Accent
+	switch {
+	case e.Pressed():
+		bg = t.AccentPressed
+	case e.Hovered():
+		bg = t.AccentHover
+	}
+	if sunbeam.Current() == sunbeam.Raised {
+		s := sunbeam.Colors(c)
+		e.Border(1, s.RaisedPrimaryEdge).InsetShadow(0, 1, 0, 0, s.RaisedPrimaryHighlight)
+	}
+	return e.Background(bg).TextColor(t.AccentText).Children(func() {
+		ui.Text(c, text).FontSize(sunbeam.TypeLabelMD.Size).FontWeight(500).SingleLine()
+	})
 }
 
 func quietButton(c *ui.Context, p deskColors, icon *ui.SVG, text string, fn func()) ui.Element {
