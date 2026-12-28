@@ -1236,17 +1236,18 @@ type GuardCheckResponse struct {
 }
 
 // Graph and guard must see the same typed links on current Diary revisions.
-func (s *Store) forEachDiaryLink(ctx context.Context, visit func(src, kind, dst string)) error {
+func (s *Store) forEachDiaryLink(ctx context.Context, visit func(src, kind string, dst pgstore.Anchor)) error {
 	rows, err := s.db.Query(ctx, `
-		SELECT l.doc_id, l.kind, l.dst_doc
+		SELECT l.doc_id, l.kind, l.dst_doc, l.dst_revision, l.dst_eid
 		FROM pm_links l
 		JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision
 		WHERE l.scope=$1`, s.scope)
 	if err != nil {
 		return err
 	}
-	var src, kind, dst string
-	_, err = pgx.ForEachRow(rows, []any{&src, &kind, &dst}, func() error {
+	var src, kind string
+	var dst pgstore.Anchor
+	_, err = pgx.ForEachRow(rows, []any{&src, &kind, &dst.Doc, &dst.Revision, &dst.EID}, func() error {
 		visit(src, kind, dst)
 		return nil
 	})
@@ -1279,8 +1280,11 @@ func (s *Store) EvaluateWriteGuard(ctx context.Context, req GuardCheckRequest) (
 			Valid: reason == nil,
 		})
 	}
-	if err := s.forEachDiaryLink(ctx, func(src, kind, dst string) {
-		gs.Links = append(gs.Links, guard.Link{Source: src, Kind: kind, Target: dst})
+	if err := rows.Err(); err != nil {
+		return GuardCheckResponse{}, err
+	}
+	if err := s.forEachDiaryLink(ctx, func(src, kind string, dst pgstore.Anchor) {
+		gs.Links = append(gs.Links, guard.Link{Source: src, Kind: kind, Target: dst.Doc})
 	}); err != nil {
 		return GuardCheckResponse{}, err
 	}

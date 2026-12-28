@@ -35,6 +35,31 @@ func TestDiaryCanvasClick(t *testing.T) {
 	}
 }
 
+func TestFocusedEvidenceChecksActualProjection(t *testing.T) {
+	source := store.GraphNode{ID: "M0:s", Layer: "M0", RawID: "s", Status: "visible"}
+	step := store.GraphNode{ID: "E:session/a", Layer: "E", Status: "visible", Properties: map[string]any{"source_id": "s", "projection_id": "p"}}
+	edge := store.GraphEdge{Source: step.ID, Target: source.ID, Kind: "anchors_to", CrossLayer: true}
+	g := store.ThreeLayerGraph{Nodes: []store.GraphNode{step, source}, Edges: []store.GraphEdge{edge}}
+	route := graphLocation{focus: step.ID}
+	out, err := focusedEvidence(g, route)
+	if err != nil || len(out.Nodes) != 2 || out.Nodes[0].ID != step.ID {
+		t.Fatal("lost the selected step")
+	}
+	g.Edges[0].Extension = true
+	if out, err = focusedEvidence(g, route); err == nil || len(out.Nodes) > 0 {
+		t.Fatal("custom link used as proof")
+	}
+	g.Edges[0].Extension = false
+	out, err = focusedEvidence(g, graphLocation{focus: source.ID, projection: "other"})
+	if err != nil || len(out.Nodes) != 1 || len(out.Edges) > 0 {
+		t.Fatal("included unrelated steps from the same source")
+	}
+	g.Nodes[1].Status = "withheld"
+	if out, err = focusedEvidence(g, route); err == nil || len(out.Nodes) > 0 {
+		t.Fatal("withheld source was shown")
+	}
+}
+
 func TestDiaryProjectionAdmission(t *testing.T) {
 	route := graphLocation{diary: "D:note", anchor: "note@2#e1"}
 	m := store.Memory{Doc: "note", ID: route.anchor, Visible: true, ProjectionSources: map[string]string{"pin": "manual"}}

@@ -37,7 +37,7 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"POST", "/api/v1/import", "threads", "Trigger incremental import for pi, codex, claude, agy, or all"},
 		{"GET", "/api/v1/adapters", "threads", "List registered extensible SessionAdapters"},
 
-		{"GET", "/api/v1/graph/layers", "three-layer-graph", "Query M0 / E / D + overlays. Optional focus prioritizes a node ID, including E:<session>/<artifact>"},
+		{"GET", "/api/v1/graph/layers", "three-layer-graph", "Query M0 / E / D + overlays. visible_d=1 filters Diary before limiting. Optional focus prioritizes a node ID, including E:<session>/<artifact>"},
 		{"POST", "/api/v1/graph/closure", "three-layer-graph", "Compute SMASH all-or-nothing closure Cl_T(S) and fail-closed withheld reasons"},
 		{"GET", "/api/v1/graph/overlays", "three-layer-graph", "List extensible Graph Overlays"},
 		{"POST", "/api/v1/graph/overlays", "three-layer-graph", "Create or toggle a Graph Overlay"},

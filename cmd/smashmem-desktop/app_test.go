@@ -83,7 +83,7 @@ func checkSurface(t *testing.T, tt *ui.Tester, name string, dark bool) {
 	}
 }
 
-func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
+func TestDesktopAppAllPagesAndDiaryGraph(t *testing.T) {
 	srvPG, err := pgtest.Start()
 	if err != nil {
 		t.Fatalf("pgtest.Start: %v", err)
@@ -103,7 +103,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	}
 
 	// Seed realistic 3-layer data: M0 + E (User + ToolCall + ToolReturn + Assistant) + D + Overlay
-	line1 := "[user step=1] Build SmashMem with a three-layer extensible graph and 1:1 Nowledge Mem UI.\n"
+	line1 := "[user step=1] Show how a decision links back to the original session.\n"
 	line2 := "[tool_call step=2] bash {\"cmd\":\"go test -race ./pgstore\"}\n"
 	line3 := "[tool_return step=3] ok github.com/buildsense-ai/pledge-mem/pgstore 1.42s (0 leaks / 34 cells)\n"
 	line4 := "[assistant step=4] ## Closure Verification\n- Verified **REPEATABLE READ** snapshot isolation on `PostgreSQL 16`.\n- All **34 / 34** cross-track gate cells passed with `0 leaks`.\n\n```bash\nPGSTORE_REQUIRE_PG=1 go test -race ./pgstore\n```\n"
@@ -118,7 +118,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "proj-pi-demo-4", Source: "src-pi-demo", Start: off3, End: len(raw), Body: line4})
 
 	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-demo", pgstore.HGArtifact{
-		ID: "art-pi-1", Kind: pgstore.HGMessage, Step: 1, Body: "Build SmashMem with a three-layer extensible graph and 1:1 Nowledge Mem UI.", ProjectionID: "proj-pi-demo-1",
+		ID: "art-pi-1", Kind: pgstore.HGMessage, Step: 1, Body: "Show how a decision links back to the original session.", ProjectionID: "proj-pi-demo-1",
 	})
 	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-demo", pgstore.HGArtifact{
 		ID: "art-pi-2", Kind: pgstore.HGToolCall, Step: 2, Body: `bash {"cmd":"go test -race ./pgstore"}`, ProjectionID: "proj-pi-demo-2",
@@ -134,7 +134,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	})
 	_ = s.UpsertThread(ctx, store.Thread{
 		ThreadID: "pi:demo-1", SourceKind: "pi", SourceID: "src-pi-demo", SessionID: "sess-pi-demo",
-		Title: "Build SmashMem 3-Layer Graph", Workspace: "/projects/SmashMem", TurnCount: 4, ArtifactCount: 4,
+		Title: "Trace a memory to its source", Workspace: "/projects/SmashMem", TurnCount: 4, ArtifactCount: 4,
 	})
 	m2, err := s.AddMemory(ctx, store.AddMemoryInput{
 		Doc: "mem-rr", Title: "REPEATABLE READ Closure Snapshot", Body: "Run closure reproof inside a single REPEATABLE READ transaction.",
@@ -144,7 +144,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		t.Fatal(err)
 	}
 	m1, err := s.AddMemory(ctx, store.AddMemoryInput{
-		Doc: "mem-arch", Title: "SmashMem Three-Layer Extensible Graph", Body: "Decouple immutable M0/E/D from pluggable overlays and analyzers.",
+		Doc: "mem-arch", Title: "Evidence for a Diary entry", Body: "Decouple immutable M0/E/D from pluggable overlays and analyzers.",
 		UnitType: "decision", Labels: []string{"smash", "graph"}, ProjectionID: "proj-pi-demo-1",
 	})
 	if err != nil {
@@ -205,14 +205,11 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 				// The graph camera processes resize events once per timestamp.
 				tt.Advance(16 * time.Millisecond)
 				tt.Frame()
-				if a.page == pageGraph && a.graphLocation().overview && a.graphMode == graphForce {
-					before := a.forceState.Zoom()
-					if err := tt.Click("Fit graph"); err != nil {
-						t.Fatal(err)
-					}
-					tt.Frame()
-					if size.name == "narrow" && a.forceState.Zoom() >= before {
-						t.Error("fitting the narrower canvas did not zoom out")
+				if a.page == pageGraph {
+					for _, label := range []string{"All layers", "3-Layer", "Force"} {
+						if _, ok := tt.Find(label); ok {
+							t.Fatalf("obsolete graph mode switch %q", label)
+						}
 					}
 				}
 				file := fmt.Sprintf("matrix-%s-%s-%s.png", name, theme, size.name)
@@ -253,7 +250,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		waitCondition(t, tt, func() bool { return a.wm.Content != "" })
 		// The automatic brief omits non-independent decisions. Do not
 		// synthesize them from the less restrictive timeline list.
-		if !tt.HasText("[decision] REPEATABLE READ Closure Snapshot") || tt.HasText("Layer M0 (Raw Sources)") || tt.HasText("[decision] SmashMem Three-Layer Extensible Graph") {
+		if !tt.HasText("[decision] REPEATABLE READ Closure Snapshot") || tt.HasText("Layer M0 (Raw Sources)") || tt.HasText("[decision] Evidence for a Diary entry") {
 			t.Error("home brief should show the independent decision, not repeat layer statistics or expand dependencies")
 		}
 		// A positioned image may paint over text even if Find locates it.
@@ -284,7 +281,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 				t.Errorf("home text obscured: %s: %d light, %d dark pixels", label, bright, dark)
 			}
 		}
-		if !tt.HasText("[pi] Build SmashMem 3-Layer Graph") {
+		if !tt.HasText("[pi] Trace a memory to its source") {
 			t.Error("recent session missing from short home brief")
 		}
 		saved := a.wm
@@ -310,7 +307,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		t.Fatalf("Graph should open on linked Diary entries only, got %v %v %v", a.graphData.Counts, a.graphData.Edges, tt.Texts())
 	}
 	checkView("diary")
-	click("SmashMem Three-Layer Extensible Graph")
+	click("Evidence for a Diary entry")
 	checkView("diary-selected")
 	click("Dig into evidence")
 	waitCondition(t, tt, func() bool { return visible("proj-pi-demo-1") })
@@ -335,50 +332,16 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	waitCondition(t, tt, func() bool { return visible("proj-pi-demo-1") })
 	click("Diary graph")
 	waitCondition(t, tt, func() bool { return visible("D:mem-arch") && visible("Dig into evidence") })
-	click("All layers")
-	waitCondition(t, tt, func() bool { return len(a.graphData.Nodes) >= 4 })
-	tt.Frame()
-	checkView("graph-default")
-	savePNG(t, captureDir, "01-graph-layered-dark.png", tt)
-	t.Run("narrow graph", func(t *testing.T) {
-		tt.SetSize(1040, 680)
-		tt.Frame()
-		for _, label := range []string{"Audit", "3-Layer", "Force", "Backtrace"} {
-			if r, ok := tt.Find(label); !ok || r.X < 260 || r.X+r.W > 1040 || (label == "Audit" && r.X+r.W > 730) {
-				t.Errorf("%s not accessible at minimum width: %v", label, r)
-			}
-		}
-		tt.SetSize(1280, 760)
-	})
-
-	// Capture Light mode as well
-	tt.SetDark(false)
-	tt.Frame()
-	savePNG(t, captureDir, "01b-graph-layered-light.png", tt)
-	tt.SetDark(true)
-	tt.Frame()
-
-	// Switch using the real controls, not the backing field.
-	click("Force")
-	if a.graphMode != graphForce {
-		t.Fatal("force layout unavailable")
-	}
-	tt.Frame()
-	tt.Advance(150 * time.Millisecond)
-	tt.Frame()
-	savePNG(t, captureDir, "02-graph-force-dark.png", tt)
-	checkView("graph-force")
-
-	// Trigger Backtrace analyzer
-	click("3-Layer")
-	if a.graphMode != graphLayered {
-		t.Fatal("layered layout unavailable")
-	}
-	a.runAnalyzer("backtrace", "D:mem-arch")
-	waitCondition(t, tt, func() bool { return a.analysisResult != nil && len(a.highlightNodes) >= 3 })
-	tt.Frame()
-	savePNG(t, captureDir, "03-graph-backtrace-dark.png", tt)
+	click("Fit graph")
+	click("Backtrace")
+	waitCondition(t, tt, func() bool { return a.analysisResult != nil && len(a.analysisResult.HighlightNodes) >= 3 })
 	checkView("graph-backtrace")
+	a.openDiary("mem-arch", "mem-arch@1#e1")
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if a.selectedNodeID != "" || a.noticeMsg == "" || visible("Dig into evidence") {
+		t.Fatalf("pinned graph link silently moved to a different revision: %q %q", a.selectedNodeID, a.noticeMsg)
+	}
+	checkView("diary-revision-changed")
 
 	// Include a second page and tied timestamps so the directory exercises real offsets.
 	for i, title := range []string{
@@ -484,6 +447,9 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 					} else {
 						click("Open source")
 						waitCondition(t, tt, func() bool { return visible("M0:src-pi-demo") })
+						if len(a.graphData.Nodes) != 2 || !visible("proj-pi-demo-1") {
+							t.Fatalf("memory source lost its projection: %v", tt.Texts())
+						}
 						a.goBack()
 						waitCondition(t, tt, func() bool { return visible("Trace in Graph") })
 					}
@@ -522,6 +488,18 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			click("Evaluate Write Guard")
 			waitCondition(t, tt, func() bool { return a.guardResult != nil })
 			checkView("guard-evaluated")
+			click("Guard arguments")
+			tt.Type("x")
+			tt.Frame()
+			if a.guardResult != nil || visible("ALLOWED") {
+				t.Fatal("editing arguments retained the previous guard verdict")
+			}
+			a.guardArgInput = "cluster=db1,cluster=db2"
+			a.runGuardCheckAction()
+			if a.guardResult != nil || a.errMsg == "" || a.guardChecking {
+				t.Fatal("invalid arguments reused the previous verdict")
+			}
+			a.guardArgInput = "cluster=db1"
 		}
 		if pg.name == pageThreads && captureDir != "" {
 			tt.SetSize(1280, 720)
@@ -541,11 +519,11 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			click("Next")
 			waitCondition(t, tt, func() bool { return visible("Last saved conversation") && len(a.threads) == 1 })
 			click("Back")
-			waitCondition(t, tt, func() bool { return visible("Build SmashMem 3-Layer Graph") })
+			waitCondition(t, tt, func() bool { return visible("Trace a memory to its source") })
 			tt.SetSize(1280, 760)
 			tt.SetDark(true)
 			tt.Frame()
-			click("Build SmashMem 3-Layer Graph")
+			click("Trace a memory to its source")
 			waitCondition(t, tt, func() bool { return len(a.threadSteps) == 4 && visible("Distill") })
 			savePNG(t, captureDir, "06c-conversation-dark.png", tt)
 			checkView("thread-reader")
@@ -559,6 +537,9 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 				waitCondition(t, tt, func() bool { return a.page == pageGraph && visible("E:sess-pi-demo/art-pi-1") })
 				savePNG(t, captureDir, "step-trace.png", tt)
 				checkView("graph-step")
+				if a.graphData.Counts["E"] != 1 || a.graphData.Counts["M0"] != 1 || len(a.graphData.Nodes) != 2 || visible("Search diary") {
+					t.Fatalf("step trace escaped the selected projection: %v", a.graphData.Counts)
+				}
 				if !visible("Open source") {
 					t.Error("missing jump to M0")
 				} else {
@@ -637,10 +618,25 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			waitCondition(t, tt, func() bool { return visible("View in graph") })
 			savePNG(t, captureDir, name+".png", tt)
 			checkView("library-" + strings.ToLower(name))
+			click("View in graph")
+			waitCondition(t, tt, func() bool { return !a.graphLoading })
+			if a.page != pageGraph || a.graphLocation().focus == "" || a.selectedNodeID != a.graphLocation().focus || a.graphData.Counts["D"] != 0 || a.graphData.Counts["M0"] != 1 {
+				t.Fatalf("unexpected %s graph: %+v %v", name, a.graphLocation(), a.graphData.Counts)
+			}
+			checkView("graph-from-" + strings.ToLower(name))
+			click("Diary graph")
+			waitCondition(t, tt, func() bool { return !a.graphLoading })
+			if !visible("Search diary") || len(a.graphData.Nodes) != 2 || a.graphData.Counts["D"] != 2 {
+				t.Fatal("direct link returned to a mixed graph")
+			}
+			a.goBack()
+			waitCondition(t, tt, func() bool { return !a.graphLoading })
+			a.goBack()
+			waitCondition(t, tt, func() bool { return visible("View in graph") && a.page == name })
 		}
 	})
 	t.Run("AI workspace", func(t *testing.T) {
-		if !visible("AI Now") || !visible("Skills") || !visible("Identities") {
+		if !visible("AI Now") || !visible("Skills") || !visible("Agents") {
 			t.Fatal("missing AI navigation")
 		}
 		click("AI Now")
@@ -660,12 +656,12 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		if !visible("Trace in Graph") {
 			t.Fatal("back did not restore reader")
 		}
-		click("Identities")
-		if !visible("Agents") {
+		click("Agents")
+		if !visible("Session sources") {
 			t.Fatal("missing agent profiles")
 		}
 		savePNG(t, captureDir, "13-identities.png", tt)
-		checkView("identities")
+		checkView("agents")
 		click("Context")
 		if !visible("Working memory") {
 			t.Error("missing Context navigation")
@@ -710,8 +706,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		tt.Frame()
 		click("Graph")
 		waitCondition(t, tt, func() bool { return visible("Diary graph") })
-		click("All layers")
-		waitCondition(t, tt, func() bool { return visible("Audit") })
+		waitCondition(t, tt, func() bool { return visible("Search diary") && !a.graphLoading })
 	})
 	t.Run("keyboard history", func(t *testing.T) {
 		tt.Key(ui.Cmd, ui.KeyComma)
@@ -796,11 +791,11 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			t.Fatalf("tab: %s", a.searchTab)
 		}
 		waitCondition(t, tt, func() bool { return !a.searchLoading })
-		if !visible("Build SmashMem 3-Layer Graph") {
+		if !visible("Trace a memory to its source") {
 			t.Fatalf("thread results: %v %s", tt.Texts(), a.searchError)
 		}
 		checkView("global-search-threads")
-		if err := tt.Click("Build SmashMem 3-Layer Graph"); err != nil {
+		if err := tt.Click("Trace a memory to its source"); err != nil {
 			t.Fatal(err)
 		}
 		waitCondition(t, tt, func() bool { return !a.searchOpen && visible("Distill") })
@@ -838,6 +833,16 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 			t.Fatalf("answer: %+v", a.ai)
 		}
 		checkView("ai-answer")
+		click("Remove context")
+		if visible("Example answer") || a.ai.seed != "" || a.closureResult != nil {
+			t.Fatal("removed context left a stale response")
+		}
+		click("Search locally")
+		waitCondition(t, tt, func() bool { return visible("Use as context") })
+		click("Use as context")
+		waitCondition(t, tt, func() bool { return visible("1 verified entry") })
+		click("Ask model")
+		waitCondition(t, tt, func() bool { return !a.ai.pending })
 		a.selectPage(pageMemories)
 		a.goBack()
 		waitCondition(t, tt, func() bool { return visible("1 verified entry") })
@@ -887,7 +892,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		}
 		a.goBack()
 		waitCondition(t, tt, func() bool { return !a.memoryLoading })
-		if visible(m.Title) || visible("Visible_T") || visible("2 verified entries") {
+		if visible(m.Title) || visible("Visible") || visible("2 verified entries") {
 			t.Error("cached reader leaked withdrawn content")
 		}
 		savePNG(t, captureDir, "withheld.png", tt)
@@ -899,11 +904,20 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		}
 		savePNG(t, captureDir, "blocked-ask.png", tt)
 		checkView("ai-context-withheld")
-		a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: "pi:demo-1", Title: "Build SmashMem 3-Layer Graph", Workspace: "/projects/SmashMem"}})
+		a.openGraphNode("E:sess-pi-demo/art-pi-1")
+		waitCondition(t, tt, func() bool { return !a.graphLoading })
+		if !a.graphFailed || len(a.graphData.Nodes) != 0 || visible("Open source") {
+			t.Fatal("withheld step remained accessible")
+		}
+		click("Dismiss error")
+		if !visible("Graph unavailable") || visible("No visible diary entries") {
+			t.Fatal("error dismissal presented withdrawal as empty Diary")
+		}
+		a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: "pi:demo-1", Title: "Trace a memory to its source", Workspace: "/projects/SmashMem"}})
 		waitCondition(t, tt, func() bool { return !a.threadLoading })
 		savePNG(t, captureDir, "withdrawn-thread.png", tt)
 		checkView("thread-withheld")
-		if visible("Build SmashMem 3-Layer Graph") || visible("Distill") || visible("/projects/SmashMem") {
+		if visible("Trace a memory to its source") || visible("Distill") || visible("/projects/SmashMem") {
 			t.Error("withdrawn thread exposes cached title or actions")
 		}
 		a.selectPage(pageGraph)

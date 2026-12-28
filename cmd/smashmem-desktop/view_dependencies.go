@@ -64,7 +64,7 @@ func (a *application) dependencySummary(c *ui.Context, p deskColors) {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 					ui.Text(c, node.Anchor.String()).FontSize(13).TextColor(p.Ink).Grow(1).MinWidth(0).Selectable()
 					if a.page != pageGraph {
-						quietButton(c, p, lucide.GitGraph(), "Graph", func() { a.openGraphNode("D:" + node.Anchor.Doc) })
+						quietButton(c, p, lucide.GitGraph(), "Graph", func() { a.openDiary(node.Anchor.Doc, node.Anchor.String()) })
 					}
 				})
 				if a.page == pageAI {

@@ -15,10 +15,12 @@ func (a *application) refreshMemories() {
 	a.memoryRequest++
 	req := a.memoryRequest
 	a.memoryLoading = true
+	a.memories = nil
 	a.errMsg = ""
 	detail := a.selectedMemory
 	path := "/api/v1/memories?limit=200&q=" + url.QueryEscape(strings.TrimSpace(a.memSearch)) + "&unit_type=" + url.QueryEscape(a.memTypeFilter)
 	if detail != nil {
+		a.clearAnalysis()
 		a.memHistory = nil
 		path = "/api/v1/memories/" + url.PathEscape(detail.Doc) + "/history"
 	}
@@ -156,6 +158,8 @@ func (a *application) memoryReader(c *ui.Context, p deskColors) {
 		}
 		m := a.selectedMemory
 		if len(a.memHistory) == 0 {
+			sectionTitle(c, p, "Memory unavailable")
+			quietButton(c, p, lucide.RefreshCw(), "Retry", a.refreshMemories)
 			return
 		}
 		if !m.Visible {
@@ -165,7 +169,7 @@ func (a *application) memoryReader(c *ui.Context, p deskColors) {
 		}
 		ui.Row(c).Gap(6).Children(func() {
 			softTag(c, p, "type", m.UnitType)
-			softTag(c, p, "ok", "Visible_T")
+			softTag(c, p, "ok", "Visible")
 		})
 		pageTitle(c, p, m.Title).FontSize(36)
 		ui.Text(c, m.ID).FontSize(12).TextColor(p.Tertiary).Selectable()
@@ -174,8 +178,7 @@ func (a *application) memoryReader(c *ui.Context, p deskColors) {
 
 		ui.Row(c).FillWidth().Wrap().Gap(8).Padding(4, 0, 0, 0).Children(func() {
 			primaryButton(c, p, "Trace in Graph", func() {
-				a.openGraphNode("D:" + m.Doc)
-				a.runAnalyzer("backtrace", "D:"+m.Doc)
+				a.openDiary(m.Doc, m.ID)
 			})
 			quietButton(c, p, lucide.ShieldCheck(), "Check dependencies", func() { a.runClosureCheck(m.ID) })
 			quietButton(c, p, lucide.MessageCircle(), "Ask AI", func() {
@@ -194,7 +197,7 @@ func (a *application) memoryReader(c *ui.Context, p deskColors) {
 		a.dependencySummary(c, p)
 		if a.memLinkOpen {
 			ui.Row(c).FillWidth().Gap(6).Children(func() {
-				components.TextBox(c, &a.memLinkDst, components.TextBoxOptions{}).Placeholder("Target doc ID (requires)").Grow(1)
+				components.TextBox(c, &a.memLinkDst, components.TextBoxOptions{}).Placeholder("Required memory (document ID)").Grow(1)
 				quietButton(c, p, nil, "Add", func() {
 					dst := strings.TrimSpace(a.memLinkDst)
 					if dst == "" {
@@ -222,7 +225,9 @@ func (a *application) memoryReader(c *ui.Context, p deskColors) {
 					AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 					ui.Text(c, pid).Font("JetBrains Mono").FontSize(12).TextColor(p.Ink).Grow(1).MinWidth(0).Selectable()
 					if source := m.ProjectionSources[pid]; source != "" {
-						quietButton(c, p, lucide.BookOpen(), "Open source", func() { a.openGraphNode("M0:" + source) })
+						quietButton(c, p, lucide.BookOpen(), "Open source", func() {
+							a.navigate(location{page: pageGraph, graph: graphLocation{diary: "D:" + m.Doc, anchor: m.ID, projection: pid, focus: "M0:" + source, selected: "M0:" + source}})
+						})
 					} else {
 						softTag(c, p, "neutral", "M0")
 					}

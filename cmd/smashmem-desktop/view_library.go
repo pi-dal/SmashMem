@@ -37,19 +37,6 @@ func collectionPath(page, escapedQuery string) string {
 	return fmt.Sprintf("/api/v1/graph/layers?limit=200&d=0&e=%s&m0=%s&overlays=none&q=%s", bool01(page == pageArtifacts), bool01(page == pageLibrary), escapedQuery)
 }
 
-func (a *application) openGraphNode(id string) {
-	a.showD, a.showE, a.showM0 = true, true, true
-	a.searchOpen = false
-	overview := !strings.HasPrefix(id, "D:")
-	if a.page == pageGraph && overview && a.graphLocation().overview {
-		a.graphSearch = ""
-		a.inspectNode(id)
-		a.refreshGraph()
-		return
-	}
-	a.navigate(location{page: pageGraph, graph: graphLocation{overview: overview, selected: id}})
-}
-
 func (a *application) refreshCollection() {
 	a.collectionRequest++
 	req := a.collectionRequest
@@ -127,61 +114,12 @@ func (a *application) viewCollection(c *ui.Context, p deskColors) {
 					ui.Text(c, node.Label).FontSize(15).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")
 					ui.Text(c, strings.TrimSpace(node.Subtitle)).FontSize(14).TextColor(p.Muted).SingleLine().Ellipsis("…")
 				})
-				quietButton(c, p, lucide.GitGraph(), "View in graph", func() {
-					a.openGraphNode(node.ID)
-				})
+				if node.Status == "visible" {
+					quietButton(c, p, lucide.GitGraph(), "View in graph", func() { a.openGraphNode(node.ID) })
+				} else {
+					softTag(c, p, "warn", "Withheld")
+				}
 			})
 		}
 	})
-}
-
-func (a *application) refreshGraph() {
-	a.graphRequest++
-	a.graphData = store.ThreeLayerGraph{}
-	request := a.graphRequest
-	a.errMsg = ""
-	if route := a.graphLocation(); !route.overview {
-		route.query, route.selected = a.graphSearch, a.selectedNodeID
-		a.graphLoading = true
-		go a.loadDiary(request, route)
-		return
-	}
-	a.graphLoading = false
-	path := fmt.Sprintf("/api/v1/graph/layers?d=%s&e=%s&m0=%s&q=%s", bool01(a.showD), bool01(a.showE), bool01(a.showM0), url.QueryEscape(a.graphSearch))
-	if !a.showOverlays {
-		path += "&overlays=none"
-	}
-	focus := ""
-	if a.selectedNodeID != "" && a.graphSearch == "" {
-		focus = a.selectedNodeID
-		path += "&focus=" + url.QueryEscape(focus)
-	}
-	go func() {
-		var g store.ThreeLayerGraph
-		err := a.getJSON(path, &g)
-		a.post(func() {
-			if request != a.graphRequest {
-				return
-			}
-			if err != nil {
-				a.errMsg = err.Error()
-				return
-			}
-			a.graphData = g
-			for _, n := range g.Nodes {
-				if n.ID == a.selectedNodeID {
-					return
-				}
-			}
-			if focus != "" && focus == a.selectedNodeID && ((strings.HasPrefix(focus, "E:") && a.showE) || (strings.HasPrefix(focus, "D:") && a.showD) || (strings.HasPrefix(focus, "M0:") && a.showM0)) {
-				a.clearAnalysis()
-				a.errMsg = "Selected node unavailable. Check its source and engine version."
-				return
-			}
-			a.inspectNode("")
-			if len(g.Nodes) > 0 {
-				a.inspectNode(g.Nodes[0].ID)
-			}
-		})
-	}()
 }

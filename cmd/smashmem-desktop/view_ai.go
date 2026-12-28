@@ -90,7 +90,7 @@ func (a *application) viewAssistant(c *ui.Context, p deskColors) {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 				softTag(c, p, "type", "D")
 				ui.Text(c, a.ai.seed).FontSize(14).TextColor(p.Ink).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-				quietButton(c, p, nil, "Remove context", func() { a.ai.seed = ""; a.clearAnalysis() }).Disabled(a.ai.pending)
+				quietButton(c, p, nil, "Remove context", func() { a.ai = assistantState{query: a.ai.query}; a.clearAnalysis() }).Disabled(a.ai.pending)
 			})
 			a.dependencySummary(c, p)
 		}
@@ -121,7 +121,7 @@ func (a *application) viewAssistant(c *ui.Context, p deskColors) {
 						ui.Text(c, m.Title).FontSize(15).FontWeight(600).TextColor(p.Ink).SingleLine().Ellipsis("…")
 						ui.Text(c, firstSingleLine(m.Body, 200)).FontSize(14).TextColor(p.Muted).SingleLine().Ellipsis("…")
 					})
-					quietButton(c, p, lucide.Link(), "Use as context", func() { a.ai.seed = m.ID; a.runClosureCheck(m.ID) })
+					quietButton(c, p, lucide.Link(), "Use as context", func() { a.ai.seed = m.ID; a.ai.matches = nil; a.ai.question = ""; a.runClosureCheck(m.ID) })
 				})
 			}
 		}
@@ -195,11 +195,11 @@ func (a *application) viewSkills(c *ui.Context, p deskColors) {
 	})
 }
 
-func (a *application) viewIdentities(c *ui.Context, p deskColors) {
+func (a *application) viewAgents(c *ui.Context, p deskColors) {
 	readingPage(c, func() {
-		pageTitle(c, p, pageIdentities)
+		pageTitle(c, p, pageAgents)
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
-			sectionTitle(c, p, "Agents")
+			sectionTitle(c, p, "Session sources")
 			ui.Spacer(c)
 			quietButton(c, p, lucide.Plug(), "Connections", func() { a.settingsTab = settingsConnectors; a.selectPage(pageSettings) })
 		})

@@ -31,13 +31,13 @@ func init() {
 
 // Keep SMASH's evidence roles separate from Sunbeam's action colors.
 type deskColors struct {
-	Canvas, Sidebar, Card, CardHover, Well, Selected            ui.Color
-	Artwork                                                     *ui.Bitmap
-	ArtVeil, Focus                                              ui.Color
-	GraphCanvas, GraphDot, GraphNodeBG, UserBubble, ToolSurface ui.Color
-	Border, BorderStrong, Ink, Muted, Tertiary                  ui.Color
-	LayerD, LayerE, LayerM0, LayerOV                            ui.Color
-	Ok, Warn, Danger, Link, Scrim                               ui.Color
+	Canvas, Sidebar, Card, CardHover, Well, Selected ui.Color
+	Artwork                                          *ui.Bitmap
+	ArtVeil, Focus                                   ui.Color
+	GraphCanvas, UserBubble, ToolSurface             ui.Color
+	Border, BorderStrong, Ink, Muted, Tertiary       ui.Color
+	LayerD, LayerE, LayerM0                          ui.Color
+	Ok, Warn, Danger, Link, Scrim                    ui.Color
 }
 
 // All reading surfaces, including the shell, graph and the Home artwork,
@@ -59,10 +59,10 @@ func desktopPalette(dark bool) deskColors {
 		Canvas: canvas, Sidebar: rail, Card: card, CardHover: card.Mix(ink, .045),
 		Well: well, Selected: canvas.Mix(ink, .105).Mix(s.Primary, .045),
 		Artwork: artwork, ArtVeil: veil, Focus: canvas.Mix(ink, .62),
-		GraphCanvas: canvas, GraphDot: canvas.Mix(ink, .16), GraphNodeBG: card,
-		UserBubble: well, ToolSurface: rail, Border: border, BorderStrong: canvas.Mix(ink, .24),
+		GraphCanvas: canvas,
+		UserBubble:  well, ToolSurface: rail, Border: border, BorderStrong: canvas.Mix(ink, .24),
 		Ink: ink, Muted: muted, Tertiary: muted,
-		LayerD: ink, LayerE: s.Info.Mix(ink, .45), LayerM0: muted, LayerOV: ink,
+		LayerD: ink, LayerE: s.Info.Mix(ink, .45), LayerM0: muted,
 		Ok: s.Success.Mix(ink, .4), Warn: s.Danger.Mix(muted, .45).Mix(ink, .32), Danger: s.Danger.Mix(ink, .35),
 		Link: s.Info.Mix(ink, .38), Scrim: s.Scrim,
 	}

@@ -37,6 +37,40 @@ func openTestStore(t *testing.T) *store.Store {
 	return s
 }
 
+func TestDiaryFiltersBeforeLimitAndPreservesPinnedTarget(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	add := func(doc string) store.Memory {
+		m, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: doc, Body: doc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	first := add("target")
+	add("origin")
+	if _, err := s.LinkMemories(ctx, "origin", pgstore.Requires, "target"); err != nil {
+		t.Fatal(err)
+	}
+	add("target")
+	hidden := add("hidden")
+	for _, source := range hidden.ProjectionSources {
+		if err := s.PG().WithdrawSource(ctx, s.Scope(), source); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opt := store.GraphQueryOptions{IncludeD: true, LimitPerLayer: 2, Focus: "D:hidden", VisibleDiaryOnly: true}
+	g, err := s.BuildThreeLayerGraph(ctx, opt)
+	if err != nil || len(g.Nodes) != 2 || len(g.Edges) != 1 || g.Edges[0].TargetAnchor != first.ID {
+		t.Fatalf("Diary should retain both visible records and the original target revision: %+v %v", g, err)
+	}
+	opt.VisibleDiaryOnly = false
+	g, err = s.BuildThreeLayerGraph(ctx, opt)
+	if err != nil || len(g.Nodes) != 2 || g.Nodes[0].Status != "withheld" {
+		t.Fatalf("diagnostics lost withheld node: %+v %v", g, err)
+	}
+}
+
 func TestDiaryLinksSurviveEditsAndPropagateWithdrawal(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)

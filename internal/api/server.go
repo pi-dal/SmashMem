@@ -510,6 +510,7 @@ func (s *Server) handleThreeLayerGraph(w http.ResponseWriter, r *http.Request) {
 	opt := store.DefaultGraphOptions()
 	opt.Query = q.Get("q")
 	opt.Focus = q.Get("focus")
+	opt.VisibleDiaryOnly = q.Get("visible_d") == "1"
 	opt.LimitPerLayer = queryInt(r, "limit", 40)
 	if v := q.Get("d"); v != "" {
 		opt.IncludeD = v != "0" && v != "false"

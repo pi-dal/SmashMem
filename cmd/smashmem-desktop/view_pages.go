@@ -74,7 +74,7 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 					})
 
 					ui.Row(c).Gap(8).Shrink(0).Children(func() {
-						quietButton(c, p, lucide.GitGraph(), "Graph", func() {
+						quietButton(c, p, lucide.GitGraph(), "View source", func() {
 							a.openGraphNode("M0:" + t.SourceID)
 						})
 						primaryButton(c, p, "Distill", func() {
@@ -269,37 +269,14 @@ func (a *application) viewGuard(c *ui.Context, p deskColors) {
 			ui.Column(c).FillWidth().MaxWidth(860).Gap(22).Children(func() {
 				ui.Column(c).Gap(6).Children(func() {
 					pageTitle(c, p, "Write Guard")
-					ui.Text(c, "Check whether a tool can change data using the current memory dependencies.").FontSize(13.5).TextColor(p.Muted)
+					ui.Text(c, "Simulate a write against current memory dependencies. This check never runs the tool.").FontSize(13.5).TextColor(p.Muted)
 				})
 
-				// Live SMASH Guard Posture Strip
-				withheldCount := a.status.Stats.MemoriesD - a.status.Stats.ClosureVisibleD
-				if withheldCount < 0 {
-					withheldCount = 0
-				}
-				ui.Row(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
-					ui.Column(c).Grow(1).Padding(14, 18).Gap(4).Children(func() {
-						ui.Text(c, "Active Layer-D Records").FontSize(12).TextColor(p.Muted)
-						ui.Text(c, fmt.Sprintf("%d verified", a.status.Stats.ClosureVisibleD)).FontSize(15).FontWeight(600).TextColor(p.Ink)
-					})
-					ui.Column(c).Grow(1).Padding(14, 18).Gap(4).BorderWidth(0, 0, 0, 0.5).BorderColor(p.Border).Children(func() {
-						ui.Text(c, "Withheld in W*").FontSize(12).TextColor(p.Muted)
-						col := p.Ok
-						if withheldCount > 0 {
-							col = p.Warn
-						}
-						ui.Text(c, fmt.Sprintf("%d isolated", withheldCount)).FontSize(15).FontWeight(600).TextColor(col)
-					})
-					ui.Column(c).Grow(1).Padding(14, 18).Gap(4).BorderWidth(0, 0, 0, 0.5).BorderColor(p.Border).Children(func() {
-						ui.Text(c, "Guard Scope").FontSize(12).TextColor(p.Muted)
-						ui.Text(c, "Task (W* fail-closed)").FontSize(15).FontWeight(600).TextColor(p.Ink)
-					})
-				})
-
+				ui.Text(c, fmt.Sprintf("%d active memories · %d with verified dependencies", a.status.Stats.MemoriesD, a.status.Stats.ClosureVisibleD)).FontSize(14).TextColor(p.Muted)
 				// Labelled Tool-Call Evaluator Card
 				surface(c, p).Padding(22, 24).Gap(14).Children(func() {
 					ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "Simulate Mutating Tool Call").FontSize(14).FontWeight(600).TextColor(p.Ink)
+						ui.Text(c, "Tool call").FontSize(14).FontWeight(600).TextColor(p.Ink)
 						ui.Row(c).Gap(6).Children(func() {
 							quietButton(c, p, nil, "restore_snapshot db1", func() {
 								a.guardToolInput = "restore_snapshot"
@@ -318,19 +295,22 @@ func (a *application) viewGuard(c *ui.Context, p deskColors) {
 					ui.Row(c).FillWidth().Gap(12).Children(func() {
 						ui.Column(c).Grow(1).Gap(5).Children(func() {
 							ui.Text(c, "Tool name").FontSize(12).FontWeight(500).TextColor(p.Muted)
-							components.TextBox(c, &a.guardToolInput, components.TextBoxOptions{}).Placeholder("restore_snapshot").FillWidth()
+							components.TextBox(c, &a.guardToolInput, components.TextBoxOptions{}).Placeholder("restore_snapshot").FillWidth().OnChange(a.resetGuard)
 						})
 						ui.Column(c).Grow(1).Gap(5).Children(func() {
 							ui.Text(c, "Arguments (k=v)").FontSize(12).FontWeight(500).TextColor(p.Muted)
-							components.TextBox(c, &a.guardArgInput, components.TextBoxOptions{}).Placeholder("cluster=db1").FillWidth()
+							components.TextBox(c, &a.guardArgInput, components.TextBoxOptions{}).Label("Guard arguments").Placeholder("cluster=db1").FillWidth().OnChange(a.resetGuard)
 						})
 						ui.Column(c).Width(160).Gap(5).Children(func() {
 							ui.Text(c, "Identity keys").FontSize(12).FontWeight(500).TextColor(p.Muted)
-							components.TextBox(c, &a.guardIdentInput, components.TextBoxOptions{}).Placeholder("cluster").FillWidth()
+							components.TextBox(c, &a.guardIdentInput, components.TextBoxOptions{}).Placeholder("cluster").FillWidth().OnChange(a.resetGuard)
 						})
 					})
 					ui.Row(c).FillWidth().Justify(ui.End).Padding(4, 0, 0, 0).Children(func() {
-						primaryButton(c, p, "Evaluate Write Guard", a.runGuardCheckAction)
+						if a.guardChecking {
+							ui.Text(c, "Checking…").TextColor(p.Muted)
+						}
+						primaryButton(c, p, "Evaluate Write Guard", a.runGuardCheckAction).Disabled(a.guardChecking)
 					})
 				})
 
@@ -343,7 +323,7 @@ func (a *application) viewGuard(c *ui.Context, p deskColors) {
 							} else {
 								softTag(c, p, "danger", "BLOCKED")
 							}
-							ui.Text(c, fmt.Sprintf("Evaluated %d active Layer-D records · %d withheld · %d blocks",
+							ui.Text(c, fmt.Sprintf("Checked %d active memories · %d withheld · %d blocks",
 								res.Checked, len(res.Withheld), len(res.Blocks))).FontSize(13.5).TextColor(p.Ink)
 						})
 						for _, blk := range res.Blocks {
@@ -351,7 +331,7 @@ func (a *application) viewGuard(c *ui.Context, p deskColors) {
 								Font("JetBrains Mono").FontSize(12).TextColor(p.Danger).Selectable()
 						}
 						for _, wid := range res.Withheld {
-							ui.Text(c, "Withheld in W*: "+wid).Font("JetBrains Mono").FontSize(12).TextColor(p.Warn)
+							ui.Text(c, "Withheld memory · "+wid).Font("JetBrains Mono").FontSize(12).TextColor(p.Warn)
 						}
 					})
 				}
@@ -409,6 +389,8 @@ func (a *application) viewAPIInspector(c *ui.Context, p deskColors) {
 						ui.Column(c.Key(ep.Method+"-"+ep.Path)).FillWidth().Padding(10, 14).Gap(3).
 							Background(rowBG).BorderWidth(topB, 0, 0, 0).BorderColor(p.Border).
 							Cursor(ui.CursorPointer).OnClick(func() {
+							a.resetAPIResponse()
+							a.apiBodyInput = ""
 							a.apiMethod = ep.Method
 							a.apiPathInput = ep.Path
 						}).Children(func() {
@@ -430,12 +412,12 @@ func (a *application) viewAPIInspector(c *ui.Context, p deskColors) {
 					ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(6).Children(func() {
 						for _, m := range []string{"GET", "POST", "PUT", "DELETE"} {
 							m := m
-							pillTab(c, p, m, a.apiMethod == m, func() { a.apiMethod = m })
+							pillTab(c, p, m, a.apiMethod == m, func() { a.resetAPIResponse(); a.apiMethod = m })
 						}
-						components.TextBox(c, &a.apiPathInput, components.TextBoxOptions{}).Placeholder("/status").MinWidth(164).Grow(1)
+						components.TextBox(c, &a.apiPathInput, components.TextBoxOptions{}).Placeholder("/status").MinWidth(164).Grow(1).OnChange(a.resetAPIResponse)
 						primaryButton(c, p, "Send", a.sendAPIInspectorRequest)
 					})
-					components.TextBox(c, &a.apiBodyInput, components.TextBoxOptions{}).Placeholder("Optional JSON body for POST/PUT").FillWidth()
+					components.TextBox(c, &a.apiBodyInput, components.TextBoxOptions{}).Placeholder("Optional JSON body for POST/PUT").FillWidth().OnChange(a.resetAPIResponse)
 				})
 
 				if a.apiResponse != "" {
@@ -530,7 +512,7 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p deskColors) {
 			ui.Text(c, "MCP Server Configuration").FontSize(14).FontWeight(600).TextColor(p.Ink)
 			ui.Text(c, "Stdio command: smashmem mcp").FontSize(13).TextColor(p.Ink).Selectable()
 			ui.Text(c, "Streamable HTTP endpoint: "+a.apiURL+"/mcp").FontSize(13).TextColor(p.Ink).Selectable()
-			ui.Text(c, "18 tools exposed: memory_search, memory_add, graph_three_layer, graph_closure, graph_analyze, guard_check, thread_list, import_sessions.").FontSize(12.5).TextColor(p.Muted)
+			ui.Text(c, "Tools include memory_search, graph_closure, guard_check and thread_list.").FontSize(12.5).TextColor(p.Muted)
 		})
 		return
 	}
@@ -611,7 +593,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p deskColors) {
 	ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Gap(12).Children(func() {
 		ui.Column(c).Gap(6).Children(func() {
 			pageTitle(c, p, "AI Models")
-			ui.Text(c, "Choose the model for Working Memory briefings, session distillation, and link suggestions.").FontSize(13.5).TextColor(p.Muted)
+			ui.Text(c, "Choose a model for questions, session distillation and link suggestions.").FontSize(13.5).TextColor(p.Muted)
 		})
 		if a.llmTestMsg != "" {
 			softTag(c, p, "ok", a.llmTestMsg)
@@ -922,7 +904,7 @@ func (a *application) renderSettingsSync(c *ui.Context, p deskColors) {
 						softTag(c, p, "warn", "Manual Only")
 					}
 				})
-				ui.Text(c, fmt.Sprintf("Peer bundles found: %d · Append-only SHA-256 merge (zero duplicates)", len(a.syncStatus.PeerFiles))).FontSize(12).TextColor(p.Muted)
+				ui.Text(c, fmt.Sprintf("Peer bundles found: %d", len(a.syncStatus.PeerFiles))).FontSize(12).TextColor(p.Muted)
 			})
 			ui.Row(c).Gap(8).Shrink(0).Children(func() {
 				togLbl := "Enable Auto-Sync"
@@ -1015,11 +997,30 @@ func (a *application) saveSyncConfigAction() {
 
 func (a *application) renderSettingsExtensions(c *ui.Context, p deskColors) {
 	pageTitle(c, p, "Graph Extensions")
-	ui.Text(c, "SMASH Three-Layer Graph extension registries: Overlays, Custom Edge Vocabulary, Source Adapters, and Analyzers.").FontSize(13.5).TextColor(p.Muted)
+	ui.Text(c, "Manage overlays and relationship types. Custom links do not expand verified dependencies.").FontSize(13.5).TextColor(p.Muted)
 
+	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(10).Children(func() {
+		quietButton(c, p, lucide.ShieldCheck(), "Audit sources", func() { a.runAnalyzer("drift_audit", "") })
+		if a.analysisResult != nil {
+			ui.Text(c, a.analysisResult.Summary).FontSize(13).TextColor(p.Muted)
+		}
+	})
 	surface(c, p).Children(func() {
-		ui.Text(c, fmt.Sprintf("Registered Overlays (%d)", len(a.graphData.Overlays))).FontSize(14).FontWeight(600).TextColor(p.Ink)
-		for _, ov := range a.graphData.Overlays {
+		ui.Text(c, fmt.Sprintf("Registered Overlays (%d)", len(a.registry.Overlays))).FontSize(14).FontWeight(600).TextColor(p.Ink)
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			components.TextBox(c, &a.newOverlayName, components.TextBoxOptions{}).Placeholder("New overlay name").Grow(1)
+			quietButton(c, p, nil, "Add overlay", func() {
+				name := strings.TrimSpace(a.newOverlayName)
+				for _, ov := range a.registry.Overlays {
+					if strings.EqualFold(ov.OverlayID, name) {
+						a.errMsg = "That overlay already exists."
+						return
+					}
+				}
+				a.submitAction("POST", "/api/v1/graph/overlays", store.OverlayDef{OverlayID: strings.ToLower(name), Name: name, Kind: "custom", Enabled: true, Color: "#BFA8F6"}, nil, func() { a.newOverlayName = ""; a.refreshCurrentPage() })
+			}).Disabled(strings.TrimSpace(a.newOverlayName) == "")
+		})
+		for _, ov := range a.registry.Overlays {
 			ui.Row(c.Key("set-ov-" + ov.OverlayID)).FillWidth().Justify(ui.SpaceBetween).Children(func() {
 				ui.Text(c, ov.Name+" ("+ov.OverlayID+")").FontSize(13).TextColor(p.Ink)
 				softTag(c, p, "label", fmt.Sprintf("%d nodes", ov.NodeCount))
@@ -1027,8 +1028,21 @@ func (a *application) renderSettingsExtensions(c *ui.Context, p deskColors) {
 		}
 	})
 	surface(c, p).Children(func() {
-		ui.Text(c, fmt.Sprintf("Edge Vocabulary (%d)", len(a.graphData.EdgeTypes))).FontSize(14).FontWeight(600).TextColor(p.Ink)
-		for _, et := range a.graphData.EdgeTypes {
+		ui.Text(c, fmt.Sprintf("Edge Vocabulary (%d)", len(a.registry.EdgeTypes))).FontSize(14).FontWeight(600).TextColor(p.Ink)
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			components.TextBox(c, &a.newEdgeName, components.TextBoxOptions{}).Placeholder("New relationship type").Grow(1)
+			quietButton(c, p, nil, "Add type", func() {
+				name := strings.TrimSpace(a.newEdgeName)
+				for _, et := range a.registry.EdgeTypes {
+					if strings.EqualFold(et.Name, name) {
+						a.errMsg = "That relationship type already exists."
+						return
+					}
+				}
+				a.submitAction("POST", "/api/v1/graph/edge-types", store.EdgeTypeDef{Name: name, Description: "Custom edge", Color: "#93A8F8", Directed: true}, nil, func() { a.newEdgeName = ""; a.refreshCurrentPage() })
+			}).Disabled(strings.TrimSpace(a.newEdgeName) == "")
+		})
+		for _, et := range a.registry.EdgeTypes {
 			ui.Row(c.Key("set-et-" + et.Name)).FillWidth().Justify(ui.SpaceBetween).Children(func() {
 				ui.Text(c, et.Name+" — "+et.Description).FontSize(12.5).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1)
 				if et.PropagatesClosure {
@@ -1043,7 +1057,7 @@ func (a *application) renderSettingsExtensions(c *ui.Context, p deskColors) {
 
 func (a *application) renderSettingsData(c *ui.Context, p deskColors) {
 	pageTitle(c, p, "Data")
-	ui.Text(c, "Managed local PostgreSQL 16 backing SMASH pm_* immutable tables and sm_* companion extensions.").FontSize(13.5).TextColor(p.Muted)
+	ui.Text(c, "Local storage for memories, execution steps and source projections.").FontSize(13.5).TextColor(p.Muted)
 	surface(c, p).Children(func() {
 		ui.Text(c, "PostgreSQL: "+a.status.PostgresVersion).FontSize(13).TextColor(p.Ink)
 		ui.Text(c, "Home Directory: "+a.cfgView.HomeDir).FontSize(13).TextColor(p.Muted).Selectable()

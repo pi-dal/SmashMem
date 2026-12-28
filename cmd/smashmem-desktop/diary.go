@@ -13,13 +13,35 @@ import (
 // Navigation keeps identifiers only. Reopening a projection must recheck both
 // the Diary revision and the currently admitted evidence.
 type graphLocation struct {
-	overview            bool
+	// focus is a direct link from a conversation, artifact or source list.
+	focus, projection   string
 	selected, query     string
 	diary, anchor, step string
 }
 
 func (a *application) graphLocation() graphLocation {
 	return a.history[a.historyIndex].graph
+}
+
+func (r graphLocation) root() bool { return r.diary == "" && r.focus == "" }
+
+func (a *application) openGraphNode(id string) {
+	a.navigate(location{page: pageGraph, graph: graphLocation{focus: id, selected: id}})
+}
+
+func (a *application) openDiary(doc, anchor string) {
+	a.navigate(location{page: pageGraph, graph: graphLocation{selected: "D:" + doc, anchor: anchor}})
+}
+
+func (a *application) refreshGraph() {
+	a.graphRequest++
+	a.clearAnalysis()
+	a.graphData = store.ThreeLayerGraph{}
+	a.graphLoading, a.graphFailed = true, false
+	a.errMsg = ""
+	route := a.graphLocation()
+	route.query, route.selected = a.graphSearch, a.selectedNodeID
+	go a.loadDiary(a.graphRequest, route)
 }
 
 func (a *application) loadDiary(request uint64, route graphLocation) {
@@ -30,19 +52,24 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 		}
 		a.graphLoading = false
 		if err != nil {
-			a.inspectNode("")
+			a.graphFailed = true
 			a.errMsg = err.Error()
 			return
 		}
 		a.graphData = g
 		for _, n := range g.Nodes {
-			if n.ID == route.selected {
+			if n.ID == route.selected && (!route.root() || route.anchor == "" || n.Properties["anchor"] == route.anchor) {
 				a.inspectNode(n.ID)
 				return
 			}
 		}
 		a.inspectNode("")
-		if route.diary != "" && len(g.Nodes) > 1 {
+		if route.selected != "" {
+			a.noticeMsg = "The selected revision is unavailable. Choose a current entry."
+		}
+		if route.focus != "" && len(g.Nodes) > 0 {
+			a.inspectNode(route.focus)
+		} else if route.diary != "" && len(g.Nodes) > 1 {
 			a.inspectNode(g.Nodes[1].ID)
 		}
 	})
@@ -50,8 +77,26 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 
 func (a *application) fetchDiary(route graphLocation) (store.ThreeLayerGraph, error) {
 	var g store.ThreeLayerGraph
-	path := "/api/v1/graph/layers?limit=200&overlays=none&d=1"
-	if route.diary == "" {
+	path := "/api/v1/graph/layers?limit=200&overlays=none"
+	if route.focus != "" {
+		if err := a.getJSON(path+"&d=0&e=1&m0=1&focus="+url.QueryEscape(route.focus), &g); err != nil {
+			return store.ThreeLayerGraph{}, err
+		}
+		if route.diary != "" {
+			// An explicit source link from a memory must still refer to the
+			// same revision and the same projection on every visit.
+			m, err := a.readDiary(route.diary)
+			if err != nil {
+				return store.ThreeLayerGraph{}, err
+			}
+			if !m.Visible || m.ID != route.anchor || m.ProjectionSources[route.projection] == "" || "M0:"+m.ProjectionSources[route.projection] != route.focus {
+				return store.ThreeLayerGraph{}, errEvidence
+			}
+		}
+		return focusedEvidence(g, route)
+	}
+	path += "&d=1&visible_d=1"
+	if route.root() {
 		path += "&e=0&m0=0&q=" + url.QueryEscape(route.query)
 		if route.query == "" && route.selected != "" {
 			path += "&focus=" + url.QueryEscape(route.selected)
@@ -64,11 +109,66 @@ func (a *application) fetchDiary(route graphLocation) (store.ThreeLayerGraph, er
 	if err := a.getJSON(path+"&e=1&m0=1&focus="+url.QueryEscape(route.diary), &g); err != nil {
 		return g, err
 	}
-	var m store.Memory
-	if err := a.getJSON("/api/v1/memories/"+url.PathEscape(strings.TrimPrefix(route.diary, "D:")), &m); err != nil {
+	m, err := a.readDiary(route.diary)
+	if err != nil {
 		return store.ThreeLayerGraph{}, err
 	}
 	return diaryProjection(g, route, m)
+}
+
+func (a *application) readDiary(id string) (store.Memory, error) {
+	var m store.Memory
+	err := a.getJSON("/api/v1/memories/"+url.PathEscape(strings.TrimPrefix(id, "D:")), &m)
+	return m, err
+}
+
+var errEvidence = errors.New("This entry or its evidence is no longer available. Return to the diary graph and select it again.")
+
+// A focus hint affects ordering only. Keep the requested artifact and its
+// source, or the requested source and only its admitted execution steps.
+func focusedEvidence(g store.ThreeLayerGraph, route graphLocation) (store.ThreeLayerGraph, error) {
+	nodes := map[string]store.GraphNode{}
+	for _, n := range g.Nodes {
+		if n.Status == "visible" {
+			nodes[n.ID] = n
+		}
+	}
+	root := nodes[route.focus]
+	if root.Layer != "E" && root.Layer != "M0" {
+		return store.ThreeLayerGraph{}, errEvidence
+	}
+	if route.projection != "" {
+		root.Properties = maps.Clone(root.Properties)
+		if root.Properties == nil {
+			root.Properties = map[string]any{}
+		}
+		root.Properties["projection_ids"] = []string{route.projection}
+	}
+	out := store.ThreeLayerGraph{Nodes: []store.GraphNode{root}, Layers: []string{root.Layer}, Counts: map[string]int{root.Layer: 1}}
+	for _, e := range g.Edges {
+		if e.Extension || !e.CrossLayer || e.Kind != "anchors_to" || (e.Source != root.ID && e.Target != root.ID) {
+			continue
+		}
+		step, source := nodes[e.Source], nodes[e.Target]
+		pid, _ := step.Properties["projection_id"].(string)
+		if step.Layer != "E" || source.Layer != "M0" || pid == "" || source.RawID == "" || step.Properties["source_id"] != source.RawID || (route.projection != "" && pid != route.projection) {
+			continue
+		}
+		other := step
+		if root.Layer == "E" {
+			other = source
+		}
+		if out.Counts[other.Layer] == 0 {
+			out.Layers = append(out.Layers, other.Layer)
+		}
+		out.Nodes = append(out.Nodes, other)
+		out.Counts[other.Layer]++
+		out.Edges = append(out.Edges, e)
+	}
+	if root.Layer == "E" && len(out.Edges) == 0 {
+		return store.ThreeLayerGraph{}, errEvidence
+	}
+	return out, nil
 }
 
 // Filter again on the client when attached to an older local engine.
@@ -94,7 +194,6 @@ func diaryOnly(g store.ThreeLayerGraph) store.ThreeLayerGraph {
 // provenance filter. Only traverse edges corroborated by the pinned manifest.
 func diaryProjection(g store.ThreeLayerGraph, route graphLocation, m store.Memory) (store.ThreeLayerGraph, error) {
 	var out store.ThreeLayerGraph
-	unavailable := errors.New("This entry or its evidence is no longer available. Return to the diary graph and select it again.")
 	byID := map[string]store.GraphNode{}
 	for _, n := range g.Nodes {
 		if n.Status == "visible" {
@@ -103,7 +202,7 @@ func diaryProjection(g store.ThreeLayerGraph, route graphLocation, m store.Memor
 	}
 	root := byID[route.diary]
 	if root.Layer != "D" || !m.Visible || m.Doc != root.RawID || m.ID == "" || m.ID != route.anchor || root.Properties["anchor"] != route.anchor {
-		return out, unavailable
+		return out, errEvidence
 	}
 	out.Counts = map[string]int{}
 	add := func(n store.GraphNode) {
@@ -116,7 +215,7 @@ func diaryProjection(g store.ThreeLayerGraph, route graphLocation, m store.Memor
 	add(root)
 	var step store.GraphNode
 	for _, e := range g.Edges {
-		if e.Source != root.ID || !e.CrossLayer {
+		if e.Extension || e.Source != root.ID || !e.CrossLayer {
 			continue
 		}
 		n := byID[e.Target]
@@ -162,10 +261,10 @@ func diaryProjection(g store.ThreeLayerGraph, route graphLocation, m store.Memor
 	if step.ID != "" {
 		src, _ := step.Properties["source_id"].(string)
 		for _, e := range g.Edges {
-			if e.Source == step.ID && e.Kind == "anchors_to" && e.CrossLayer && e.Target == "M0:"+src && byID[e.Target].Layer == "M0" {
+			if !e.Extension && e.Source == step.ID && e.Kind == "anchors_to" && e.CrossLayer && e.Target == "M0:"+src && byID[e.Target].Layer == "M0" {
 				return store.ThreeLayerGraph{Nodes: []store.GraphNode{step, byID[e.Target]}, Edges: []store.GraphEdge{e}, Layers: []string{"E", "M0"}, Counts: map[string]int{"E": 1, "M0": 1}}, nil
 			}
 		}
 	}
-	return store.ThreeLayerGraph{}, unavailable
+	return store.ThreeLayerGraph{}, errEvidence
 }

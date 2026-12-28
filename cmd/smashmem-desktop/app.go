@@ -14,7 +14,6 @@ import (
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/egoist/mygo/ui"
-	"github.com/oneo-me/onevra/source/components/graph"
 	"github.com/pi-dal/smashmem/internal/api"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/daemon"
@@ -25,19 +24,19 @@ import (
 )
 
 const (
-	pageHome       = "Home"
-	pageAI         = "AI Now"
-	pageSkills     = "Skills"
-	pageIdentities = "Identities"
-	pageContext    = "Context"
-	pageArtifacts  = "Artifacts"
-	pageLibrary    = "Library"
-	pageMemories   = "Memories"
-	pageThreads    = "Threads"
-	pageGraph      = "Graph"
-	pageGuard      = "Write Guard"
-	pageAPI        = "API & MCP"
-	pageSettings   = "Settings"
+	pageHome      = "Home"
+	pageAI        = "AI Now"
+	pageSkills    = "Skills"
+	pageAgents    = "Agents"
+	pageContext   = "Context"
+	pageArtifacts = "Artifacts"
+	pageLibrary   = "Library"
+	pageMemories  = "Memories"
+	pageThreads   = "Threads"
+	pageGraph     = "Graph"
+	pageGuard     = "Write Guard"
+	pageAPI       = "API & MCP"
+	pageSettings  = "Settings"
 )
 
 const (
@@ -65,16 +64,13 @@ type statusPayload struct {
 	Stats           store.Stats          `json:"stats"`
 }
 
-type canvasHitBox struct {
-	id   string
-	rect ui.Rect
-}
-
 type location struct {
-	graph  graphLocation
-	page   string
-	thread *store.Thread
-	memory *store.Memory
+	graph           graphLocation
+	collectionQuery string
+	contextReview   bool
+	page            string
+	thread          *store.Thread
+	memory          *store.Memory
 }
 
 type application struct {
@@ -108,7 +104,7 @@ type application struct {
 	searchLoading, memoryLoading                                  bool
 	searchRequest, memoryRequest, graphRequest, collectionRequest uint64
 	aiRequest                                                     uint64
-	timelineFilter, timelineQuery                                 string
+	timelineFilter, timelineQuery, expandedJob                    string
 	homeMemories                                                  []store.Memory
 	homeThreads                                                   []store.Thread
 	collection                                                    []store.GraphNode
@@ -133,22 +129,15 @@ type application struct {
 	wmEditing bool
 	proposals []store.Proposal
 
-	// Three-Layer Graph Workbench
+	// Diary and focused evidence
 	graphData                              store.ThreeLayerGraph
-	graphMode                              int
-	forceState                             graph.State
 	diaryState, evidenceState, sourceState diaryCamera
 	graphLoading                           bool
 	pressedGraphNode                       string
-	showD                                  bool
-	showE                                  bool
-	showM0                                 bool
-	showOverlays                           bool
+	graphFailed                            bool
 	graphSearch                            string
 	selectedNodeID                         string
-	hoveredNodeID                          string
-	hitBoxes                               []canvasHitBox
-	highlightNodes                         map[string]bool
+	registry                               store.ThreeLayerGraph
 	analysisResult                         *store.AnalysisResult
 	closureResult                          *pgstore.Delivery
 	closureRequest, analyzerRequest        uint64
@@ -189,10 +178,12 @@ type application struct {
 	lastImportReport *importers.ImportReport
 
 	// Write Guard
-	guardToolInput  string
-	guardArgInput   string
-	guardIdentInput string
-	guardResult     *store.GuardCheckResponse
+	guardToolInput            string
+	guardArgInput             string
+	guardIdentInput           string
+	guardResult               *store.GuardCheckResponse
+	guardRequest, pageRequest uint64
+	guardChecking             bool
 
 	// API Inspector
 	endpoints    []api.EndpointDoc
@@ -203,6 +194,7 @@ type application struct {
 	apiBodyInput string
 	apiMethod    string
 	apiResponse  string
+	apiRequest   uint64
 
 	// Settings & Connectors & Cross-Device Sync
 	cfgView        config.Config
@@ -244,12 +236,6 @@ func newApplication(apiURL string) *application {
 		connectorTab:    "AI Tools",
 		aiModelTab:      "Magpie",
 		modelGroup:      "Recommended",
-		graphMode:       graphLayered,
-		showD:           true,
-		showE:           true,
-		showM0:          true,
-		showOverlays:    true,
-		highlightNodes:  map[string]bool{},
 		threadShowTools: true,
 		expandedTools:   map[string]bool{},
 		apiMethod:       "GET",
@@ -366,6 +352,8 @@ func (a *application) moveTo(index int) {
 		h := &a.history[a.historyIndex].graph
 		h.selected, h.query = a.selectedNodeID, a.graphSearch
 	}
+	a.history[a.historyIndex].collectionQuery = a.collectionQuery
+	a.history[a.historyIndex].contextReview = a.contextReview
 	a.historyIndex = index
 	dest := a.history[index]
 	if dest.page == pageGraph {
@@ -374,21 +362,26 @@ func (a *application) moveTo(index int) {
 	}
 	a.page, a.selectedThread, a.selectedMemory = dest.page, dest.thread, dest.memory
 	a.memHistory = nil
+	if a.page != pageGuard {
+		a.resetGuard()
+	}
 	a.memLinkOpen, a.memComposer = false, false
 	a.memLinkDst = ""
 	a.memoryRequest++
 	a.collectionRequest++
 	a.graphRequest++
 	a.clearAnalysis()
-	a.collectionQuery = ""
+	a.collectionQuery = dest.collectionQuery
 	a.searchOpen = false
 	a.threadRequest++
 	a.threadSteps, a.threadArtifacts = nil, nil
 	a.threadMsgSearch = ""
 	a.errMsg = ""
 	a.jobsOpen = false
+	a.expandedJob = ""
+	a.resetAPIResponse()
 	a.noticeMsg = ""
-	a.contextReview = false
+	a.contextReview = dest.contextReview
 	a.refreshCurrentPage()
 }
 
@@ -436,11 +429,22 @@ func (a *application) refreshAll() {
 }
 
 func (a *application) refreshCurrentPage() {
+	a.pageRequest++
 	switch a.page {
 	case pageAI:
-		if a.ai.seed != "" {
+		if a.ai.seed != "" && !a.ai.pending {
+			a.ai = assistantState{query: a.ai.query, seed: a.ai.seed}
 			a.runClosureCheck(a.ai.seed)
 		}
+	case pageGuard:
+		a.resetGuard()
+	case pageHome, pageContext:
+		a.homeMemories, a.homeThreads, a.proposals = nil, nil, nil
+		if !a.wmEditing {
+			a.wm = store.WorkingMemory{}
+			a.wmEditor = ""
+		}
+		go a.loadPageData(a.page, a.pageRequest)
 	case pageThreads:
 		a.refreshThreads()
 	case pageMemories:
@@ -450,15 +454,22 @@ func (a *application) refreshCurrentPage() {
 	case pageGraph:
 		a.refreshGraph()
 	default:
-		go a.loadPageData(a.page)
+		go a.loadPageData(a.page, a.pageRequest)
 	}
 }
 
-func (a *application) loadPageData(p string) {
+func (a *application) loadPageData(p string, request uint64) {
+	post := func(update func()) {
+		a.post(func() {
+			if request == a.pageRequest {
+				update()
+			}
+		})
+	}
 	switch p {
 	case pageSkills:
 		names, err := installedSkills(a.skillRoot)
-		a.post(func() {
+		post(func() {
 			a.skillNames = names
 			a.skillsLoaded = true
 			a.skillError = ""
@@ -468,18 +479,26 @@ func (a *application) loadPageData(p string) {
 		})
 	case pageHome, pageContext:
 		var wm store.WorkingMemory
-		_ = a.getJSON("/api/v1/working-memory", &wm)
+		err := a.getJSON("/api/v1/working-memory", &wm)
 		var pr struct {
 			Proposals []store.Proposal `json:"proposals"`
 		}
-		_ = a.getJSON("/api/v1/proposals?status=pending", &pr)
+		if err == nil {
+			err = a.getJSON("/api/v1/proposals?status=pending", &pr)
+		}
 		var memories struct{ Memories []store.Memory }
 		var threads struct{ Threads []store.Thread }
-		if p == pageHome {
-			_ = a.getJSON("/api/v1/memories?limit=16", &memories)
-			_ = a.getJSON("/api/v1/threads?limit=16", &threads)
+		if p == pageHome && err == nil {
+			err = a.getJSON("/api/v1/memories?limit=16", &memories)
+			if err == nil {
+				err = a.getJSON("/api/v1/threads?limit=16", &threads)
+			}
 		}
-		a.post(func() {
+		post(func() {
+			if err != nil {
+				a.errMsg = err.Error()
+				return
+			}
 			if !a.wmEditing {
 				a.wm = wm
 				a.wmEditor = wm.Content
@@ -499,14 +518,14 @@ func (a *application) loadPageData(p string) {
 			Requests []store.APIAuditEntry `json:"requests"`
 		}
 		_ = a.getJSON("/api/v1/audit/requests?limit=40", &aud)
-		a.post(func() {
+		post(func() {
 			a.endpoints = eps.Endpoints
 			a.auditLogs = aud.Requests
 		})
 	case pageSettings:
 		var cfg config.Config
 		if err := a.getJSON("/api/v1/config", &cfg); err == nil {
-			a.post(func() {
+			post(func() {
 				a.cfgView = cfg
 				a.llmEnabled = cfg.LLM.Enabled
 				a.llmProvider = cfg.LLM.Provider
@@ -518,11 +537,11 @@ func (a *application) loadPageData(p string) {
 		}
 		var mp llm.MagpieStatus
 		if err := a.getJSON("/api/v1/llm/magpie", &mp); err == nil {
-			a.post(func() { a.magpieStatus = mp })
+			post(func() { a.magpieStatus = mp })
 		}
 		var sy syncer.Status
 		if err := a.getJSON("/api/v1/sync/status", &sy); err == nil {
-			a.post(func() {
+			post(func() {
 				a.syncStatus = sy
 				a.syncEnabled = sy.Enabled
 				a.syncMode = sy.Mode
@@ -534,12 +553,17 @@ func (a *application) loadPageData(p string) {
 			})
 		}
 		var g store.ThreeLayerGraph
-		if err := a.getJSON("/api/v1/graph/layers?limit=5", &g); err == nil {
-			a.post(func() {
-				a.graphData.EdgeTypes = g.EdgeTypes
-				a.graphData.Overlays = g.Overlays
-			})
+		err := a.getJSON("/api/v1/graph/overlays", &g)
+		if err == nil {
+			err = a.getJSON("/api/v1/graph/edge-types", &g)
 		}
+		post(func() {
+			if err != nil {
+				a.errMsg = err.Error()
+				return
+			}
+			a.registry = g
+		})
 	}
 }
 
@@ -633,7 +657,6 @@ func (a *application) clearAnalysis() {
 	a.closureChecking = false
 	a.analysisResult = nil
 	a.closureResult = nil
-	a.highlightNodes = map[string]bool{}
 }
 
 func (a *application) inspectNode(id string) {
@@ -642,10 +665,21 @@ func (a *application) inspectNode(id string) {
 		a.noticeMsg = ""
 	}
 	a.selectedNodeID = id
+	if a.page == pageGraph && a.graphLocation().root() {
+		h := &a.history[a.historyIndex].graph
+		h.anchor = ""
+		for _, n := range a.graphData.Nodes {
+			if n.ID == id {
+				h.anchor, _ = n.Properties["anchor"].(string)
+				break
+			}
+		}
+	}
 }
 
 func (a *application) runAnalyzer(name, nodeID string) {
 	a.analyzerRequest++
+	a.analysisResult = nil
 	req := a.analyzerRequest
 	go func() {
 		var res store.AnalysisResult
@@ -659,12 +693,6 @@ func (a *application) runAnalyzer(name, nodeID string) {
 				return
 			}
 			a.analysisResult = &res
-			hl := map[string]bool{}
-			for _, id := range res.HighlightNodes {
-				hl[id] = true
-			}
-			a.highlightNodes = hl
-			a.noticeMsg = res.Summary
 		})
 	}()
 }
@@ -797,23 +825,44 @@ func (a *application) refreshThreads() {
 	}()
 }
 
+func (a *application) resetGuard() {
+	a.guardRequest++
+	a.guardChecking = false
+	a.guardResult = nil
+}
+
 func (a *application) runGuardCheckAction() {
+	a.resetGuard()
+	a.errMsg = ""
 	tool := strings.TrimSpace(a.guardToolInput)
 	if tool == "" {
+		a.errMsg = "Enter a tool name."
 		return
 	}
 	callArgs := map[string]any{}
-	for _, pair := range strings.Split(a.guardArgInput, ",") {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			callArgs[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	if strings.TrimSpace(a.guardArgInput) != "" {
+		for _, pair := range strings.Split(a.guardArgInput, ",") {
+			k, v, ok := strings.Cut(pair, "=")
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if !ok || k == "" || v == "" || callArgs[k] != nil {
+				a.errMsg = "Use comma-separated key=value pairs with unique names."
+				return
+			}
+			callArgs[k] = v
 		}
 	}
 	var idents []string
 	for _, k := range strings.Split(a.guardIdentInput, ",") {
 		if k = strings.TrimSpace(k); k != "" {
+			if callArgs[k] == nil {
+				a.errMsg = "Missing argument for identity key “" + k + "”."
+				return
+			}
 			idents = append(idents, k)
 		}
 	}
+	a.guardChecking = true
+	request := a.guardRequest
 	go func() {
 		var res store.GuardCheckResponse
 		err := a.postJSON("/api/v1/guard/check", map[string]any{
@@ -822,6 +871,10 @@ func (a *application) runGuardCheckAction() {
 			"calls":      []map[string]any{{"tool": tool, "args": callArgs}},
 		}, &res)
 		a.post(func() {
+			if request != a.guardRequest {
+				return
+			}
+			a.guardChecking = false
 			if err != nil {
 				a.errMsg = err.Error()
 				return
@@ -831,13 +884,28 @@ func (a *application) runGuardCheckAction() {
 	}()
 }
 
+func (a *application) resetAPIResponse() {
+	a.apiRequest++
+	a.apiResponse = ""
+}
+
 func (a *application) sendAPIInspectorRequest() {
+	a.resetAPIResponse()
+	reqID := a.apiRequest
+	publish := func(out string) {
+		a.post(func() {
+			if reqID == a.apiRequest {
+				a.apiResponse = out
+			}
+		})
+	}
 	method := a.apiMethod
 	path := strings.TrimSpace(a.apiPathInput)
 	if path == "" {
 		path = "/status"
 	}
 	body := strings.TrimSpace(a.apiBodyInput)
+	request := a.pageRequest
 	go func() {
 		var rdr io.Reader
 		if body != "" && method != "GET" && method != "DELETE" {
@@ -845,7 +913,7 @@ func (a *application) sendAPIInspectorRequest() {
 		}
 		req, err := http.NewRequest(method, a.apiURL+path, rdr)
 		if err != nil {
-			a.post(func() { a.apiResponse = "Error: " + err.Error() })
+			publish("Error: " + err.Error())
 			return
 		}
 		if rdr != nil {
@@ -854,7 +922,7 @@ func (a *application) sendAPIInspectorRequest() {
 		start := time.Now()
 		resp, err := a.client.Do(req)
 		if err != nil {
-			a.post(func() { a.apiResponse = "Error: " + err.Error() })
+			publish("Error: " + err.Error())
 			return
 		}
 		defer resp.Body.Close()
@@ -864,8 +932,8 @@ func (a *application) sendAPIInspectorRequest() {
 			pretty.Write(raw)
 		}
 		out := fmt.Sprintf("HTTP %d (%d ms)\n%s", resp.StatusCode, time.Since(start).Milliseconds(), pretty.String())
-		a.post(func() { a.apiResponse = out })
-		a.loadPageData(pageAPI)
+		publish(out)
+		a.loadPageData(pageAPI, request)
 	}()
 }
 

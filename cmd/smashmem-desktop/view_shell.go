@@ -1,8 +1,6 @@
 package main
 
 import (
-	"fmt"
-
 	"github.com/egoist/mygo/ui"
 	"github.com/oneo-me/onevra/source/components"
 	"github.com/oneo-me/onevra/source/icons/lucide"
@@ -27,7 +25,7 @@ var aiNav = []navSpec{
 	{pageAI, lucide.MessageCircle},
 	{pageSkills, lucide.Puzzle},
 	{pageContext, lucide.BookOpen},
-	{pageIdentities, lucide.IdCard},
+	{pageAgents, lucide.IdCard},
 }
 var systemNav = []string{pageAPI, pageSettings}
 
@@ -131,16 +129,15 @@ func (a *application) sidebar(c *ui.Context) {
 		dotCol := p.Warn
 		if a.online {
 			if a.busy {
-				statusLabel = "Syncing sessions"
+				statusLabel = "Refreshing…"
 				dotCol = p.Link
 			} else {
-				statusLabel = fmt.Sprintf("SMASH · D:%d E:%d M0:%d",
-					a.status.Stats.MemoriesD, a.status.Stats.HGArtifactsE, a.status.Stats.SourcesM0)
+				statusLabel = "Engine online"
 				dotCol = p.Ok
 			}
 		}
 		ui.Row(c.Key("status-pill")).FillWidth().Padding(8, 12).AlignItems(ui.Center).Gap(10).
-			Cursor(ui.CursorPointer).OnClick(func() { a.jobsOpen = !a.jobsOpen }).Children(func() {
+			Focusable().Cursor(ui.CursorPointer).OnClick(func() { a.jobsOpen = !a.jobsOpen }).Children(func() {
 			ui.Box(c).Size(8, 8).Radius(999).Background(dotCol).Shrink(0)
 			ui.Text(c, statusLabel).FontSize(13).TextColor(p.Ink).SingleLine().Ellipsis("…")
 		})
@@ -291,8 +288,8 @@ func (a *application) workspace(c *ui.Context) {
 			a.viewAssistant(c, p)
 		case pageSkills:
 			a.viewSkills(c, p)
-		case pageIdentities:
-			a.viewIdentities(c, p)
+		case pageAgents:
+			a.viewAgents(c, p)
 		case pageContext:
 			a.viewContext(c, p)
 		case pageArtifacts, pageLibrary:
@@ -302,7 +299,7 @@ func (a *application) workspace(c *ui.Context) {
 		case pageThreads:
 			a.viewThreads(c, p)
 		case pageGraph:
-			a.viewThreeLayerGraph(c, p)
+			a.viewDiaryGraph(c, p)
 		case pageGuard:
 			a.viewGuard(c, p)
 		case pageAPI:
@@ -340,7 +337,7 @@ func (a *application) renderJobsPopover(c *ui.Context, p deskColors) {
 		ui.Row(c).FillWidth().Padding(6, 0, 0, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).AlignItems(ui.Center).Gap(8).
 			Cursor(ui.CursorPointer).OnClick(func() { a.jobsOpen = false; a.selectPage(pageAPI) }).Children(func() {
 			components.Icon(c, lucide.Clock()).Size(14, 14).TextColor(p.Muted)
-			ui.Text(c, "Run history & API logs").FontSize(12.5).TextColor(p.Ink)
+			ui.Text(c, "View API request log").FontSize(12.5).TextColor(p.Ink)
 		})
 	})
 }
@@ -390,7 +387,11 @@ func (a *application) renderSearchModal(c *ui.Context, p deskColors) {
 					for _, node := range a.searchNodes {
 						ui.Row(c.Key(node.ID)).FillWidth().Padding(10, 12).AlignItems(ui.Center).Gap(10).Children(func() {
 							ui.Text(c, node.Label).FontSize(14).TextColor(p.Ink).MinWidth(0).Grow(1).SingleLine().Ellipsis("…")
-							quietButton(c, p, lucide.GitGraph(), "View in graph", func() { a.openGraphNode(node.ID) })
+							if node.Status == "visible" {
+								quietButton(c, p, lucide.GitGraph(), "View in graph", func() { a.openGraphNode(node.ID) })
+							} else {
+								softTag(c, p, "warn", "Withheld")
+							}
 						})
 					}
 					for _, t := range a.searchThreads {

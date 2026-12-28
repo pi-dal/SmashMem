@@ -130,7 +130,7 @@ func (a *application) viewHome(c *ui.Context, p deskColors) {
 					count int
 					page  string
 				}{
-					{"M0 · Sources", st.SourcesM0, pageLibrary}, {"E · Artifacts", st.HGArtifactsE, pageArtifacts}, {"D · Memories", st.MemoriesD, pageMemories}, {"Threads", st.Threads, pageThreads},
+					{"D · Memories", st.MemoriesD, pageMemories}, {"E · Artifacts", st.HGArtifactsE, pageArtifacts}, {"M0 · Sources", st.SourcesM0, pageLibrary}, {"Threads", st.Threads, pageThreads},
 				} {
 					cell := ui.Row(c.Key(item.label)).Grow(1).MinWidth(0).Padding(8, 10).Radius(10).Gap(10).AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable().OnClick(func() { a.selectPage(item.page) })
 					if cell.Hovered() || cell.FocusVisible() {
@@ -145,7 +145,7 @@ func (a *application) viewHome(c *ui.Context, p deskColors) {
 			ui.Text(c, fmt.Sprintf("%d projections  ·  %d hyperedges  ·  %d memory links", st.ProjectionsM0, st.HGHyperedgesE, st.LinksD)).FontSize(13).TextColor(p.Muted).Padding(0, 10)
 		})
 		if len(a.proposals) > 0 {
-			a.reviewProposals(c, p)
+			quietButton(c, p, lucide.List(), fmt.Sprintf("Review proposals (%d)", len(a.proposals)), func() { a.selectPage(pageContext); a.contextReview = true })
 		}
 		a.timeline(c, p)
 	})
@@ -153,7 +153,7 @@ func (a *application) viewHome(c *ui.Context, p deskColors) {
 
 func (a *application) timeline(c *ui.Context, p deskColors) {
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
-		for _, tab := range []struct{ key, label string }{{"", "All timeline"}, {"memory", "Memories"}, {"activity", "My activity"}} {
+		for _, tab := range []struct{ key, label string }{{"", "All timeline"}, {"memory", "Memories"}, {"activity", "Activity"}} {
 			pillTab(c, p, tab.label, a.timelineFilter == tab.key, func() { a.timelineFilter = tab.key })
 		}
 		ui.Spacer(c)
@@ -163,16 +163,17 @@ func (a *application) timeline(c *ui.Context, p deskColors) {
 		title, kind string
 		at          time.Time
 		dest        location
+		job         *store.Job
 	}
 	var events []event
 	for _, m := range a.homeMemories {
-		events = append(events, event{m.Title, "Memory", m.CreatedAt, location{page: pageMemories, memory: &m}})
+		events = append(events, event{title: m.Title, kind: "Memory", at: m.CreatedAt, dest: location{page: pageMemories, memory: &m}})
 	}
 	for _, t := range a.homeThreads {
-		events = append(events, event{t.Title, "Thread", t.UpdatedAt, location{page: pageThreads, thread: &t}})
+		events = append(events, event{title: t.Title, kind: "Thread", at: t.UpdatedAt, dest: location{page: pageThreads, thread: &t}})
 	}
 	for _, j := range a.jobs {
-		events = append(events, event{j.Kind + " · " + j.Summary, "Activity", j.UpdatedAt, location{page: pageAPI}})
+		events = append(events, event{title: j.Kind + " · " + j.Summary, kind: "Activity", at: j.UpdatedAt, job: &j})
 	}
 	sort.SliceStable(events, func(i, j int) bool { return events[i].at.After(events[j].at) })
 	q := strings.ToLower(strings.TrimSpace(a.timelineQuery))
@@ -187,7 +188,17 @@ func (a *application) timeline(c *ui.Context, p deskColors) {
 				last = day
 				ui.Text(c, day).FontSize(13).TextColor(p.Tertiary).Padding(10, 4)
 			}
-			ui.Row(c).FillWidth().Padding(10, 4).AlignItems(ui.Center).Gap(12).Cursor(ui.CursorPointer).OnClick(func() { a.navigate(ev.dest) }).Children(func() {
+			ui.Row(c).FillWidth().Padding(10, 4).AlignItems(ui.Center).Gap(12).Focusable().Cursor(ui.CursorPointer).OnClick(func() {
+				if ev.job != nil {
+					if a.expandedJob == ev.job.JobID {
+						a.expandedJob = ""
+					} else {
+						a.expandedJob = ev.job.JobID
+					}
+					return
+				}
+				a.navigate(ev.dest)
+			}).Children(func() {
 				icon := lucide.Clock()
 				if ev.kind == "Thread" {
 					icon = lucide.MessageCircle()
@@ -195,9 +206,23 @@ func (a *application) timeline(c *ui.Context, p deskColors) {
 					icon = lucide.Lightbulb()
 				}
 				components.Icon(c, icon).Size(16, 16).TextColor(p.Muted)
+				if ev.job != nil {
+					softTag(c, p, "neutral", ev.job.Status)
+				}
 				ui.Text(c, ev.title).FontSize(14).TextColor(p.Ink).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 				ui.Text(c, ev.at.Local().Format("15:04")).FontSize(12).TextColor(p.Tertiary).Shrink(0)
 			})
+			if ev.job != nil && a.expandedJob == ev.job.JobID {
+				surface(c, p).Children(func() {
+					ui.Text(c, ev.title).FontSize(14).TextColor(p.Ink).Selectable()
+					if ev.job.Target != "" {
+						ui.Text(c, ev.job.Target).FontSize(13).TextColor(p.Muted).Selectable()
+					}
+					if ev.job.ErrorText != "" {
+						ui.Text(c, ev.job.ErrorText).FontSize(13).TextColor(p.Danger).Selectable()
+					}
+				})
+			}
 		}
 		if last == "" {
 			ui.Text(c, "No matching activity").FontSize(14).TextColor(p.Muted)

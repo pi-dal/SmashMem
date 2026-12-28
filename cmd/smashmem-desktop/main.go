@@ -95,7 +95,7 @@ func main() {
 				},
 			},
 			{
-				Label: "Three-Layer Graph",
+				Label: "Diary graph",
 				Icon:  menuIcon(lucide.GitGraph()),
 				Click: func(*mygo.MenuItem, *mygo.Window) {
 					win.Show()
@@ -124,7 +124,7 @@ func main() {
 			ID:             "smashmem-tray",
 			Icon:           trayTemplateIconPNG(),
 			IconIsTemplate: true,
-			ToolTip:        "SmashMem — Three-Layer Graph Memory",
+			ToolTip:        "SmashMem",
 			Menu:           menu,
 		})
 

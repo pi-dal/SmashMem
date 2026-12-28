@@ -29,6 +29,8 @@ type GraphEdge struct {
 	ID                string `json:"id"`
 	Source            string `json:"source"`
 	Target            string `json:"target"`
+	TargetAnchor      string `json:"target_anchor,omitempty"`
+	Extension         bool   `json:"extension,omitempty"`
 	Kind              string `json:"kind"` // requires, corrects, supplements, supersedes, related, vis_to_out, anchors_to, ext, overlay
 	CrossLayer        bool   `json:"cross_layer"`
 	PropagatesClosure bool   `json:"propagates_closure"`
@@ -48,13 +50,14 @@ type ThreeLayerGraph struct {
 
 // GraphQueryOptions filters which layers, overlays, and node caps are included in the 3-layer graph snapshot.
 type GraphQueryOptions struct {
-	IncludeD        bool
-	IncludeE        bool
-	IncludeM0       bool
-	IncludeOverlays []string // empty means all enabled overlays
-	LimitPerLayer   int
-	Query           string
-	Focus           string // Fully qualified node to prioritize in the bounded view.
+	IncludeD         bool
+	VisibleDiaryOnly bool // Apply the Diary visibility gate before the per-layer cap.
+	IncludeE         bool
+	IncludeM0        bool
+	IncludeOverlays  []string // empty means all enabled overlays
+	LimitPerLayer    int
+	Query            string
+	Focus            string // Fully qualified node to prioritize in the bounded view.
 }
 
 // Artifact IDs are unique only inside a session.
@@ -167,6 +170,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
 			LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
 			WHERE d.scope=$1 AND e.status='active'
+				AND (NOT $7 OR pm_entry_reason($1,e.doc_id,e.revision,e.eid) IS NULL)
 				AND ($3='' OR strpos(lower(d.doc_id),$3)>0 OR
 					(pm_entry_reason($1,e.doc_id,e.revision,e.eid) IS NULL AND strpos(lower(concat_ws(' ',mm.title,e.body)),$3)>0))
 			ORDER BY ('D:'||d.doc_id=$4) DESC,
@@ -177,7 +181,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				   SELECT projection_id FROM pm_hg_artifacts WHERE scope=$1 AND session_id=$5 AND artifact_id=$6
 				 )))) DESC,
 				COALESCE(mm.created_at, now()) DESC, d.doc_id DESC
-			LIMIT $2`, s.scope, opt.LimitPerLayer, qFilter, opt.Focus, focusSession, focusArt)
+			LIMIT $2`, s.scope, opt.LimitPerLayer, qFilter, opt.Focus, focusSession, focusArt, opt.VisibleDiaryOnly)
 		if err != nil {
 			return res, err
 		}
@@ -422,8 +426,12 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 
 	// 5. Intra-D SMASH Typed Links (pm_links)
 	if opt.IncludeD {
-		if err := s.forEachDiaryLink(ctx, func(src, kind, dst string) {
-			addEdge("D:"+src, "D:"+dst, kind, false, edgeTypeClosure[kind], edgeTypeColor[kind])
+		if err := s.forEachDiaryLink(ctx, func(src, kind string, dst pgstore.Anchor) {
+			before := len(res.Edges)
+			addEdge("D:"+src, "D:"+dst.Doc, kind, false, edgeTypeClosure[kind], edgeTypeColor[kind])
+			if len(res.Edges) > before {
+				res.Edges[before].TargetAnchor = dst.String()
+			}
 		}); err != nil {
 			return res, err
 		}
@@ -455,26 +463,40 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 
 	// 7. Cross-Layer Provenance Edges: D -> E -> M0 and D -> M0
 	if opt.IncludeD && (opt.IncludeE || opt.IncludeM0) {
+		var docs []string
+		for _, n := range res.Nodes {
+			if n.Layer == "D" {
+				docs = append(docs, n.RawID)
+			}
+		}
 		mrows, err := s.db.Query(ctx, `
-			SELECT em.doc_id, p.projection_id, p.source_id
+			SELECT em.doc_id, p.projection_id, p.source_id,
+			       EXISTS (SELECT 1 FROM pm_hg_artifacts a WHERE a.scope=em.scope AND a.projection_id=em.projection_id)
 			FROM pm_entry_manifest em
 			JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
 			JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
-			WHERE em.scope=$1`, s.scope)
-		if err == nil {
-			for mrows.Next() {
-				var doc, projID, srcID string
-				if mrows.Scan(&doc, &projID, &srcID) == nil {
-					if nodes := eProjToArt[projID]; len(nodes) > 0 {
-						for _, node := range nodes {
-							addEdge("D:"+doc, node, "provenance", true, false, "#3451b2")
-						}
-					} else if opt.IncludeM0 {
-						addEdge("D:"+doc, "M0:"+srcID, "anchors_to", true, false, "#3451b2")
-					}
-				}
+			WHERE em.scope=$1 AND em.doc_id=ANY($2)`, s.scope, docs)
+		if err != nil {
+			return res, err
+		}
+		for mrows.Next() {
+			var doc, projID, srcID string
+			var hasStep bool
+			if err := mrows.Scan(&doc, &projID, &srcID, &hasStep); err != nil {
+				mrows.Close()
+				return res, err
 			}
-			mrows.Close()
+			if nodes := eProjToArt[projID]; len(nodes) > 0 {
+				for _, node := range nodes {
+					addEdge("D:"+doc, node, "provenance", true, false, "#3451b2")
+				}
+			} else if opt.IncludeM0 && (!opt.IncludeE || !hasStep) {
+				// A step outside the window is not a manually authored memory.
+				addEdge("D:"+doc, "M0:"+srcID, "anchors_to", true, false, "#3451b2")
+			}
+		}
+		if err := mrows.Err(); err != nil {
+			return res, err
 		}
 	}
 	if opt.IncludeE && opt.IncludeM0 {
@@ -495,7 +517,12 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			if xrows.Scan(&sl, &sid, &dl, &did, &et) == nil {
 				src := resolveNode(sl, sid)
 				dst := resolveNode(dl, did)
-				addEdge(src, dst, et, sl != dl, edgeTypeClosure[et], edgeTypeColor[et])
+				// User-defined edges never prove a projection or expand kernel closure.
+				before := len(res.Edges)
+				addEdge(src, dst, et, sl != dl, false, edgeTypeColor[et])
+				if len(res.Edges) > before {
+					res.Edges[before].Extension = true
+				}
 			}
 		}
 		xrows.Close()
