@@ -71,6 +71,7 @@ type canvasHitBox struct {
 }
 
 type location struct {
+	graph  graphLocation
 	page   string
 	thread *store.Thread
 	memory *store.Memory
@@ -133,24 +134,27 @@ type application struct {
 	proposals []store.Proposal
 
 	// Three-Layer Graph Workbench
-	graphData                       store.ThreeLayerGraph
-	graphMode                       int
-	forceState                      graph.State
-	showD                           bool
-	showE                           bool
-	showM0                          bool
-	showOverlays                    bool
-	graphSearch                     string
-	selectedNodeID                  string
-	hoveredNodeID                   string
-	hitBoxes                        []canvasHitBox
-	highlightNodes                  map[string]bool
-	analysisResult                  *store.AnalysisResult
-	closureResult                   *pgstore.Delivery
-	closureRequest, analyzerRequest uint64
-	closureChecking                 bool
-	newEdgeName                     string
-	newOverlayName                  string
+	graphData                              store.ThreeLayerGraph
+	graphMode                              int
+	forceState                             graph.State
+	diaryState, evidenceState, sourceState diaryCamera
+	graphLoading                           bool
+	pressedGraphNode                       string
+	showD                                  bool
+	showE                                  bool
+	showM0                                 bool
+	showOverlays                           bool
+	graphSearch                            string
+	selectedNodeID                         string
+	hoveredNodeID                          string
+	hitBoxes                               []canvasHitBox
+	highlightNodes                         map[string]bool
+	analysisResult                         *store.AnalysisResult
+	closureResult                          *pgstore.Delivery
+	closureRequest, analyzerRequest        uint64
+	closureChecking                        bool
+	newEdgeName                            string
+	newOverlayName                         string
 
 	// Memories (Layer D)
 	memories       []store.Memory
@@ -341,7 +345,7 @@ func (a *application) selectPage(p string) {
 }
 
 func (a *application) navigate(dest location) {
-	if dest.page == a.page && dest.thread == nil && a.selectedThread == nil && dest.memory == nil && a.selectedMemory == nil {
+	if dest.page == a.page && dest.page != pageGraph && dest.thread == nil && a.selectedThread == nil && dest.memory == nil && a.selectedMemory == nil {
 		a.refreshCurrentPage()
 		return
 	}
@@ -358,8 +362,16 @@ func (a *application) moveTo(index int) {
 		a.aiRequest++
 		a.ai = assistantState{query: a.ai.query, seed: a.ai.seed}
 	}
+	if a.page == pageGraph {
+		h := &a.history[a.historyIndex].graph
+		h.selected, h.query = a.selectedNodeID, a.graphSearch
+	}
 	a.historyIndex = index
 	dest := a.history[index]
+	if dest.page == pageGraph {
+		a.selectedNodeID, a.graphSearch = dest.graph.selected, dest.graph.query
+		a.pressedGraphNode = ""
+	}
 	a.page, a.selectedThread, a.selectedMemory = dest.page, dest.thread, dest.memory
 	a.memHistory = nil
 	a.memLinkOpen, a.memComposer = false, false

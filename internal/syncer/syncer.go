@@ -50,13 +50,13 @@ type Bundle struct {
 	MemoryMeta     []MemoryMetaRow    `json:"memory_meta"`
 
 	// Companion SmashMem state
-	Threads       []ThreadRow       `json:"threads"`
-	Overlays      []OverlayRow      `json:"overlays"`
-	OverlayNodes  []OverlayNodeRow  `json:"overlay_nodes"`
-	OverlayEdges  []OverlayEdgeRow  `json:"overlay_edges"`
-	ExtEdgeTypes  []ExtEdgeTypeRow  `json:"ext_edge_types"`
-	ExtLinks      []ExtLinkRow      `json:"ext_links"`
-	WorkingMemory []WorkingMemRow   `json:"working_memory"`
+	Threads       []ThreadRow      `json:"threads"`
+	Overlays      []OverlayRow     `json:"overlays"`
+	OverlayNodes  []OverlayNodeRow `json:"overlay_nodes"`
+	OverlayEdges  []OverlayEdgeRow `json:"overlay_edges"`
+	ExtEdgeTypes  []ExtEdgeTypeRow `json:"ext_edge_types"`
+	ExtLinks      []ExtLinkRow     `json:"ext_links"`
+	WorkingMemory []WorkingMemRow  `json:"working_memory"`
 }
 
 type SourceRow struct {
@@ -481,14 +481,20 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		}
 		rows.Close()
 	}
-	if rows, err := db.Query(ctx, `SELECT doc_id, revision, src_eid, kind, dst_doc_id, dst_revision, dst_eid FROM pm_links WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r LinkRow
-			if rows.Scan(&r.DocID, &r.Revision, &r.SrcEID, &r.Kind, &r.DstDocID, &r.DstRevision, &r.DstEID) == nil {
-				b.Links = append(b.Links, r)
-			}
+	links, err := db.Query(ctx, `SELECT doc_id, revision, src_eid, kind, dst_doc, dst_revision, dst_eid FROM pm_links WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, err
+	}
+	for links.Next() {
+		var r LinkRow
+		if err := links.Scan(&r.DocID, &r.Revision, &r.SrcEID, &r.Kind, &r.DstDocID, &r.DstRevision, &r.DstEID); err != nil {
+			links.Close()
+			return Bundle{}, err
 		}
-		rows.Close()
+		b.Links = append(b.Links, r)
+	}
+	if err := links.Err(); err != nil {
+		return Bundle{}, err
 	}
 	if rows, err := db.Query(ctx, `SELECT doc_id, revision, projection_id FROM pm_manifest WHERE scope=$1`, scope); err == nil {
 		for rows.Next() {
@@ -706,7 +712,7 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		}
 	}
 	for _, r := range b.Links {
-		_, err := tx.Exec(ctx, `INSERT INTO pm_links (scope, doc_id, revision, src_eid, kind, dst_doc_id, dst_revision, dst_eid)
+		_, err := tx.Exec(ctx, `INSERT INTO pm_links (scope, doc_id, revision, src_eid, kind, dst_doc, dst_revision, dst_eid)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
 			scope, r.DocID, r.Revision, r.SrcEID, r.Kind, r.DstDocID, r.DstRevision, r.DstEID)
 		if err != nil {

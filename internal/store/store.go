@@ -373,15 +373,17 @@ func (s *Store) GetMemory(ctx context.Context, doc string, rev int, eid string) 
 		return Memory{}, err
 	}
 	// Links
-	lrows, err := s.db.Query(ctx, `SELECT src_eid, kind, dst_doc_id, dst_revision, dst_eid FROM pm_links WHERE scope=$1 AND doc_id=$2 AND revision=$3 AND src_eid=$4`, s.scope, doc, rev, eid)
-	if err == nil {
-		defer lrows.Close()
-		for lrows.Next() {
-			var l pgstore.Link
-			if lrows.Scan(&l.Src, &l.Kind, &l.Dst.Doc, &l.Dst.Revision, &l.Dst.EID) == nil {
-				m.Links = append(m.Links, l)
-			}
-		}
+	lrows, err := s.db.Query(ctx, `SELECT src_eid, kind, dst_doc, dst_revision, dst_eid FROM pm_links WHERE scope=$1 AND doc_id=$2 AND revision=$3 AND src_eid=$4`, s.scope, doc, rev, eid)
+	if err != nil {
+		return Memory{}, err
+	}
+	var l pgstore.Link
+	_, err = pgx.ForEachRow(lrows, []any{&l.Src, &l.Kind, &l.Dst.Doc, &l.Dst.Revision, &l.Dst.EID}, func() error {
+		m.Links = append(m.Links, l)
+		return nil
+	})
+	if err != nil {
+		return Memory{}, err
 	}
 	return m, nil
 }
@@ -1233,6 +1235,24 @@ type GuardCheckResponse struct {
 	Checked  int            `json:"records_checked"`
 }
 
+// Graph and guard must see the same typed links on current Diary revisions.
+func (s *Store) forEachDiaryLink(ctx context.Context, visit func(src, kind, dst string)) error {
+	rows, err := s.db.Query(ctx, `
+		SELECT l.doc_id, l.kind, l.dst_doc
+		FROM pm_links l
+		JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision
+		WHERE l.scope=$1`, s.scope)
+	if err != nil {
+		return err
+	}
+	var src, kind, dst string
+	_, err = pgx.ForEachRow(rows, []any{&src, &kind, &dst}, func() error {
+		visit(src, kind, dst)
+		return nil
+	})
+	return err
+}
+
 // EvaluateWriteGuard projects live Layer-D active entries + typed links into SMASH/core/guard and evaluates tool calls.
 func (s *Store) EvaluateWriteGuard(ctx context.Context, req GuardCheckRequest) (GuardCheckResponse, error) {
 	rows, err := s.db.Query(ctx, `
@@ -1259,19 +1279,10 @@ func (s *Store) EvaluateWriteGuard(ctx context.Context, req GuardCheckRequest) (
 			Valid: reason == nil,
 		})
 	}
-	lrows, err := s.db.Query(ctx, `
-		SELECT l.doc_id, l.kind, l.dst_doc_id
-		FROM pm_links l
-		JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision
-		WHERE l.scope=$1`, s.scope)
-	if err == nil {
-		defer lrows.Close()
-		for lrows.Next() {
-			var src, kind, dst string
-			if lrows.Scan(&src, &kind, &dst) == nil {
-				gs.Links = append(gs.Links, guard.Link{Source: src, Kind: kind, Target: dst})
-			}
-		}
+	if err := s.forEachDiaryLink(ctx, func(src, kind, dst string) {
+		gs.Links = append(gs.Links, guard.Link{Source: src, Kind: kind, Target: dst})
+	}); err != nil {
+		return GuardCheckResponse{}, err
 	}
 
 	kind := req.Kind

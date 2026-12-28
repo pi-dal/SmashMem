@@ -150,7 +150,9 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = s.LinkMemories(ctx, m1.Doc, pgstore.Requires, m2.Doc)
+	if _, err := s.LinkMemories(ctx, m1.Doc, pgstore.Requires, m2.Doc); err != nil {
+		t.Fatal(err)
+	}
 	_ = s.UpsertOverlayNode(ctx, store.OverlayNode{
 		OverlayID: "entities", NodeID: "ent-pgstore", Label: "SMASH/pgstore", NodeType: "component", AnchorLayer: "D", AnchorID: m2.Doc,
 	})
@@ -203,7 +205,7 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 				// The graph camera processes resize events once per timestamp.
 				tt.Advance(16 * time.Millisecond)
 				tt.Frame()
-				if a.page == pageGraph && a.graphMode == graphForce {
+				if a.page == pageGraph && a.graphLocation().overview && a.graphMode == graphForce {
 					before := a.forceState.Zoom()
 					if err := tt.Click("Fit graph"); err != nil {
 						t.Fatal(err)
@@ -303,6 +305,37 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		a.goBack()
 	})
 	a.selectPage(pageGraph)
+	waitCondition(t, tt, func() bool { return len(a.graphData.Nodes) > 0 })
+	if !visible("Diary graph") || len(a.graphData.Nodes) != 2 || len(a.graphData.Edges) != 1 || a.graphData.Edges[0].Kind != "requires" {
+		t.Fatalf("Graph should open on linked Diary entries only, got %v %v %v", a.graphData.Counts, a.graphData.Edges, tt.Texts())
+	}
+	checkView("diary")
+	click("SmashMem Three-Layer Extensible Graph")
+	checkView("diary-selected")
+	click("Dig into evidence")
+	waitCondition(t, tt, func() bool { return visible("proj-pi-demo-1") })
+	if len(a.graphData.Nodes) != 2 || a.graphData.Counts["E"] != 1 || a.graphData.Counts["M0"] != 0 {
+		t.Fatalf("expected only the entry and its projected step, got %v", a.graphData.Counts)
+	}
+	wideZoom := a.evidenceState.Zoom()
+	tt.SetSize(1040, 680)
+	tt.Advance(32 * time.Millisecond)
+	tt.Frame()
+	if a.evidenceState.Zoom() >= wideZoom {
+		t.Error("evidence nodes remain outside the smaller viewport")
+	}
+	checkView("diary-evidence")
+	click("Dig to source")
+	waitCondition(t, tt, func() bool { return visible("M0:src-pi-demo") })
+	if len(a.graphData.Nodes) != 2 || a.graphData.Counts["M0"] != 1 || !visible("Open conversation") {
+		t.Fatalf("expected the selected step and its source, got %v", a.graphData.Counts)
+	}
+	checkView("diary-source")
+	click("Evidence")
+	waitCondition(t, tt, func() bool { return visible("proj-pi-demo-1") })
+	click("Diary graph")
+	waitCondition(t, tt, func() bool { return visible("D:mem-arch") && visible("Dig into evidence") })
+	click("All layers")
 	waitCondition(t, tt, func() bool { return len(a.graphData.Nodes) >= 4 })
 	tt.Frame()
 	checkView("graph-default")
@@ -676,6 +709,8 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 		tt.Key(0, ui.KeyEscape)
 		tt.Frame()
 		click("Graph")
+		waitCondition(t, tt, func() bool { return visible("Diary graph") })
+		click("All layers")
 		waitCondition(t, tt, func() bool { return visible("Audit") })
 	})
 	t.Run("keyboard history", func(t *testing.T) {
@@ -882,6 +917,65 @@ func TestDesktopAppAllPagesAndThreeLayerGraph(t *testing.T) {
 	a.sendAPIInspectorRequest()
 	waitCondition(t, tt, func() bool { return a.apiResponse != "" })
 	checkView("api-try-it")
+
+	// Independent manual entries have M0 projections but no execution steps.
+	// Use linked, revision-pinned records to exercise a denser Diary network.
+	for i, title := range []string{
+		"Local workspace", "Daily brief", "Search index", "Session import", "Evidence review",
+		"Sync policy", "Shared folder", "Conflict resolution", "Offline edits", "Revision history",
+		"Source tracking", "Byte offsets", "Step identity", "Withdrawal", "Closure checks",
+		"Reading view", "Keyboard shortcuts", "Search filters", "Pinned decisions", "Graph navigation",
+	} {
+		in := store.AddMemoryInput{Doc: fmt.Sprintf("note-%d", i), Title: title, Body: title + " · local project notes", UnitType: []string{"decision", "fact", "procedure", "insight"}[i%4]}
+		if i > 0 {
+			parent := i - i%5
+			if i%5 == 0 {
+				parent = 0
+			}
+			in.Links = []pgstore.Link{{Src: "e1", Kind: pgstore.Requires, Dst: pgstore.Anchor{Doc: fmt.Sprintf("note-%d", parent), Revision: 1, EID: "e1"}}}
+		}
+		if _, err := s.AddMemory(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.selectPage(pageGraph)
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if len(a.graphData.Nodes) != 20 || len(a.graphData.Edges) != 19 || visible("REPEATABLE READ Closure Snapshot") {
+		t.Fatalf("missing or withheld Diary entries: %v", a.graphData.Counts)
+	}
+	checkView("diary-network")
+	click("Graph navigation")
+	checkView("diary-focus")
+	click("Dig into evidence")
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if a.graphData.Counts["M0"] != 1 || a.graphData.Counts["E"] != 0 || visible("Dig to source") {
+		t.Fatalf("manual entry must point directly to its source: %v", a.graphData.Counts)
+	}
+	if !tt.HasText("proj-mem") {
+		t.Error("manual source missing its projection ID")
+	}
+	checkView("diary-direct")
+	source := a.graphData.Nodes[1].RawID
+	a.goBack()
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if err := s.PG().WithdrawSource(ctx, s.Scope(), source); err != nil {
+		t.Fatal(err)
+	}
+	a.goForward()
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if a.errMsg == "" || len(a.graphData.Nodes) != 0 || visible("Graph navigation") || visible("M0:"+source) {
+		t.Fatal("reopened projection did not fail closed")
+	}
+	if visible("Projection") || visible("Diary entries") {
+		t.Error("unavailable projection shows an empty inspector")
+	}
+	checkView("diary-unavailable")
+	a.goBack()
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	click("Search diary")
+	tt.Type("Sync policy")
+	waitCondition(t, tt, func() bool { return !a.graphLoading && len(a.graphData.Nodes) == 1 && visible("Sync policy") })
+	checkView("diary-search")
 }
 
 // A page should keep the window's appearance even on top of artwork

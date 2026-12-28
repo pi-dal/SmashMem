@@ -37,6 +37,34 @@ func openTestStore(t *testing.T) *store.Store {
 	return s
 }
 
+func TestDiaryLinksSurviveEditsAndPropagateWithdrawal(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	for _, doc := range []string{"root", "left", "right"} {
+		if _, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: doc, Body: doc}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dst := range []string{"left", "right"} {
+		if _, err := s.LinkMemories(ctx, "root", pgstore.Requires, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := s.GetMemory(ctx, "root", 0, "e1")
+	if err != nil || len(root.Links) != 2 {
+		t.Errorf("missing links after second edit: %v %v", root.Links, err)
+	}
+	for _, src := range root.ProjectionSources {
+		if err := s.PG().WithdrawSource(ctx, s.Scope(), src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp, err := s.EvaluateWriteGuard(ctx, store.GuardCheckRequest{})
+	if err != nil || len(resp.Withheld) != 3 {
+		t.Errorf("expected withdrawal across root and dependencies, got %v %v", resp.Withheld, err)
+	}
+}
+
 func TestThreeLayerGraphClosureBacktraceAndWriteGuard(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
@@ -113,6 +141,14 @@ func TestThreeLayerGraphClosureBacktraceAndWriteGuard(t *testing.T) {
 		t.Fatalf("expected revision 2 after linking, got %d", m1Linked.Revision)
 	}
 
+	if len(m1Linked.Links) != 1 || m1Linked.Links[0].Dst.Doc != m2.Doc {
+		t.Errorf("missing Diary link in revision: %v", m1Linked.Links)
+	}
+	blast, err := s.RunAnalyzer(ctx, "blast_radius", store.AnalysisRequest{NodeID: "D:mem-rr"})
+	if err != nil || len(blast.HighlightNodes) != 2 {
+		t.Errorf("reverse Diary link missing: %v %v", blast.HighlightNodes, err)
+	}
+
 	// 3. Register a custom overlay + custom edge type and build ThreeLayerGraph.
 	if _, err := s.UpsertOverlay(ctx, store.OverlayDef{
 		OverlayID:   "architecture",
@@ -159,6 +195,16 @@ func TestThreeLayerGraphClosureBacktraceAndWriteGuard(t *testing.T) {
 	}
 	if g.Counts["D"] != 2 || g.Counts["E"] != 2 || g.Counts["M0"] != 1 || g.Counts["OVERLAY"] < 1 {
 		t.Fatalf("unexpected 3-layer counts: %+v", g.Counts)
+	}
+
+	linked := false
+	for _, edge := range g.Edges {
+		if edge.Source == "D:mem-restore" && edge.Target == "D:mem-rr" && edge.Kind == "requires" {
+			linked = true
+		}
+	}
+	if !linked {
+		t.Error("missing Diary graph edge")
 	}
 
 	// 4. Verify SearchFTS + ReadDelivery closure includes both m1 and m2.

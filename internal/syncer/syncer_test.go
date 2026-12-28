@@ -117,4 +117,18 @@ func TestCrossDeviceFolderSyncConvergenceAndClosureIntegrity(t *testing.T) {
 	if _, err := storeB.GetMemory(ctx, "mem-from-a-round2", 0, "e1"); err != nil {
 		t.Fatalf("Bug #3: Device B missing mem-from-a-round2 after round 2 sync: %v", err)
 	}
+
+	if _, err := storeA.LinkMemories(ctx, "mem-from-a-round2", "requires", "mem-from-b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncA.SyncNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncB.SyncNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	del, err := storeB.ReadDelivery(ctx, []string{"mem-from-a-round2"})
+	if err != nil || len(del.Closure.Nodes) != 2 {
+		t.Fatalf("lost Diary dependency across sync: %v %v", del.Closure.Nodes, err)
+	}
 }

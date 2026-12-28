@@ -422,19 +422,10 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 
 	// 5. Intra-D SMASH Typed Links (pm_links)
 	if opt.IncludeD {
-		lrows, err := s.db.Query(ctx, `
-			SELECT l.doc_id, l.kind, l.dst_doc_id
-			FROM pm_links l
-			JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision
-			WHERE l.scope=$1`, s.scope)
-		if err == nil {
-			for lrows.Next() {
-				var src, kind, dst string
-				if lrows.Scan(&src, &kind, &dst) == nil {
-					addEdge("D:"+src, "D:"+dst, kind, false, edgeTypeClosure[kind], edgeTypeColor[kind])
-				}
-			}
-			lrows.Close()
+		if err := s.forEachDiaryLink(ctx, func(src, kind, dst string) {
+			addEdge("D:"+src, "D:"+dst, kind, false, edgeTypeClosure[kind], edgeTypeColor[kind])
+		}); err != nil {
+			return res, err
 		}
 	}
 

@@ -38,11 +38,16 @@ func collectionPath(page, escapedQuery string) string {
 }
 
 func (a *application) openGraphNode(id string) {
-	a.graphSearch = ""
 	a.showD, a.showE, a.showM0 = true, true, true
 	a.searchOpen = false
-	a.inspectNode(id)
-	a.selectPage(pageGraph)
+	overview := !strings.HasPrefix(id, "D:")
+	if a.page == pageGraph && overview && a.graphLocation().overview {
+		a.graphSearch = ""
+		a.inspectNode(id)
+		a.refreshGraph()
+		return
+	}
+	a.navigate(location{page: pageGraph, graph: graphLocation{overview: overview, selected: id}})
 }
 
 func (a *application) refreshCollection() {
@@ -134,6 +139,14 @@ func (a *application) refreshGraph() {
 	a.graphRequest++
 	a.graphData = store.ThreeLayerGraph{}
 	request := a.graphRequest
+	a.errMsg = ""
+	if route := a.graphLocation(); !route.overview {
+		route.query, route.selected = a.graphSearch, a.selectedNodeID
+		a.graphLoading = true
+		go a.loadDiary(request, route)
+		return
+	}
+	a.graphLoading = false
 	path := fmt.Sprintf("/api/v1/graph/layers?d=%s&e=%s&m0=%s&q=%s", bool01(a.showD), bool01(a.showE), bool01(a.showM0), url.QueryEscape(a.graphSearch))
 	if !a.showOverlays {
 		path += "&overlays=none"

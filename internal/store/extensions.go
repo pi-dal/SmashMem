@@ -441,15 +441,20 @@ func (blastRadiusAnalyzer) Run(ctx context.Context, s *Store, req AnalysisReques
 		SELECT DISTINCT l.doc_id
 		FROM pm_links l
 		JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision
-		WHERE l.scope=$1 AND l.dst_doc_id=$2 AND NOT $3`, s.scope, cleanID, execution)
-	if err == nil {
-		defer lrows.Close()
-		for lrows.Next() {
-			var doc string
-			if lrows.Scan(&doc) == nil {
-				highlight["D:"+doc] = true
-			}
+		WHERE l.scope=$1 AND l.dst_doc=$2 AND NOT $3`, s.scope, cleanID, execution)
+	if err != nil {
+		return AnalysisResult{}, err
+	}
+	defer lrows.Close()
+	for lrows.Next() {
+		var doc string
+		if err := lrows.Scan(&doc); err != nil {
+			return AnalysisResult{}, err
 		}
+		highlight["D:"+doc] = true
+	}
+	if err := lrows.Err(); err != nil {
+		return AnalysisResult{}, err
 	}
 	nodes := sortedKeys(highlight)
 	return AnalysisResult{

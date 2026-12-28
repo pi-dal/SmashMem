@@ -18,11 +18,16 @@ const (
 )
 
 func (a *application) viewThreeLayerGraph(c *ui.Context, p deskColors) {
+	if !a.graphLocation().overview {
+		a.viewDiaryGraph(c, p)
+		return
+	}
 	ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Background(p.GraphCanvas).Children(func() {
 		// Canvas and inspector share the same semantic palette.
 		ui.Column(c).Grow(1).MinWidth(0).FillHeight().MinHeight(0).Background(p.GraphCanvas).Children(func() {
 			// Floating calm top pill toolbar
 			ui.Row(c).FillWidth().Wrap().Padding(20, 16, 10, 16).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+				quietButton(c, p, lucide.Network(), "Diary graph", func() { a.selectPage(pageGraph) })
 				sunbeam.Segmented(c, &a.graphMode, "3-Layer", "Force").Label("Graph layout").Shrink(0)
 
 				ui.Row(c).AlignItems(ui.Center).Gap(5).Shrink(0).Children(func() {
@@ -59,7 +64,7 @@ func (a *application) viewThreeLayerGraph(c *ui.Context, p deskColors) {
 			// Interactive Stage: Custom Bezier Three-Layer Painter OR Force Network
 			ui.Box(c).Grow(1).FillWidth().MinHeight(0).Padding(4, 16, 12, 16).Children(func() {
 				if a.graphMode == graphForce {
-					a.renderForceGraph(c, p)
+					a.renderNetwork(c, p, &a.forceState, false)
 				} else {
 					a.renderBezierThreeLayerCanvas(c, p)
 				}
@@ -394,10 +399,19 @@ func (a *application) paintThreeLayerCanvas(paint *ui.Painter, r ui.Rect, p desk
 	}
 }
 
-func (a *application) renderForceGraph(c *ui.Context, p deskColors) {
+func (a *application) renderNetwork(c *ui.Context, p deskColors, state *graph.State, diary bool) {
 	data := graph.Data{
 		Nodes: make([]graph.Node, 0, len(a.graphData.Nodes)),
 		Edges: make([]graph.Edge, 0, len(a.graphData.Edges)),
+	}
+	// At overview scale label hubs and the active node. Leaf labels
+	// reappear on hover or zoom, and full titles stay in the inspector.
+	degree := map[string]int{}
+	if diary && len(a.graphData.Nodes) > 12 && state.Zoom() < 0.65 {
+		for _, e := range a.graphData.Edges {
+			degree[e.Source]++
+			degree[e.Target]++
+		}
 	}
 	for _, n := range a.graphData.Nodes {
 		col := p.LayerM0
@@ -415,7 +429,16 @@ func (a *application) renderForceGraph(c *ui.Context, p deskColors) {
 		if a.highlightNodes[n.ID] {
 			col = p.Ok
 		}
+		var size float32
+		if diary {
+			col, size = diaryNodeStyle(p, n, n.ID == a.selectedNodeID)
+			if len(degree) > 0 && degree[n.ID] <= 1 && n.ID != a.selectedNodeID && n.ID != state.Hovered() {
+				n.Label = ""
+				size = 12
+			}
+		}
 		data.Nodes = append(data.Nodes, graph.Node{
+			Size:       size,
 			ID:         n.ID,
 			Label:      n.Label,
 			Group:      n.Layer,
@@ -437,9 +460,22 @@ func (a *application) renderForceGraph(c *ui.Context, p deskColors) {
 			Style:  graph.EdgeStyle{Color: edgeCol, Distance: 115, Width: 1.2, Opacity: 0.45},
 		})
 	}
-	ui.Column(c).Fill().Clip().Radius(14).Background(p.GraphCanvas).Border(1, p.Border).Children(func() {
-		graph.View(c, &a.forceState, data, graph.Options{
-			Label:     "SmashMem Three-Layer Force Graph",
+	forces := graph.Forces{}
+	if diary && len(data.Nodes) > 12 {
+		forces = graph.Forces{Repel: -500, Collision: 39}
+	}
+	frame := ui.Column(c).Fill().Clip().Radius(14).Background(p.GraphCanvas).Border(1, p.Border)
+	if diary && len(data.Nodes) <= 3 {
+		frame.Padding(48, 32)
+	}
+	frame.Children(func() {
+		label := "SmashMem Three-Layer Force Graph"
+		if diary {
+			label = "Diary network"
+		}
+		canvas := graph.View(c, state, data, graph.Options{
+			Label:     label,
+			Forces:    forces,
 			EmptyText: "No graph nodes loaded",
 			Palette: &graph.Palette{
 				Node:          p.LayerM0,
@@ -451,11 +487,32 @@ func (a *application) renderForceGraph(c *ui.Context, p deskColors) {
 			},
 			Open: func(id string) {
 				a.inspectNode(id)
-				if strings.HasPrefix(id, "D:") {
+				if diary {
+					a.dig(id)
+				} else if strings.HasPrefix(id, "D:") {
 					a.runAnalyzer("backtrace", id)
 				}
 			},
 		})
+		if diary {
+			canvas.ObserveInput(func(ev ui.InputEvent) {
+				switch ev.Kind {
+				case ui.InputPointerDown:
+					if ev.Button == 0 {
+						a.pressedGraphNode = state.Hovered()
+					}
+				case ui.InputPointerMove:
+					if a.pressedGraphNode != state.Hovered() {
+						a.pressedGraphNode = ""
+					}
+				case ui.InputPointerUp:
+					if ev.Button == 0 && a.pressedGraphNode != "" && a.pressedGraphNode == state.Hovered() {
+						a.inspectNode(a.pressedGraphNode)
+					}
+					a.pressedGraphNode = ""
+				}
+			})
+		}
 	})
 }
 
