@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -32,6 +33,151 @@ func TestDiaryCanvasClick(t *testing.T) {
 	tt.Frame()
 	if a.graphLocation().diary != "D:note" {
 		t.Error("double-click should dig into the selected entry")
+	}
+}
+
+func TestDiaryGraphHighlightsAndLayerColors(t *testing.T) {
+	a := newApplication("")
+	a.graphData = store.ThreeLayerGraph{
+		Nodes: []store.GraphNode{
+			{ID: "D:a", Layer: "D", SubKind: "decision", Label: "A", Status: "visible"},
+			{ID: "D:b", Layer: "D", SubKind: "insight", Label: "B", Status: "visible"},
+			{ID: "D:c", Layer: "D", SubKind: "fact", Label: "C", Status: "visible"},
+		},
+		Edges: []store.GraphEdge{
+			{Source: "D:a", Target: "D:b", Kind: "requires"},
+		},
+	}
+
+	// Selection spotlights the active node and its 1-hop neighbor only.
+	a.selectedNodeID = "D:a"
+	got, kind := a.activeGraphHighlights()
+	if kind != "" || !got["D:a"] || !got["D:b"] || got["D:c"] {
+		t.Fatalf("unexpected selection spotlight: %v %q", got, kind)
+	}
+
+	// Analysis results override selection spotlight with exact highlighted nodes.
+	a.analysisResult = &store.AnalysisResult{
+		Analyzer:       "backtrace",
+		HighlightNodes: []string{"D:a", "D:c"},
+	}
+	got, kind = a.activeGraphHighlights()
+	if kind != "Backtrace" || !got["D:a"] || got["D:b"] || !got["D:c"] {
+		t.Fatalf("unexpected backtrace highlight: %v %q", got, kind)
+	}
+
+	// Projection views keep D, E and M0 visually distinct in both appearances.
+	for _, dark := range []bool{false, true} {
+		p := desktopPalette(dark)
+		d, e, m0 := projectionLayerColor(p, "D"), projectionLayerColor(p, "E"), projectionLayerColor(p, "M0")
+		if d == e || e == m0 || d == m0 {
+			t.Errorf("dark=%v: colliding projection layer colors D=%v E=%v M0=%v", dark, d, e, m0)
+		}
+	}
+}
+
+func TestDiaryGraphClusteringAnd2D3DSwitch(t *testing.T) {
+	a := newApplication("")
+	a.page = pageGraph
+	titles := []string{
+		"Local workspace", "Daily brief", "Search index", "Session import", "Evidence review",
+		"Sync policy", "Shared folder", "Conflict resolution", "Offline edits", "Revision history",
+		"Source tracking", "Byte offsets", "Step identity", "Withdrawal", "Closure checks",
+		"Reading view", "Keyboard shortcuts", "Search filters", "Pinned decisions", "Graph navigation",
+	}
+	for i, title := range titles {
+		id := "D:" + title
+		a.graphData.Nodes = append(a.graphData.Nodes, store.GraphNode{
+			ID: id, RawID: title, Layer: "D",
+			SubKind: []string{"decision", "fact", "procedure", "insight"}[i%4],
+			Label:   title, Subtitle: "rev 1 manual", Status: "visible",
+			Properties: map[string]any{"anchor": title + "@1#e1"},
+		})
+		if i > 0 {
+			parent := i - i%5
+			if i%5 == 0 {
+				parent = 0
+			}
+			a.graphData.Edges = append(a.graphData.Edges, store.GraphEdge{
+				Source: id, Target: "D:" + titles[parent], Kind: "requires", PropagatesClosure: true,
+			})
+		}
+	}
+
+	tt := ui.NewTester(a.view, 1280, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+
+	if got := a.diaryState.ClusterCount(); got != 4 {
+		t.Fatalf("expected 4 semantic clusters on 20-node 4-hub network, got %d (%+v)", got, a.diaryState.Clusters())
+	}
+	if !tt.HasText("4\u00A0clusters") {
+		t.Errorf("status pill missing cluster count: %v", tt.Texts())
+	}
+
+	dir := t.TempDir()
+	if env := os.Getenv("SMASHMEM_CAPTURE_DIR"); env != "" {
+		dir = env
+	}
+	savePNG(t, dir, "cluster-2d-light.png", tt)
+	checkSurface(t, tt, "cluster-2d-light", false)
+
+	tt.SetDark(true)
+	tt.Frame()
+	savePNG(t, dir, "cluster-2d-dark.png", tt)
+	checkSurface(t, tt, "cluster-2d-dark", true)
+
+	// Switch to 3D mode via the Sunbeam segmented toggle.
+	if err := tt.Click("3D"); err != nil {
+		t.Fatalf("click 3D: %v", err)
+	}
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+	if !a.graph3D {
+		t.Fatal("clicking 3D did not enable 3D mode")
+	}
+	savePNG(t, dir, "cluster-3d-dark.png", tt)
+	checkSurface(t, tt, "cluster-3d-dark", true)
+
+	tt.SetDark(false)
+	tt.Frame()
+	savePNG(t, dir, "cluster-3d-light.png", tt)
+	checkSurface(t, tt, "cluster-3d-light", false)
+
+	// Select a node in 3D mode and verify spotlight renders cleanly.
+	a.inspectNode("D:Graph navigation")
+	tt.Frame()
+	savePNG(t, dir, "cluster-3d-selected-light.png", tt)
+
+	// Test 3D stratified layer projection view (D -> E -> M0).
+	a.selectedNodeID = ""
+	a.history = append(a.history, location{page: pageGraph, graph: graphLocation{diary: "D:Local workspace", anchor: "Local workspace@1#e1"}})
+	a.historyIndex = len(a.history) - 1
+	a.graphData = store.ThreeLayerGraph{
+		Nodes: []store.GraphNode{
+			{ID: "D:Local workspace", RawID: "Local workspace", Layer: "D", SubKind: "decision", Label: "Local workspace", Status: "visible"},
+			{ID: "E:s/a1", RawID: "a1", Layer: "E", SubKind: "message", Label: "Check workspace layout", Status: "visible"},
+			{ID: "M0:src1", RawID: "src1", Layer: "M0", SubKind: "pi", Label: "Original pi session", Status: "visible"},
+		},
+		Edges: []store.GraphEdge{
+			{Source: "D:Local workspace", Target: "E:s/a1", Kind: "provenance", CrossLayer: true},
+			{Source: "E:s/a1", Target: "M0:src1", Kind: "anchors_to", CrossLayer: true},
+		},
+	}
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+	savePNG(t, dir, "projection-3d-light.png", tt)
+	tt.SetDark(true)
+	tt.Frame()
+	savePNG(t, dir, "projection-3d-dark.png", tt)
+
+	if err := tt.Click("2D"); err != nil {
+		t.Fatalf("click 2D: %v", err)
+	}
+	tt.Frame()
+	if a.graph3D {
+		t.Fatal("clicking 2D did not return to 2D mode")
 	}
 }
 

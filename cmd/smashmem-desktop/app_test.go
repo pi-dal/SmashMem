@@ -1218,11 +1218,101 @@ func TestBespokeIconsAndEmbeddedDesktopEngineLifecycle(t *testing.T) {
 	a := newApplication("http://127.0.0.1:1") // unreachable so it boots in-process
 	tt := ui.NewTester(a.view, 1024, 700)
 	a.bootOrAttach(cfg)
+	tt.Frame()
+	if !a.showBootScreen() {
+		t.Fatal("expected boot loading screen while embedded kernel is starting")
+	}
 	waitCondition(t, tt, func() bool {
 		if a.errMsg != "" {
 			t.Fatalf("bootOrAttach error: %s", a.errMsg)
 		}
-		return a.online && a.embeddedMode && a.status.Status == "ok"
+		return a.online && a.embeddedMode && a.status.Status == "ok" && !a.showBootScreen()
 	})
 	a.shutdown()
+}
+
+func TestBootLoadingScreenLifecycle(t *testing.T) {
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/status":
+			<-release
+			_ = json.NewEncoder(w).Encode(statusPayload{
+				Status: "ok",
+				Stats:  store.Stats{MemoriesD: 12, HGArtifactsE: 40, SourcesM0: 8, Threads: 5},
+			})
+		case "/api/v1/jobs":
+			_, _ = w.Write([]byte(`{"jobs":[]}`))
+		case "/api/v1/working-memory":
+			_ = json.NewEncoder(w).Encode(store.WorkingMemory{
+				DayKey:  "2026-12-29",
+				Source:  "manual",
+				Content: "Ready workspace brief",
+			})
+		case "/api/v1/proposals":
+			_, _ = w.Write([]byte(`{"proposals":[]}`))
+		case "/api/v1/memories":
+			_, _ = w.Write([]byte(`{"memories":[]}`))
+		case "/api/v1/threads":
+			_, _ = w.Write([]byte(`{"threads":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	a := newApplication(ts.URL)
+	var shellShowingBoot []bool
+	a.onBootChange = func(show bool) { shellShowingBoot = append(shellShowingBoot, show) }
+	tt := ui.NewTester(a.view, 1280, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+
+	a.bootOrAttach(config.Default())
+	waitCondition(t, tt, func() bool { return a.bootStep == 2 && a.showBootScreen() })
+	if _, ok := tt.Find("Add memory"); ok {
+		t.Fatal("empty Home workspace rendered before kernel and initial snapshot finished")
+	}
+	if !tt.HasText("Verifying provenance store…") {
+		t.Fatalf("expected verifying status on boot screen, got %v", tt.Texts())
+	}
+
+	dir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+	tt.SetDark(false)
+	tt.Frame()
+	checkSurface(t, tt, "boot-light", false)
+	savePNG(t, dir, "boot-loading-light.png", tt)
+
+	tt.SetDark(true)
+	tt.Frame()
+	checkSurface(t, tt, "boot-dark", true)
+	savePNG(t, dir, "boot-loading-dark.png", tt)
+
+	close(release)
+	waitCondition(t, tt, func() bool { return !a.showBootScreen() })
+	if !tt.HasText("Ready workspace brief") || !tt.HasText("Add memory") {
+		t.Fatalf("home did not enter with loaded snapshot: %v", tt.Texts())
+	}
+	if len(shellShowingBoot) < 2 || !shellShowingBoot[0] || shellShowingBoot[len(shellShowingBoot)-1] {
+		t.Fatalf("unexpected boot visibility transitions: %v", shellShowingBoot)
+	}
+
+	// Verify failure state renders Retry + Continue offline cleanly.
+	a.bootError = "postgres exited with status 1"
+	tt.SetDark(false)
+	tt.Frame()
+	checkSurface(t, tt, "boot-error-light", false)
+	savePNG(t, dir, "boot-error-light.png", tt)
+	if !tt.HasText("Engine failed to start") || !tt.HasText("Retry") || !tt.HasText("Continue offline") {
+		t.Fatalf("boot error UI incomplete: %v", tt.Texts())
+	}
+	if err := tt.Click("Continue offline"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.showBootScreen() {
+		t.Fatal("Continue offline did not dismiss boot screen")
+	}
 }

@@ -1,0 +1,2066 @@
+package main
+
+import (
+	"fmt"
+	"hash/fnv"
+	"math"
+	"slices"
+	"sort"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/oneo-me/onevra/source/components/gesture"
+	"github.com/pi-dal/smashmem/internal/store"
+)
+
+const (
+	geMinZoom        = 0.12
+	geMaxZoom        = 6.0
+	geDefaultYaw     = 0.62
+	geDefaultPitch   = 0.44
+	geFocalLength    = 780.0
+	geFitPadding     = 64.0
+	geClickTolerance = 4.0
+	geLabelMaxWidth  = 144.0
+	geLabelSize      = 11.5
+	geLabelGap       = 6.0
+	geClusterSize    = 12.0
+)
+
+type graphClusterSummary struct {
+	ID      int
+	Label   string
+	HubID   string
+	Layer   string
+	Count   int
+	Members []string
+	Color   ui.Color
+}
+
+type simNode struct {
+	id, label, layer, subKind string
+	x, y, z                   float64
+	vx, vy                    float64
+	pinned                    bool
+	cluster                   int
+	degree                    int
+	isHub                     bool
+	baseColor                 ui.Color
+	fillColor                 ui.Color
+	labelColor                ui.Color
+	diameter                  float32
+	highlighted               bool
+	selected                  bool
+	dimmed                    bool
+	fitted                    string
+	fittedWidth               float32
+	measuredFor               string
+}
+
+type simEdge struct {
+	source, target    int
+	kind              string
+	crossLayer        bool
+	propagatesClosure bool
+	interCluster      bool
+	highlighted       bool
+	dimmed            bool
+	color             ui.Color
+	width             float32
+	opacity           float32
+}
+
+type simCluster struct {
+	id          int
+	label       string
+	hubIndex    int
+	layer       string
+	members     []int
+	cx, cy, cz  float64
+	radius      float64
+	color       ui.Color
+	fittedLabel string
+	labelWidth  float32
+}
+
+type projectedPoint struct {
+	sx, sy float64
+	camZ   float64
+	scale  float64
+}
+
+type geGesture uint8
+
+const (
+	geGestureNone geGesture = iota
+	geGesturePan
+	geGestureOrbit
+	geGestureNodePending
+	geGestureNode
+)
+
+type clusterGraphState struct {
+	initialized bool
+	topoKey     uint64
+	isRoot      bool
+	is3D        bool
+	dark        bool
+
+	nodes    []simNode
+	edges    []simEdge
+	clusters []simCluster
+	adj      [][]int
+
+	// 2D & 3D camera state
+	panX, panY           float64
+	zoom, targetZoom     float64
+	targetPanX           float64
+	targetPanY           float64
+	yaw, pitch           float64
+	targetYaw            float64
+	targetPitch          float64
+	width, height        float64
+	ready, settled       bool
+	simAlpha             float64
+	userInteracted       bool
+	lastFrame, lastAdv   time.Time
+	reduceMotion         bool
+
+	// Hover & gesture state
+	hovered     int
+	gesture     geGesture
+	dragIndex   int
+	startX      float64
+	startY      float64
+	lastX       float64
+	lastY       float64
+	moved       bool
+	pressClicks int
+	nav         gesture.Navigation
+
+	// Cached screen projections for hit testing
+	screenPts []projectedPoint
+}
+
+func (s *clusterGraphState) init() {
+	if s.initialized {
+		return
+	}
+	s.initialized = true
+	s.zoom, s.targetZoom = 1, 1
+	s.yaw, s.targetYaw = geDefaultYaw, geDefaultYaw
+	s.pitch, s.targetPitch = geDefaultPitch, geDefaultPitch
+	s.hovered = -1
+}
+
+func (s *clusterGraphState) Hovered() string {
+	if s.hovered < 0 || s.hovered >= len(s.nodes) {
+		return ""
+	}
+	return s.nodes[s.hovered].id
+}
+
+func (s *clusterGraphState) Zoom() float32 {
+	return float32(s.zoom)
+}
+
+func (s *clusterGraphState) Settled() bool {
+	return s.settled
+}
+
+func (s *clusterGraphState) ClusterCount() int {
+	return len(s.clusters)
+}
+
+func (s *clusterGraphState) Clusters() []graphClusterSummary {
+	out := make([]graphClusterSummary, 0, len(s.clusters))
+	for _, cl := range s.clusters {
+		hubID := ""
+		if cl.hubIndex >= 0 && cl.hubIndex < len(s.nodes) {
+			hubID = s.nodes[cl.hubIndex].id
+		}
+		members := make([]string, 0, len(cl.members))
+		for _, idx := range cl.members {
+			members = append(members, s.nodes[idx].id)
+		}
+		out = append(out, graphClusterSummary{
+			ID:      cl.id,
+			Label:   cl.label,
+			HubID:   hubID,
+			Layer:   cl.layer,
+			Count:   len(cl.members),
+			Members: members,
+			Color:   cl.color,
+		})
+	}
+	return out
+}
+
+func (s *clusterGraphState) Fit() {
+	if s.is3D {
+		s.targetYaw = geDefaultYaw
+		s.targetPitch = geDefaultPitch
+		if s.reduceMotion {
+			s.yaw, s.pitch = s.targetYaw, s.targetPitch
+		}
+	}
+	s.fitCamera(false)
+}
+
+// clusterTintColor returns a restrained, Sunbeam warm-ink-harmonized cluster
+// tint derived strictly from the active theme tokens.
+func clusterTintColor(p deskColors, idx int) ui.Color {
+	palette := []ui.Color{
+		p.Link,
+		p.Ok,
+		p.Warn,
+		p.LayerE.Mix(p.Ok, 0.45),
+		p.Warn.Mix(p.Link, 0.48),
+		p.Muted,
+	}
+	return palette[idx%len(palette)]
+}
+
+func hashID(s string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum32()
+}
+
+func topologyHash(nodes []store.GraphNode, edges []store.GraphEdge, isRoot bool) uint64 {
+	h := fnv.New64a()
+	if isRoot {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+	for _, n := range nodes {
+		_, _ = h.Write([]byte(n.ID))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(n.Layer))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(n.SubKind))
+		_, _ = h.Write([]byte{0})
+	}
+	for _, e := range edges {
+		_, _ = h.Write([]byte(e.Source))
+		_, _ = h.Write([]byte{1})
+		_, _ = h.Write([]byte(e.Target))
+		_, _ = h.Write([]byte{1})
+		_, _ = h.Write([]byte(e.Kind))
+		_, _ = h.Write([]byte{0})
+	}
+	return h.Sum64()
+}
+
+// sync reconciles application graph data, clustering, styling, and mode with
+// the retained simulation and camera state.
+func (s *clusterGraphState) sync(
+	c *ui.Context,
+	p deskColors,
+	route graphLocation,
+	g store.ThreeLayerGraph,
+	selectedID string,
+	highlights map[string]bool,
+	is3D bool,
+	dark bool,
+) {
+	s.init()
+	s.reduceMotion = c.Preferences().ReduceMotion || c.Instant()
+	s.dark = dark
+	modeChanged := s.is3D != is3D
+	s.is3D = is3D
+	isRoot := route.root()
+
+	key := topologyHash(g.Nodes, g.Edges, isRoot)
+	topoChanged := key != s.topoKey || len(s.nodes) != len(g.Nodes)
+	if topoChanged {
+		s.rebuildTopology(p, route, g)
+		s.topoKey = key
+		s.isRoot = isRoot
+		s.ready = false
+		s.userInteracted = false
+		s.hovered = -1
+		s.simAlpha = 1.0
+		s.settled = false
+		// Run deterministic initial ticks so layout starts clustered immediately.
+		ticks := 150
+		if len(s.nodes) <= 3 {
+			ticks = 60
+		}
+		for range ticks {
+			s.stepSimulation()
+		}
+		s.assign3DZ(isRoot)
+		s.simAlpha = 0.08
+		if s.reduceMotion || len(s.nodes) <= 3 {
+			s.settled = true
+			s.simAlpha = 0
+		}
+	} else if modeChanged {
+		// Refit smoothly when switching between 2D and 3D so the whole
+		// constellation stays centered in the viewport.
+		s.userInteracted = false
+		if s.is3D {
+			s.targetYaw, s.targetPitch = geDefaultYaw, geDefaultPitch
+			if s.reduceMotion {
+				s.yaw, s.pitch = s.targetYaw, s.targetPitch
+			}
+		}
+		if s.width > 0 && s.height > 0 {
+			s.fitCamera(s.reduceMotion)
+		}
+	}
+
+	s.applyStyling(c, p, route, selectedID, highlights)
+}
+
+func (s *clusterGraphState) rebuildTopology(p deskColors, route graphLocation, g store.ThreeLayerGraph) {
+	nCount := len(g.Nodes)
+	index := make(map[string]int, nCount)
+	nodes := make([]simNode, 0, nCount)
+	for _, n := range g.Nodes {
+		if _, dup := index[n.ID]; dup || n.ID == "" {
+			continue
+		}
+		index[n.ID] = len(nodes)
+		nodes = append(nodes, simNode{
+			id:      n.ID,
+			label:   n.Label,
+			layer:   n.Layer,
+			subKind: n.SubKind,
+		})
+	}
+	adj := make([][]int, len(nodes))
+	edges := make([]simEdge, 0, len(g.Edges))
+	for _, e := range g.Edges {
+		si, ok1 := index[e.Source]
+		ti, ok2 := index[e.Target]
+		if !ok1 || !ok2 || si == ti {
+			continue
+		}
+		edges = append(edges, simEdge{
+			source:            si,
+			target:            ti,
+			kind:              e.Kind,
+			crossLayer:        e.CrossLayer,
+			propagatesClosure: e.PropagatesClosure,
+		})
+		adj[si] = append(adj[si], ti)
+		adj[ti] = append(adj[ti], si)
+		nodes[si].degree++
+		nodes[ti].degree++
+	}
+
+	s.nodes = nodes
+	s.edges = edges
+	s.adj = adj
+	s.clusters = detectClusters(p, route.root(), nodes, edges)
+
+	for i := range s.edges {
+		e := &s.edges[i]
+		e.interCluster = s.nodes[e.source].cluster != s.nodes[e.target].cluster
+	}
+	for _, cl := range s.clusters {
+		if cl.hubIndex >= 0 && cl.hubIndex < len(s.nodes) {
+			s.nodes[cl.hubIndex].isHub = true
+		}
+	}
+
+	s.seedPositions(route.root())
+	s.updateClusterGeometry()
+	s.screenPts = make([]projectedPoint, len(s.nodes))
+}
+
+// detectClusters partitions nodes into cohesive, deterministic communities.
+// Projection views group by SMASH layer (D / E / M0); the Diary network uses
+// greedy modularity optimization so hub-and-leaf neighborhoods form readable
+// constellations instead of a uniform hairball.
+func detectClusters(p deskColors, isRoot bool, nodes []simNode, edges []simEdge) []simCluster {
+	n := len(nodes)
+	if n == 0 {
+		return nil
+	}
+
+	if !isRoot {
+		byLayer := map[string][]int{}
+		for i, nd := range nodes {
+			byLayer[nd.layer] = append(byLayer[nd.layer], i)
+		}
+		var clusters []simCluster
+		for _, spec := range []struct{ layer, label string }{
+			{"D", "D · Diary"},
+			{"E", "E · Step"},
+			{"M0", "M0 · Source"},
+		} {
+			members := byLayer[spec.layer]
+			if len(members) == 0 {
+				continue
+			}
+			cid := len(clusters)
+			hub := members[0]
+			for _, idx := range members {
+				nodes[idx].cluster = cid
+				if nodes[idx].degree > nodes[hub].degree {
+					hub = idx
+				}
+			}
+			clusters = append(clusters, simCluster{
+				id:       cid,
+				label:    spec.label,
+				hubIndex: hub,
+				layer:    spec.layer,
+				members:  members,
+				color:    projectionLayerColor(p, spec.layer),
+			})
+		}
+		return clusters
+	}
+
+	// Build weighted undirected adjacency for modularity clustering.
+	type wEdge struct {
+		to int
+		w  float64
+	}
+	wAdj := make([][]wEdge, n)
+	kWeight := make([]float64, n)
+	totalW := 0.0
+	for _, e := range edges {
+		w := 1.0
+		if e.propagatesClosure {
+			w = 1.5
+		}
+		wAdj[e.source] = append(wAdj[e.source], wEdge{to: e.target, w: w})
+		wAdj[e.target] = append(wAdj[e.target], wEdge{to: e.source, w: w})
+		kWeight[e.source] += w
+		kWeight[e.target] += w
+		totalW += w
+	}
+
+	// Connected components first.
+	comp := make([]int, n)
+	for i := range comp {
+		comp[i] = -1
+	}
+	var components [][]int
+	for i := 0; i < n; i++ {
+		if comp[i] >= 0 {
+			continue
+		}
+		cid := len(components)
+		queue := []int{i}
+		comp[i] = cid
+		var members []int
+		for head := 0; head < len(queue); head++ {
+			u := queue[head]
+			members = append(members, u)
+			for _, nb := range wAdj[u] {
+				if comp[nb.to] < 0 {
+					comp[nb.to] = cid
+					queue = append(queue, nb.to)
+				}
+			}
+		}
+		components = append(components, members)
+	}
+
+	comm := make([]int, n)
+	for i := range comm {
+		comm[i] = i
+	}
+
+	// Group isolated nodes by SubKind so unlinked notes stay calmly organized.
+	isolatedByKind := map[string][]int{}
+	for _, members := range components {
+		if len(members) == 1 {
+			u := members[0]
+			kind := nodes[u].subKind
+			if kind == "" {
+				kind = "fact"
+			}
+			isolatedByKind[kind] = append(isolatedByKind[kind], u)
+			continue
+		}
+		if len(members) <= 5 {
+			root := members[0]
+			for _, u := range members {
+				comm[u] = root
+			}
+			continue
+		}
+
+		// Louvain-style 1-level greedy modularity optimization within large components.
+		compTotalW := 0.0
+		for _, u := range members {
+			compTotalW += kWeight[u]
+		}
+		m2 := compTotalW // 2*m
+		if m2 <= 0 {
+			continue
+		}
+		const gamma = 1.15
+		sigmaTot := map[int]float64{}
+		for _, u := range members {
+			comm[u] = u
+			sigmaTot[u] = kWeight[u]
+		}
+
+		// Deterministic processing order: lower-degree leaves first, hubs last.
+		order := slices.Clone(members)
+		sort.Slice(order, func(a, b int) bool {
+			if nodes[order[a]].degree != nodes[order[b]].degree {
+				return nodes[order[a]].degree < nodes[order[b]].degree
+			}
+			return nodes[order[a]].id < nodes[order[b]].id
+		})
+
+		for pass := 0; pass < 16; pass++ {
+			moved := false
+			for _, u := range order {
+				cur := comm[u]
+				ku := kWeight[u]
+				sigmaTot[cur] -= ku
+
+				neighborWeight := map[int]float64{}
+				for _, nb := range wAdj[u] {
+					neighborWeight[comm[nb.to]] += nb.w
+				}
+
+				bestComm := cur
+				bestGain := 0.0
+				curIn := neighborWeight[cur]
+				curScore := curIn - gamma*(ku*sigmaTot[cur])/m2
+
+				// Deterministic neighbor community order.
+				candIDs := make([]int, 0, len(neighborWeight))
+				for cid := range neighborWeight {
+					candIDs = append(candIDs, cid)
+				}
+				sort.Ints(candIDs)
+				for _, cid := range candIDs {
+					if cid == cur {
+						continue
+					}
+					score := neighborWeight[cid] - gamma*(ku*sigmaTot[cid])/m2
+					gain := score - curScore
+					if gain > bestGain+1e-9 {
+						bestGain = gain
+						bestComm = cid
+					}
+				}
+				comm[u] = bestComm
+				sigmaTot[bestComm] += ku
+				if bestComm != cur {
+					moved = true
+				}
+			}
+			if !moved {
+				break
+			}
+		}
+
+		// Absorb any singleton splits back into their strongest neighbor's community.
+		counts := map[int]int{}
+		for _, u := range members {
+			counts[comm[u]]++
+		}
+		for _, u := range order {
+			if counts[comm[u]] == 1 && len(wAdj[u]) > 0 {
+				bestC := comm[wAdj[u][0].to]
+				bestW := -1.0
+				for _, nb := range wAdj[u] {
+					if nb.w > bestW {
+						bestW = nb.w
+						bestC = comm[nb.to]
+					}
+				}
+				counts[comm[u]]--
+				comm[u] = bestC
+				counts[bestC]++
+			}
+		}
+	}
+
+	// Assign isolated groups cleanly.
+	for _, group := range isolatedByKind {
+		anchor := group[0]
+		for _, u := range group {
+			comm[u] = anchor
+		}
+	}
+
+	// Collect final clusters sorted deterministically.
+	grouped := map[int][]int{}
+	for i := 0; i < n; i++ {
+		grouped[comm[i]] = append(grouped[comm[i]], i)
+	}
+	clusters := make([]simCluster, 0, len(grouped))
+	for _, members := range grouped {
+		sort.Ints(members)
+		hub := members[0]
+		for _, idx := range members {
+			if nodes[idx].degree > nodes[hub].degree ||
+				(nodes[idx].degree == nodes[hub].degree && nodes[idx].id < nodes[hub].id) {
+				hub = idx
+			}
+		}
+		label := nodes[hub].label
+		if nodes[hub].degree == 0 && len(members) > 1 {
+			kind := nodes[hub].subKind
+			if kind == "" {
+				kind = "Notes"
+			} else {
+				label = stringsTitle(kind)
+			}
+		}
+		clusters = append(clusters, simCluster{
+			label:    label,
+			hubIndex: hub,
+			layer:    "D",
+			members:  members,
+		})
+	}
+	sort.Slice(clusters, func(i, j int) bool {
+		// Keep multi-node clusters before singletons, then preserve API recency
+		// order (lowest node index first) so recent entries stay at the top.
+		mi, mj := len(clusters[i].members) > 1, len(clusters[j].members) > 1
+		if mi != mj {
+			return mi
+		}
+		if clusters[i].members[0] != clusters[j].members[0] {
+			return clusters[i].members[0] < clusters[j].members[0]
+		}
+		return nodes[clusters[i].hubIndex].id < nodes[clusters[j].hubIndex].id
+	})
+	for cid := range clusters {
+		clusters[cid].id = cid
+		clusters[cid].color = clusterTintColor(p, cid)
+		for _, idx := range clusters[cid].members {
+			nodes[idx].cluster = cid
+		}
+	}
+	return clusters
+}
+
+func stringsTitle(s string) string {
+	if s == "" {
+		return ""
+	}
+	r := []rune(s)
+	if r[0] >= 'a' && r[0] <= 'z' {
+		r[0] -= 'a' - 'A'
+	}
+	return string(r)
+}
+
+func (s *clusterGraphState) seedPositions(isRoot bool) {
+	n := len(s.nodes)
+	if n == 0 {
+		return
+	}
+	if n == 1 {
+		s.nodes[0].x, s.nodes[0].y, s.nodes[0].z = 0, 0, 0
+		return
+	}
+	if !isRoot {
+		// Projection views: arrange cleanly left-to-right by layer so 2D reads
+		// as a crisp flow and 3D stratifies vertically with clear horizontal separation.
+		k := len(s.clusters)
+		span := float64(max(1, k-1)) * 150.0
+		for ci, cl := range s.clusters {
+			baseX := -span/2 + float64(ci)*150.0
+			if k == 1 {
+				baseX = 0
+			}
+			m := len(cl.members)
+			for j, idx := range cl.members {
+				y := (float64(j) - float64(m-1)/2) * 78.0
+				s.nodes[idx].x = baseX
+				s.nodes[idx].y = y
+			}
+		}
+		return
+	}
+
+	k := len(s.clusters)
+	ringR := 0.0
+	if k > 1 {
+		ringR = math.Max(110, 72*math.Sqrt(float64(k))+24)
+	}
+	const goldenAngle = 2.399963229728653
+	for ci, cl := range s.clusters {
+		theta := float64(ci)/float64(max(1, k))*2*math.Pi - math.Pi/2
+		cx := math.Cos(theta) * ringR
+		cy := math.Sin(theta) * ringR
+		localStep := 0
+		for _, idx := range cl.members {
+			if idx == cl.hubIndex {
+				s.nodes[idx].x = cx
+				s.nodes[idx].y = cy
+				continue
+			}
+			localStep++
+			ang := float64(localStep)*goldenAngle + float64(hashID(s.nodes[idx].id)&0xff)/255.0*0.4
+			r := 36.0 + 18.0*math.Sqrt(float64(localStep))
+			s.nodes[idx].x = cx + math.Cos(ang)*r
+			s.nodes[idx].y = cy + math.Sin(ang)*r
+		}
+	}
+}
+
+func (s *clusterGraphState) updateClusterGeometry() {
+	for ci := range s.clusters {
+		cl := &s.clusters[ci]
+		if len(cl.members) == 0 {
+			continue
+		}
+		var sx, sy, sz float64
+		for _, idx := range cl.members {
+			sx += s.nodes[idx].x
+			sy += s.nodes[idx].y
+			sz += s.nodes[idx].z
+		}
+		inv := 1.0 / float64(len(cl.members))
+		cl.cx, cl.cy, cl.cz = sx*inv, sy*inv, sz*inv
+		maxR := 26.0
+		for _, idx := range cl.members {
+			d := math.Hypot(s.nodes[idx].x-cl.cx, s.nodes[idx].y-cl.cy) + 18
+			if d > maxR {
+				maxR = d
+			}
+		}
+		cl.radius = maxR
+	}
+}
+
+// stepSimulation advances the clustered force-directed layout by one step:
+// community gravity + inter-cluster separation + link springs + charge repulsion + collision.
+func (s *clusterGraphState) stepSimulation() {
+	n := len(s.nodes)
+	if n <= 1 || s.simAlpha <= 0.002 {
+		s.settled = true
+		s.simAlpha = 0
+		return
+	}
+	alpha := s.simAlpha
+	s.updateClusterGeometry()
+
+	// 1. Link springs: tight inside a cluster, looser across clusters.
+	for _, e := range s.edges {
+		a := &s.nodes[e.source]
+		b := &s.nodes[e.target]
+		dx, dy := b.x-a.x, b.y-a.y
+		dist := math.Hypot(dx, dy)
+		if dist < 1e-4 {
+			dx, dy, dist = 0.1, 0.1, 0.1414
+		}
+		target := 60.0
+		strength := 0.24
+		if !s.isRoot {
+			target = 150.0
+			strength = 0.18
+		} else if e.interCluster {
+			target = 165.0
+			strength = 0.065
+		}
+		force := (dist - target) / dist * strength * alpha
+		fx, fy := dx*force, dy*force
+		if !a.pinned {
+			a.vx += fx
+			a.vy += fy
+		}
+		if !b.pinned {
+			b.vx -= fx
+			b.vy -= fy
+		}
+	}
+
+	// 2. Community cohesion force (pulls cluster members gently toward cluster centroid).
+	if s.isRoot && len(s.clusters) > 1 {
+		for ci := range s.clusters {
+			cl := &s.clusters[ci]
+			if len(cl.members) <= 1 {
+				continue
+			}
+			for _, idx := range cl.members {
+				nd := &s.nodes[idx]
+				if nd.pinned {
+					continue
+				}
+				k := 0.085
+				if nd.isHub {
+					k = 0.065
+				}
+				nd.vx += (cl.cx - nd.x) * k * alpha
+				nd.vy += (cl.cy - nd.y) * k * alpha
+			}
+		}
+
+		// 3. Inter-cluster separation keeps distinct cluster envelopes non-overlapping.
+		for i := 0; i < len(s.clusters); i++ {
+			for j := i + 1; j < len(s.clusters); j++ {
+				ca := &s.clusters[i]
+				cb := &s.clusters[j]
+				dx, dy := cb.cx-ca.cx, cb.cy-ca.cy
+				dist := math.Hypot(dx, dy)
+				minSep := ca.radius + cb.radius + 54.0
+				if dist >= minSep {
+					continue
+				}
+				if dist < 1e-3 {
+					dx, dy, dist = 1, 0, 1
+				}
+				push := (minSep - dist) / dist * 0.08 * alpha
+				px, py := dx*push, dy*push
+				for _, idx := range ca.members {
+					if !s.nodes[idx].pinned {
+						s.nodes[idx].vx -= px
+						s.nodes[idx].vy -= py
+					}
+				}
+				for _, idx := range cb.members {
+					if !s.nodes[idx].pinned {
+						s.nodes[idx].vx += px
+						s.nodes[idx].vy += py
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Node charge repulsion & soft collision.
+	charge := 260.0
+	if !s.isRoot {
+		charge = 320.0
+	}
+	const maxDist = 360.0
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			a := &s.nodes[i]
+			b := &s.nodes[j]
+			dx, dy := b.x-a.x, b.y-a.y
+			d2 := dx*dx + dy*dy
+			if d2 > maxDist*maxDist {
+				continue
+			}
+			dist := math.Sqrt(d2 + 16.0)
+			ux, uy := dx/dist, dy/dist
+			f := (charge / (d2 + 48.0)) * alpha * 10.0
+			if a.cluster != b.cluster {
+				f *= 1.15
+			}
+			// Soft collision circle so nodes & labels always have breathing room.
+			minR := 34.0
+			if dist < minR {
+				f += (minR - dist) * 0.25 * alpha
+			}
+			fx, fy := ux*f, uy*f
+			if !a.pinned {
+				a.vx -= fx
+				a.vy -= fy
+			}
+			if !b.pinned {
+				b.vx += fx
+				b.vy += fy
+			}
+		}
+	}
+
+	// 5. Gentle centering gravity + damped velocity integration.
+	const damping = 0.72
+	for i := range s.nodes {
+		nd := &s.nodes[i]
+		if nd.pinned {
+			nd.vx, nd.vy = 0, 0
+			continue
+		}
+		nd.vx += -nd.x * 0.022 * alpha
+		nd.vy += -nd.y * 0.022 * alpha
+		nd.vx *= damping
+		nd.vy *= damping
+		nd.x += nd.vx
+		nd.y += nd.vy
+	}
+
+	s.simAlpha *= 0.968
+	s.updateClusterGeometry()
+}
+
+// assign3DZ computes calm, meaningful 3D Z-coordinates:
+// - Projection views stratify SMASH layers (D top, E middle, M0 foundation).
+// - Diary network clusters separate into balanced elevation constellations with
+//   harmonic smoothing along edges (similar to Nowledge Mem's Constellation scene).
+func (s *clusterGraphState) assign3DZ(isRoot bool) {
+	n := len(s.nodes)
+	if n == 0 {
+		return
+	}
+	if !isRoot {
+		k := len(s.clusters)
+		for ci, cl := range s.clusters {
+			var z float64
+			switch {
+			case k == 1:
+				z = 0
+			case k == 2:
+				if ci == 0 {
+					z = 64
+				} else {
+					z = -64
+				}
+			default:
+				z = 88 - float64(ci)*88
+			}
+			for _, idx := range cl.members {
+				s.nodes[idx].z = z
+			}
+		}
+		s.updateClusterGeometry()
+		return
+	}
+
+	k := len(s.clusters)
+	seed := make([]float64, n)
+	for ci, cl := range s.clusters {
+		// Alternate elevation tiers so adjacent clusters contrast cleanly in 3D depth.
+		tier := 0.0
+		if k > 1 {
+			frac := float64(ci)/float64(k-1)*2.0 - 1.0 // -1 .. +1
+			if ci%2 == 1 {
+				frac = -frac * 0.72
+			}
+			tier = frac * 82.0
+		}
+		for _, idx := range cl.members {
+			jitter := (float64(hashID("z:"+s.nodes[idx].id)&0xffff)/65535.0*2.0 - 1.0) * 18.0
+			hubLift := 0.0
+			if s.nodes[idx].isHub {
+				hubLift = 16.0
+			}
+			seed[idx] = tier + jitter + hubLift
+		}
+	}
+
+	// 4 passes of harmonic neighbor smoothing so linked nodes flow naturally in depth.
+	cur := slices.Clone(seed)
+	next := make([]float64, n)
+	for pass := 0; pass < 4; pass++ {
+		for i := 0; i < n; i++ {
+			if len(s.adj[i]) == 0 {
+				next[i] = seed[i]
+				continue
+			}
+			sum := 0.0
+			for _, nb := range s.adj[i] {
+				sum += cur[nb]
+			}
+			avg := sum / float64(len(s.adj[i]))
+			next[i] = seed[i]*0.44 + avg*0.56
+		}
+		copy(cur, next)
+	}
+	for i := 0; i < n; i++ {
+		s.nodes[i].z = clampF(cur[i], -115, 115)
+	}
+	s.updateClusterGeometry()
+}
+
+func (s *clusterGraphState) applyStyling(
+	c *ui.Context,
+	p deskColors,
+	route graphLocation,
+	selectedID string,
+	highlights map[string]bool,
+) {
+	hasSpotlight := len(highlights) > 0
+	// Refresh cluster tint colors for current light/dark mode.
+	for ci := range s.clusters {
+		cl := &s.clusters[ci]
+		if route.root() {
+			cl.color = clusterTintColor(p, ci)
+		} else {
+			cl.color = projectionLayerColor(p, cl.layer)
+		}
+	}
+
+	for i := range s.nodes {
+		nd := &s.nodes[i]
+		nd.selected = nd.id == selectedID
+		nd.highlighted = highlights[nd.id]
+		nd.dimmed = hasSpotlight && !nd.selected && !nd.highlighted
+
+		baseCol, baseSize := diaryNodeStyleForRoute(p, route, store.GraphNode{
+			ID: nd.id, Layer: nd.layer, SubKind: nd.subKind,
+		}, false)
+		nd.baseColor = baseCol
+
+		size := baseSize
+		if len(s.nodes) > 3 {
+			switch {
+			case nd.degree >= 4:
+				size = 19
+			case nd.degree >= 2:
+				size = 16
+			default:
+				size = 13.5
+			}
+		} else {
+			size = 17
+		}
+
+		fill := baseCol
+		labelCol := p.Ink
+		if nd.selected {
+			fill = p.Ink
+			size = max(size+3, 20)
+		} else if nd.dimmed {
+			fill = baseCol.Mix(p.Canvas, 0.58)
+			size = max(10.5, size*0.78)
+			labelCol = p.Muted.Alpha(0.55)
+		} else if nd.highlighted {
+			size = max(size, 17)
+		}
+
+		nd.fillColor = fill
+		nd.labelColor = labelCol
+		nd.diameter = size
+
+		if nd.measuredFor != nd.label {
+			nd.fitted, nd.fittedWidth = fitGraphLabel(c, nd.label, geLabelMaxWidth, geLabelSize, 500)
+			nd.measuredFor = nd.label
+		}
+	}
+
+	for ci := range s.clusters {
+		cl := &s.clusters[ci]
+		label := cl.label
+		if route.root() && len(cl.members) > 1 {
+			label = fmt.Sprintf("%s  %d", cl.label, len(cl.members))
+		}
+		if cl.fittedLabel == "" || cl.labelWidth == 0 {
+			cl.fittedLabel, cl.labelWidth = fitGraphLabel(c, label, 180, geClusterSize, 500)
+		}
+	}
+
+	for i := range s.edges {
+		e := &s.edges[i]
+		src := &s.nodes[e.source]
+		dst := &s.nodes[e.target]
+		e.highlighted = hasSpotlight && (highlights[src.id] && highlights[dst.id])
+		e.dimmed = hasSpotlight && !e.highlighted
+
+		col := p.Muted
+		width := float32(1.2)
+		opacity := float32(0.36)
+		if e.propagatesClosure {
+			col = p.LayerD
+			width = 1.4
+			opacity = 0.48
+		} else if e.crossLayer {
+			col = p.LayerE
+			width = 1.45
+			opacity = 0.55
+		} else if !e.interCluster && route.root() && src.cluster >= 0 && src.cluster < len(s.clusters) {
+			col = s.clusters[src.cluster].color.Mix(p.Muted, 0.45)
+			opacity = 0.44
+		}
+
+		if e.highlighted {
+			width = 2.0
+			opacity = 0.84
+			if e.propagatesClosure || src.selected || dst.selected {
+				col = p.Ink
+			}
+		} else if e.dimmed {
+			width = 1.0
+			opacity = 0.12
+		} else if len(s.nodes) <= 2 {
+			width = 1.5
+			opacity = 0.58
+		}
+		e.color = col
+		e.width = width
+		e.opacity = opacity
+	}
+}
+
+func fitGraphLabel(c *ui.Context, text string, maxW, size float32, weight int) (string, float32) {
+	measure := func(s string) float32 {
+		w, _ := c.MeasureText(0, ui.Span{Text: s, Size: size, Weight: weight})
+		return w
+	}
+	if w := measure(text); w <= maxW {
+		return text, w
+	}
+	const ell = "…"
+	runes := []rune(text)
+	lo, hi := 0, len(runes)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if measure(string(runes[:mid])+ell) <= maxW {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	out := string(runes[:lo]) + ell
+	return out, measure(out)
+}
+
+func (s *clusterGraphState) projectPoint(x, y, z float64) projectedPoint {
+	cx, cy := s.width/2+s.panX, s.height/2+s.panY
+	if !s.is3D {
+		return projectedPoint{
+			sx:    cx + x*s.zoom,
+			sy:    cy + y*s.zoom,
+			camZ:  0,
+			scale: s.zoom,
+		}
+	}
+	cosY, sinY := math.Cos(s.yaw), math.Sin(s.yaw)
+	cosP, sinP := math.Cos(s.pitch), math.Sin(s.pitch)
+
+	rx := x*cosY - y*sinY
+	ry := x*sinY + y*cosY
+	camY := ry*sinP + z*cosP
+	camZ := ry*cosP - z*sinP
+
+	persp := geFocalLength / math.Max(180, geFocalLength+camZ)
+	sc := s.zoom * persp
+	return projectedPoint{
+		sx:    cx + rx*sc,
+		sy:    cy - camY*sc,
+		camZ:  camZ,
+		scale: sc,
+	}
+}
+
+func (s *clusterGraphState) fitCamera(immediate bool) {
+	if len(s.nodes) == 0 || s.width <= 0 || s.height <= 0 {
+		return
+	}
+	if len(s.nodes) == 1 {
+		s.targetZoom = 1.0
+		s.targetPanX, s.targetPanY = 0, 0
+		if immediate || s.reduceMotion {
+			s.zoom, s.panX, s.panY = s.targetZoom, s.targetPanX, s.targetPanY
+		}
+		return
+	}
+
+	// Measure projected extents at unit zoom around origin.
+	savedZoom, savedPX, savedPY := s.zoom, s.panX, s.panY
+	savedYaw, savedPitch := s.yaw, s.pitch
+	s.zoom, s.panX, s.panY = 1, 0, 0
+	if s.is3D {
+		s.yaw, s.pitch = s.targetYaw, s.targetPitch
+	}
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	include := func(x, y, z float64) {
+		pt := s.projectPoint(x, y, z)
+		px := pt.sx - s.width/2
+		py := pt.sy - s.height/2
+		minX, maxX = min(minX, px), max(maxX, px)
+		minY, maxY = min(minY, py), max(maxY, py)
+	}
+	for _, nd := range s.nodes {
+		include(nd.x, nd.y, nd.z)
+	}
+	if s.is3D && !s.isRoot {
+		hx, hy, mx, my := s.projectionPlateBounds()
+		for _, cl := range s.clusters {
+			include(mx-hx, my-hy, cl.cz)
+			include(mx+hx, my-hy, cl.cz)
+			include(mx+hx, my+hy, cl.cz)
+			include(mx-hx, my+hy, cl.cz)
+		}
+	}
+	s.zoom, s.panX, s.panY = savedZoom, savedPX, savedPY
+	s.yaw, s.pitch = savedYaw, savedPitch
+
+	padX := geFitPadding + 28
+	padY := geFitPadding + 32
+	if len(s.nodes) <= 3 {
+		padX += 40
+		padY += 20
+	}
+	availW := math.Max(80, s.width-2*padX)
+	availH := math.Max(80, s.height-2*padY)
+	spanW := math.Max(40, maxX-minX)
+	spanH := math.Max(40, maxY-minY)
+	zoom := clampF(math.Min(availW/spanW, availH/spanH), geMinZoom, 2.2)
+	s.targetZoom = zoom
+	s.targetPanX = -(minX + maxX) / 2 * zoom
+	s.targetPanY = -(minY + maxY) / 2 * zoom
+	if immediate || s.reduceMotion {
+		s.zoom, s.panX, s.panY = s.targetZoom, s.targetPanX, s.targetPanY
+	}
+}
+
+func (s *clusterGraphState) advance(now time.Time, w, h float64) bool {
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	elapsed := 16 * time.Millisecond
+	if !s.lastFrame.IsZero() {
+		elapsed = min(max(0, now.Sub(s.lastFrame)), 48*time.Millisecond)
+	}
+	s.lastFrame = now
+
+	resized := s.width != w || s.height != h
+	s.width, s.height = w, h
+
+	if !s.ready {
+		s.ready = true
+		s.fitCamera(true)
+	} else if resized && !s.userInteracted {
+		s.fitCamera(true)
+	}
+
+	moving := false
+	if !s.settled && !s.reduceMotion {
+		s.stepSimulation()
+		if !s.settled {
+			moving = true
+		} else if !s.userInteracted {
+			s.fitCamera(false)
+		}
+	}
+
+	if s.reduceMotion {
+		s.zoom, s.panX, s.panY = s.targetZoom, s.targetPanX, s.targetPanY
+		s.yaw, s.pitch = s.targetYaw, s.targetPitch
+	} else {
+		k := 1 - math.Exp(-float64(elapsed)/float64(75*time.Millisecond))
+		dz := s.targetZoom - s.zoom
+		dx := s.targetPanX - s.panX
+		dy := s.targetPanY - s.panY
+		dyaw := s.targetYaw - s.yaw
+		dpitch := s.targetPitch - s.pitch
+		if math.Abs(dz) > 1e-4 || math.Abs(dx) > 0.1 || math.Abs(dy) > 0.1 || math.Abs(dyaw) > 1e-3 || math.Abs(dpitch) > 1e-3 {
+			s.zoom += dz * k
+			s.panX += dx * k
+			s.panY += dy * k
+			s.yaw += dyaw * k
+			s.pitch += dpitch * k
+			moving = true
+		} else {
+			s.zoom, s.panX, s.panY = s.targetZoom, s.targetPanX, s.targetPanY
+			s.yaw, s.pitch = s.targetYaw, s.targetPitch
+		}
+	}
+
+	// Update cached screen positions for rendering and hit testing.
+	if len(s.screenPts) != len(s.nodes) {
+		s.screenPts = make([]projectedPoint, len(s.nodes))
+	}
+	for i, nd := range s.nodes {
+		s.screenPts[i] = s.projectPoint(nd.x, nd.y, nd.z)
+	}
+	return moving
+}
+
+func (s *clusterGraphState) nodeScreenRadius(i int) float64 {
+	nd := s.nodes[i]
+	r := float64(nd.diameter) / 2.0
+	if s.is3D {
+		pt := s.screenPts[i]
+		persp := pt.scale / math.Max(0.25, s.zoom)
+		r *= clampF(persp, 0.58, 1.48)
+	}
+	r *= math.Min(1.15, math.Max(0.65, s.zoom/0.65))
+	return math.Max(3.5, r)
+}
+
+func (s *clusterGraphState) hitTest(x, y float64) int {
+	best := -1
+	bestZ := math.Inf(1)
+	bestDist := math.Inf(1)
+	for i := range s.nodes {
+		if i >= len(s.screenPts) {
+			break
+		}
+		pt := s.screenPts[i]
+		r := math.Max(10.0, s.nodeScreenRadius(i)+3)
+		d := math.Hypot(x-pt.sx, y-pt.sy)
+		if d > r {
+			continue
+		}
+		if s.is3D {
+			if pt.camZ < bestZ-1 || (math.Abs(pt.camZ-bestZ) <= 1 && d < bestDist) {
+				best, bestZ, bestDist = i, pt.camZ, d
+			}
+		} else if d < bestDist {
+			best, bestDist = i, d
+		}
+	}
+	return best
+}
+
+func (s *clusterGraphState) cursor() ui.Cursor {
+	switch s.gesture {
+	case geGesturePan, geGestureOrbit, geGestureNode:
+		return ui.CursorGrabbing
+	default:
+		if s.hovered >= 0 {
+			return ui.CursorPointer
+		}
+		return ui.CursorGrab
+	}
+}
+
+func (s *clusterGraphState) handleNavigate(e gesture.Event) {
+	if !s.ready {
+		return
+	}
+	s.userInteracted = true
+	switch e.Kind {
+	case gesture.Pan:
+		s.panX += float64(e.DX)
+		s.panY += float64(e.DY)
+		s.targetPanX, s.targetPanY = s.panX, s.panY
+		s.hovered = s.hitTest(float64(e.X), float64(e.Y))
+	case gesture.Zoom:
+		s.zoomAt(float64(e.X), float64(e.Y), e.Scale, false)
+	}
+}
+
+func (s *clusterGraphState) zoomAt(x, y, factor float64, animated bool) {
+	fromZoom := s.zoom
+	fromPX, fromPY := s.panX, s.panY
+	if animated {
+		fromZoom, fromPX, fromPY = s.targetZoom, s.targetPanX, s.targetPanY
+	}
+	nextZoom := clampF(fromZoom*factor, geMinZoom, geMaxZoom)
+	ratio := nextZoom / fromZoom
+	dx := x - (s.width/2 + fromPX)
+	dy := y - (s.height/2 + fromPY)
+	s.targetZoom = nextZoom
+	s.targetPanX = fromPX + dx*(1-ratio)
+	s.targetPanY = fromPY + dy*(1-ratio)
+	if !animated || s.reduceMotion {
+		s.zoom, s.panX, s.panY = s.targetZoom, s.targetPanX, s.targetPanY
+	}
+}
+
+func (s *clusterGraphState) handleInput(ev ui.InputEvent, onSelect, onOpen func(string)) bool {
+	x, y := float64(ev.X), float64(ev.Y)
+	switch ev.Kind {
+	case ui.InputPointerDown:
+		if !s.ready {
+			return false
+		}
+		s.pressClicks = ev.Clicks
+		hit := s.hitTest(x, y)
+		s.hovered = hit
+		switch {
+		case hit >= 0 && ev.Button == 0:
+			s.gesture = geGestureNodePending
+			s.dragIndex = hit
+		case hit < 0 && ev.Button == 0 && s.is3D && ev.Mods&ui.Shift == 0:
+			s.gesture = geGestureOrbit
+			s.hovered = -1
+		case hit < 0 && (ev.Button == 0 || ev.Button == 2):
+			s.gesture = geGesturePan
+			s.hovered = -1
+		default:
+			return false
+		}
+		s.startX, s.startY, s.lastX, s.lastY = x, y, x, y
+		s.moved = false
+		s.userInteracted = true
+		return true
+
+	case ui.InputPointerMove:
+		if s.gesture != geGestureNone && math.Hypot(x-s.startX, y-s.startY) > geClickTolerance {
+			s.moved = true
+		}
+		switch s.gesture {
+		case geGestureOrbit:
+			s.yaw += (x - s.lastX) * 0.0085
+			s.pitch = clampF(s.pitch+(y-s.lastY)*0.0065, -1.25, 1.25)
+			s.targetYaw, s.targetPitch = s.yaw, s.pitch
+			s.lastX, s.lastY = x, y
+			return true
+		case geGesturePan:
+			s.panX += x - s.lastX
+			s.panY += y - s.lastY
+			s.targetPanX, s.targetPanY = s.panX, s.panY
+			s.lastX, s.lastY = x, y
+			return true
+		case geGestureNodePending, geGestureNode:
+			if !s.moved {
+				return true
+			}
+			if !s.is3D {
+				s.gesture = geGestureNode
+				nd := &s.nodes[s.dragIndex]
+				nd.pinned = true
+				nd.x = (x - s.width/2 - s.panX) / s.zoom
+				nd.y = (y - s.height/2 - s.panY) / s.zoom
+				s.simAlpha = max(s.simAlpha, 0.25)
+				s.settled = false
+			}
+			s.lastX, s.lastY = x, y
+			return true
+		}
+		if s.ready {
+			s.hovered = s.hitTest(x, y)
+		}
+		return false
+
+	case ui.InputPointerUp:
+		if s.gesture == geGestureNone {
+			return false
+		}
+		dragged := s.gesture == geGestureNode || s.moved
+		if s.gesture == geGestureNode && s.dragIndex >= 0 && s.dragIndex < len(s.nodes) {
+			s.nodes[s.dragIndex].pinned = false
+		}
+		s.gesture = geGestureNone
+		if !dragged && ev.Button == 0 {
+			hit := s.hitTest(x, y)
+			if hit >= 0 {
+				id := s.nodes[hit].id
+				if s.pressClicks >= 2 && onOpen != nil {
+					onOpen(id)
+				} else if onSelect != nil {
+					onSelect(id)
+				}
+			} else if s.pressClicks >= 2 {
+				if s.is3D {
+					s.Fit()
+				} else {
+					factor := 1.8
+					if ev.Mods&ui.Shift != 0 {
+						factor = 0.55
+					}
+					s.zoomAt(x, y, factor, true)
+				}
+			}
+		}
+		s.hovered = s.hitTest(x, y)
+		return true
+	}
+	return false
+}
+
+func (s *clusterGraphState) draw(pt *ui.Painter, r ui.Rect, p deskColors) {
+	now := pt.Now()
+	if now != s.lastAdv {
+		s.lastAdv = now
+		if s.advance(now, float64(r.W), float64(r.H)) {
+			pt.AnimationFrame()
+		}
+	}
+	if len(s.nodes) == 0 || !s.ready {
+		return
+	}
+	pt.Clip(r, 0, func() {
+		if s.is3D {
+			s.paint3D(pt, r, p)
+		} else {
+			s.paint2D(pt, r, p)
+		}
+	})
+}
+
+// paint2D renders organic Sunbeam cluster envelopes, curved inter-cluster
+// bridges, shaded node solids with crisp focus rings, and collision-free labels.
+func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
+	ox, oy := float64(r.X), float64(r.Y)
+	canvasBg := p.Canvas.Mix(p.Sidebar, 0.55)
+
+	// 1. Cluster envelopes (only when there are multiple clusters or a multi-node cluster).
+	if s.isRoot && len(s.clusters) > 1 {
+		for ci := range s.clusters {
+			cl := &s.clusters[ci]
+			if len(cl.members) < 2 {
+				continue
+			}
+			pts := make([]vec2, 0, len(cl.members))
+			activeCluster := false
+			dimCluster := true
+			for _, idx := range cl.members {
+				sp := s.screenPts[idx]
+				pts = append(pts, vec2{x: sp.sx + ox, y: sp.sy + oy})
+				if s.nodes[idx].selected || idx == s.hovered || s.nodes[idx].highlighted {
+					activeCluster = true
+				}
+				if !s.nodes[idx].dimmed {
+					dimCluster = false
+				}
+			}
+			pad := clampF(26*s.zoom, 20, 42)
+			hull := convexHull2D(pts)
+			path := buildRoundedHullPath(hull, pad)
+			if path == nil {
+				continue
+			}
+			fillA := float32(0.055)
+			strokeA := float32(0.22)
+			if s.dark {
+				fillA = 0.085
+				strokeA = 0.28
+			}
+			if activeCluster {
+				fillA += 0.045
+				strokeA += 0.18
+			} else if dimCluster {
+				fillA *= 0.4
+				strokeA *= 0.45
+			}
+			pt.FillPath(path, cl.color.Alpha(fillA))
+			pt.StrokePath(path, 1, cl.color.Alpha(strokeA))
+
+			// Quiet cluster label centered above the top of the envelope.
+			minY := math.Inf(1)
+			sumX := 0.0
+			for _, v := range hull {
+				sumX += v.x
+				if v.y < minY {
+					minY = v.y
+				}
+			}
+			topX := sumX / float64(len(hull))
+			topY := minY - pad - 15
+			if cl.fittedLabel != "" && topY > oy+44 {
+				labelCol := cl.color.Mix(p.Muted, 0.35)
+				if dimCluster {
+					labelCol = p.Muted.Alpha(0.45)
+				}
+				pt.RichText(float32(topX)-cl.labelWidth/2, float32(topY), 0, ui.Span{
+					Text:   cl.fittedLabel,
+					Size:   geClusterSize,
+					Weight: 500,
+					Color:  labelCol,
+				})
+			}
+		}
+	}
+
+	// 2. Edges: curved quadratic arcs for inter-cluster bridges, clean lines inside clusters.
+	for _, e := range s.edges {
+		a := s.screenPts[e.source]
+		b := s.screenPts[e.target]
+		x0, y0 := a.sx+ox, a.sy+oy
+		x1, y1 := b.sx+ox, b.sy+oy
+		col := e.color.Alpha(e.opacity)
+		if s.hovered >= 0 && (e.source == s.hovered || e.target == s.hovered) {
+			col = p.Ink.Alpha(0.85)
+		}
+		if e.interCluster && s.isRoot && len(s.clusters) > 1 {
+			mx, my := (x0+x1)/2, (y0+y1)/2
+			dx, dy := x1-x0, y1-y0
+			dist := math.Hypot(dx, dy)
+			if dist > 1 {
+				bow := math.Min(28, dist*0.12)
+				cx := mx - dy/dist*bow
+				cy := my + dx/dist*bow
+				path := new(ui.Path)
+				path.MoveTo(float32(x0), float32(y0))
+				path.QuadTo(float32(cx), float32(cy), float32(x1), float32(y1))
+				pt.StrokePath(path, e.width, col)
+				continue
+			}
+		}
+		drawSegment(pt, x0, y0, x1, y1, e.width, col)
+	}
+
+	// 3. Nodes: Sunbeam shaded solids + crisp concentric focus ring on selected/hovered.
+	for i, nd := range s.nodes {
+		sp := s.screenPts[i]
+		cx, cy := sp.sx+ox, sp.sy+oy
+		rad := s.nodeScreenRadius(i)
+		drawSunbeamNode(pt, cx, cy, rad, nd.fillColor, p.Ink, canvasBg, nd.selected, i == s.hovered, 0)
+	}
+
+	// 4. Priority-decluttered labels.
+	s.paintDeclutteredLabels(pt, r, p)
+}
+
+func (s *clusterGraphState) projectionPlateBounds() (halfX, halfY, midX, midY float64) {
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	for _, nd := range s.nodes {
+		minX, maxX = min(minX, nd.x), max(maxX, nd.x)
+		minY, maxY = min(minY, nd.y), max(maxY, nd.y)
+	}
+	midX, midY = (minX+maxX)/2, (minY+maxY)/2
+	halfX = clampF((maxX-minX)*0.5+58, 96, 210)
+	halfY = clampF((maxY-minY)*0.5+48, 72, 130)
+	return halfX, halfY, midX, midY
+}
+
+// paint3D renders the interactive orbital 3D Sunbeam graph with architectural
+// reference planes/ground grid, contact halos, depth-sorted edges & shaded
+// spheres, and priority-decluttered labels.
+func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
+	ox, oy := float64(r.X), float64(r.Y)
+	canvasBg := p.Canvas.Mix(p.Sidebar, 0.55)
+
+	// World XY bounds for architectural reference planes & ground grid.
+	minX, minY, minZ := math.Inf(1), math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	for _, nd := range s.nodes {
+		minX, maxX = min(minX, nd.x), max(maxX, nd.x)
+		minY, maxY = min(minY, nd.y), max(maxY, nd.y)
+		minZ = min(minZ, nd.z)
+	}
+	extent := math.Max(140, math.Max(maxX-minX, maxY-minY)*0.58+54)
+	midX, midY := (minX+maxX)/2, (minY+maxY)/2
+
+	// 1. Sunbeam 3D Reference Geometry:
+	if !s.isRoot {
+		// Draw stratified SMASH layer planes (M0 bottom -> E middle -> D top).
+		halfX, halfY, pmx, pmy := s.projectionPlateBounds()
+		order := make([]int, len(s.clusters))
+		for i := range order {
+			order[i] = i
+		}
+		sort.Slice(order, func(a, b int) bool {
+			pa := s.projectPoint(pmx, pmy, s.clusters[order[a]].cz)
+			pb := s.projectPoint(pmx, pmy, s.clusters[order[b]].cz)
+			return pa.camZ > pb.camZ
+		})
+		for _, ci := range order {
+			cl := s.clusters[ci]
+			z := cl.cz
+			c0 := s.projectPoint(pmx-halfX, pmy-halfY, z)
+			c1 := s.projectPoint(pmx+halfX, pmy-halfY, z)
+			c2 := s.projectPoint(pmx+halfX, pmy+halfY, z)
+			c3 := s.projectPoint(pmx-halfX, pmy+halfY, z)
+
+			plate := new(ui.Path)
+			plate.MoveTo(float32(c0.sx+ox), float32(c0.sy+oy))
+			plate.LineTo(float32(c1.sx+ox), float32(c1.sy+oy))
+			plate.LineTo(float32(c2.sx+ox), float32(c2.sy+oy))
+			plate.LineTo(float32(c3.sx+ox), float32(c3.sy+oy))
+			plate.Close()
+			fillA := float32(0.055)
+			if s.dark {
+				fillA = 0.08
+			}
+			pt.FillPath(plate, cl.color.Alpha(fillA))
+			pt.StrokePath(plate, 1, cl.color.Alpha(0.32))
+
+			// Place layer caption neatly beside the rightmost corner like an elevation callout.
+			lx := float32(c1.sx+ox) + 10
+			ly := float32(c1.sy+oy) - 6
+			pt.RichText(lx, ly, 0, ui.Span{
+				Text:   cl.fittedLabel,
+				Size:   11.5,
+				Weight: 500,
+				Color:  cl.color.Mix(p.Muted, 0.25),
+			})
+		}
+	} else {
+		// Diary Constellation: calm perspective ground plane grid + contact halos + cluster rings.
+		groundZ := minZ - 32.0
+		const gridN = 4
+		gridCol := p.Border.Alpha(0.45)
+		if s.dark {
+			gridCol = p.Border.Alpha(0.38)
+		}
+		for i := -gridN; i <= gridN; i++ {
+			t := float64(i) / float64(gridN)
+			a := s.projectPoint(midX+t*extent, midY-extent, groundZ)
+			b := s.projectPoint(midX+t*extent, midY+extent, groundZ)
+			drawSegment(pt, a.sx+ox, a.sy+oy, b.sx+ox, b.sy+oy, 0.8, gridCol)
+
+			c := s.projectPoint(midX-extent, midY+t*extent, groundZ)
+			d := s.projectPoint(midX+extent, midY+t*extent, groundZ)
+			drawSegment(pt, c.sx+ox, c.sy+oy, d.sx+ox, d.sy+oy, 0.8, gridCol)
+		}
+
+		// Contact shadow halos on ground plane + projected 3D cluster rings + drop stems.
+		for ci := range s.clusters {
+			cl := &s.clusters[ci]
+			if len(cl.members) < 2 {
+				continue
+			}
+			activeCluster := false
+			dimCluster := true
+			for _, idx := range cl.members {
+				if s.nodes[idx].selected || idx == s.hovered || s.nodes[idx].highlighted {
+					activeCluster = true
+				}
+				if !s.nodes[idx].dimmed {
+					dimCluster = false
+				}
+			}
+
+			// Projected cluster ring in its elevation plane.
+			ringR := math.Max(34, cl.radius*0.86)
+			ring, topX, topY := buildProjectedEllipse(s, ox, oy, cl.cx, cl.cy, cl.cz, ringR, 28)
+			fillA := float32(0.055)
+			strokeA := float32(0.24)
+			if s.dark {
+				fillA = 0.085
+				strokeA = 0.30
+			}
+			if activeCluster {
+				fillA += 0.04
+				strokeA += 0.16
+			} else if dimCluster {
+				fillA *= 0.45
+				strokeA *= 0.45
+			}
+			pt.FillPath(ring, cl.color.Alpha(fillA))
+			pt.StrokePath(ring, 1, cl.color.Alpha(strokeA))
+
+			// Ensure the 3D cluster caption sits cleanly above both the ring and every member node.
+			for _, idx := range cl.members {
+				ny := s.screenPts[idx].sy + oy - s.nodeScreenRadius(idx) - 4
+				if ny < topY {
+					topY = ny
+				}
+			}
+			if cl.fittedLabel != "" && topY-16 > oy+44 {
+				labelCol := cl.color.Mix(p.Muted, 0.35)
+				if dimCluster {
+					labelCol = p.Muted.Alpha(0.42)
+				}
+				pt.RichText(float32(topX)-cl.labelWidth/2, float32(topY)-16, 0, ui.Span{
+					Text:   cl.fittedLabel,
+					Size:   geClusterSize,
+					Weight: 500,
+					Color:  labelCol,
+				})
+			}
+
+			// Sunbeam contact halo on the ground plane beneath the cluster.
+			halo, _, _ := buildProjectedEllipse(s, ox, oy, cl.cx, cl.cy, groundZ, ringR*0.72, 24)
+			haloAlpha := float32(0.045)
+			if s.dark {
+				haloAlpha = 0.10
+			}
+			pt.FillPath(halo, p.Scrim.Alpha(haloAlpha))
+
+			// Subtle vertical drop stem from cluster hub to ground plane.
+			hub := s.nodes[cl.hubIndex]
+			topPt := s.projectPoint(hub.x, hub.y, hub.z)
+			botPt := s.projectPoint(hub.x, hub.y, groundZ)
+			drawSegment(pt, topPt.sx+ox, topPt.sy+oy, botPt.sx+ox, botPt.sy+oy, 0.85, p.BorderStrong.Alpha(0.35))
+		}
+	}
+
+	// 2. Depth-sorted edges (back-to-front).
+	type depthEdge struct {
+		idx  int
+		camZ float64
+	}
+	dEdges := make([]depthEdge, len(s.edges))
+	for i, e := range s.edges {
+		za := s.screenPts[e.source].camZ
+		zb := s.screenPts[e.target].camZ
+		dEdges[i] = depthEdge{idx: i, camZ: (za + zb) / 2}
+	}
+	sort.Slice(dEdges, func(i, j int) bool { return dEdges[i].camZ > dEdges[j].camZ })
+
+	for _, de := range dEdges {
+		e := s.edges[de.idx]
+		a := s.screenPts[e.source]
+		b := s.screenPts[e.target]
+		depthFade := float32(clampF(1.0-(de.camZ+140)/980.0, 0.35, 1.0))
+		col := e.color.Alpha(e.opacity * depthFade)
+		if s.hovered >= 0 && (e.source == s.hovered || e.target == s.hovered) {
+			col = p.Ink.Alpha(0.88)
+		}
+		drawSegment(pt, a.sx+ox, a.sy+oy, b.sx+ox, b.sy+oy, e.width, col)
+	}
+
+	// 3. Depth-sorted nodes (back-to-front, Sunbeam 3D shaded solids with depth soften).
+	order := make([]int, len(s.nodes))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		return s.screenPts[order[i]].camZ > s.screenPts[order[j]].camZ
+	})
+	for _, i := range order {
+		nd := s.nodes[i]
+		sp := s.screenPts[i]
+		rad := s.nodeScreenRadius(i)
+		soften := float32(clampF((sp.camZ+60)/520.0*0.28, 0, 0.30))
+		if nd.selected || i == s.hovered || nd.highlighted {
+			soften = 0
+		}
+		drawSunbeamNode(pt, sp.sx+ox, sp.sy+oy, rad, nd.fillColor, p.Ink, canvasBg, nd.selected, i == s.hovered, soften)
+	}
+
+	// 4. Priority-decluttered labels (foreground nodes win collisions).
+	s.paintDeclutteredLabels(pt, r, p)
+}
+
+// drawSegment draws an arbitrary-angle crisp line segment directly on the GPU
+// via a rotated rounded capsule, avoiding axis-aligned restrictions of pt.Line.
+func drawSegment(pt *ui.Painter, x0, y0, x1, y1 float64, width float32, c ui.Color) {
+	length := math.Hypot(x1-x0, y1-y0)
+	if length < 0.25 {
+		return
+	}
+	mx, my := float32((x0+x1)/2), float32((y0+y1)/2)
+	angle := float32(math.Atan2(y1-y0, x1-x0) * 180 / math.Pi)
+	pt.Transform(ui.Rotation(angle), mx, my, func() {
+		half := float32(length)/2 + width/2
+		pt.Fill(ui.Rect{X: mx - half, Y: my - width/2, W: 2 * half, H: width}, c, width/2)
+	})
+}
+
+func buildProjectedEllipse(s *clusterGraphState, ox, oy, cx, cy, z, radius float64, segs int) (*ui.Path, float64, float64) {
+	path := new(ui.Path)
+	minY := math.Inf(1)
+	topX := cx
+	for i := 0; i < segs; i++ {
+		ang := float64(i) / float64(segs) * 2 * math.Pi
+		pt := s.projectPoint(cx+math.Cos(ang)*radius, cy+math.Sin(ang)*radius, z)
+		px, py := pt.sx+ox, pt.sy+oy
+		if py < minY {
+			minY = py
+			topX = px
+		}
+		if i == 0 {
+			path.MoveTo(float32(px), float32(py))
+		} else {
+			path.LineTo(float32(px), float32(py))
+		}
+	}
+	path.Close()
+	return path, topX, minY
+}
+
+func drawSunbeamNode(pt *ui.Painter, cx, cy, rad float64, fill, ink, canvasBg ui.Color, selected, hovered bool, depthSoften float32) {
+	if depthSoften > 0 {
+		fill = fill.Mix(canvasBg, depthSoften)
+	}
+	if selected {
+		// Concentric Sunbeam focus ring: canvas gap + crisp warm-ink ring.
+		outerR := rad + 4.5
+		pt.Fill(ui.Rect{X: float32(cx - outerR), Y: float32(cy - outerR), W: float32(2 * outerR), H: float32(2 * outerR)}, ink, float32(outerR))
+		gapR := rad + 2.5
+		pt.Fill(ui.Rect{X: float32(cx - gapR), Y: float32(cy - gapR), W: float32(2 * gapR), H: float32(2 * gapR)}, canvasBg, float32(gapR))
+	} else if hovered {
+		hoverR := rad + 3.0
+		pt.Fill(ui.Rect{X: float32(cx - hoverR), Y: float32(cy - hoverR), W: float32(2 * hoverR), H: float32(2 * hoverR)}, ink.Alpha(0.35), float32(hoverR))
+		gapR := rad + 1.5
+		pt.Fill(ui.Rect{X: float32(cx - gapR), Y: float32(cy - gapR), W: float32(2 * gapR), H: float32(2 * gapR)}, canvasBg, float32(gapR))
+	}
+
+	box := ui.Rect{X: float32(cx - rad), Y: float32(cy - rad), W: float32(2 * rad), H: float32(2 * rad)}
+	if rad < 2.5 {
+		pt.Fill(box, fill, float32(rad))
+		return
+	}
+	// Warm top-left light shading (Sunbeam §7 solid feel, no neon glow).
+	pt.FillGradient(box, ui.LinearGradient{
+		From:  fill.Mix(ui.RGB(255, 255, 255), 0.28),
+		To:    fill.Mix(ui.RGB(20, 18, 14), 0.20),
+		Angle: 135,
+	}, float32(rad))
+}
+
+func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p deskColors) {
+	ox, oy := float64(r.X), float64(r.Y)
+	w, h := float64(r.W), float64(r.H)
+
+	type candidate struct {
+		idx      int
+		priority float64
+		force    bool
+	}
+	cands := make([]candidate, 0, len(s.nodes))
+	for i, nd := range s.nodes {
+		if nd.fitted == "" {
+			continue
+		}
+		pri := float64(nd.degree) * 10
+		force := false
+		if nd.selected {
+			pri += 10000
+			force = true
+		} else if i == s.hovered {
+			pri += 8000
+			force = true
+		} else if nd.highlighted {
+			pri += 4000
+		} else if nd.isHub {
+			pri += 500
+		}
+		if s.is3D {
+			// Closer nodes get higher label priority in 3D.
+			pri -= s.screenPts[i].camZ * 0.25
+		}
+		cands = append(cands, candidate{idx: i, priority: pri, force: force})
+	}
+	sort.Slice(cands, func(a, b int) bool {
+		if cands[a].priority != cands[b].priority {
+			return cands[a].priority > cands[b].priority
+		}
+		return s.nodes[cands[a].idx].id < s.nodes[cands[b].idx].id
+	})
+
+	placed := make([]ui.Rect, 0, len(cands))
+	for _, cand := range cands {
+		nd := s.nodes[cand.idx]
+		sp := s.screenPts[cand.idx]
+		if sp.sx < -80 || sp.sx > w+80 || sp.sy < 24 || sp.sy > h-24 {
+			continue
+		}
+		rad := s.nodeScreenRadius(cand.idx)
+		lx := float32(sp.sx+ox) - nd.fittedWidth/2
+		ly := float32(sp.sy + oy + rad + geLabelGap)
+		box := ui.Rect{X: lx - 4, Y: ly - 2, W: nd.fittedWidth + 8, H: geLabelSize + 6}
+
+		if !cand.force {
+			if nd.dimmed && len(s.nodes) > 12 {
+				continue
+			}
+			collides := false
+			for _, other := range placed {
+				if rectsOverlap(box, other) {
+					collides = true
+					break
+				}
+			}
+			if collides {
+				continue
+			}
+		}
+		placed = append(placed, box)
+		col := nd.labelColor
+		if s.is3D && !cand.force && !nd.highlighted {
+			alpha := float32(clampF(1.0-(sp.camZ+120)/780.0, 0.32, 1.0))
+			col = col.Alpha(alpha)
+		}
+		weight := 500
+		if nd.selected || cand.idx == s.hovered {
+			weight = 600
+		}
+		pt.RichText(lx, ly, 0, ui.Span{
+			Text:   nd.fitted,
+			Size:   geLabelSize,
+			Weight: weight,
+			Color:  col,
+		})
+	}
+}
+
+func rectsOverlap(a, b ui.Rect) bool {
+	return a.X < b.X+b.W && a.X+a.W > b.X && a.Y < b.Y+b.H && a.Y+a.H > b.Y
+}
+
+// 2D geometry helpers for smooth organic cluster envelopes.
+
+type vec2 struct{ x, y float64 }
+
+func cross2(o, a, b vec2) float64 {
+	return (a.x-o.x)*(b.y-o.y) - (a.y-o.y)*(b.x-o.x)
+}
+
+func convexHull2D(points []vec2) []vec2 {
+	if len(points) <= 2 {
+		return slices.Clone(points)
+	}
+	pts := slices.Clone(points)
+	sort.Slice(pts, func(i, j int) bool {
+		if pts[i].x != pts[j].x {
+			return pts[i].x < pts[j].x
+		}
+		return pts[i].y < pts[j].y
+	})
+	var lower []vec2
+	for _, p := range pts {
+		for len(lower) >= 2 && cross2(lower[len(lower)-2], lower[len(lower)-1], p) <= 0 {
+			lower = lower[:len(lower)-1]
+		}
+		lower = append(lower, p)
+	}
+	var upper []vec2
+	for i := len(pts) - 1; i >= 0; i-- {
+		p := pts[i]
+		for len(upper) >= 2 && cross2(upper[len(upper)-2], upper[len(upper)-1], p) <= 0 {
+			upper = upper[:len(upper)-1]
+		}
+		upper = append(upper, p)
+	}
+	return append(lower[:len(lower)-1], upper[:len(upper)-1]...)
+}
+
+// buildRoundedHullPath expands a 2D convex hull outward by pad and joins its
+// corners with smooth quadratic midpoint splines so clusters read as soft
+// organic islands instead of sharp polygons.
+func buildRoundedHullPath(hull []vec2, pad float64) *ui.Path {
+	m := len(hull)
+	if m == 0 {
+		return nil
+	}
+	if m == 1 {
+		p := new(ui.Path)
+		p.Circle(float32(hull[0].x), float32(hull[0].y), float32(pad))
+		return p
+	}
+	if m == 2 {
+		// Capsule around 2 points.
+		a, b := hull[0], hull[1]
+		dx, dy := b.x-a.x, b.y-a.y
+		d := math.Hypot(dx, dy)
+		if d < 1e-3 {
+			p := new(ui.Path)
+			p.Circle(float32(a.x), float32(a.y), float32(pad))
+			return p
+		}
+		ux, uy := dx/d, dy/d
+		nx, ny := -uy*pad, ux*pad
+		ex, ey := ux*pad, uy*pad
+		hull = []vec2{
+			{a.x - ex + nx*0.65, a.y - ey + ny*0.65},
+			{a.x + nx, a.y + ny},
+			{b.x + nx, b.y + ny},
+			{b.x + ex + nx*0.65, b.y + ey + ny*0.65},
+			{b.x + ex - nx*0.65, b.y + ey - ny*0.65},
+			{b.x - nx, b.y - ny},
+			{a.x - nx, a.y - ny},
+			{a.x - ex - nx*0.65, a.y - ey - ny*0.65},
+		}
+		m = len(hull)
+	} else {
+		// Expand each hull vertex outward from the hull centroid.
+		var cx, cy float64
+		for _, v := range hull {
+			cx += v.x
+			cy += v.y
+		}
+		cx /= float64(m)
+		cy /= float64(m)
+		expanded := make([]vec2, m)
+		for i, v := range hull {
+			dx, dy := v.x-cx, v.y-cy
+			d := math.Hypot(dx, dy)
+			if d < 1e-3 {
+				expanded[i] = vec2{v.x + pad, v.y}
+			} else {
+				expanded[i] = vec2{v.x + dx/d*pad, v.y + dy/d*pad}
+			}
+		}
+		hull = expanded
+	}
+
+	path := new(ui.Path)
+	startX := (hull[m-1].x + hull[0].x) / 2
+	startY := (hull[m-1].y + hull[0].y) / 2
+	path.MoveTo(float32(startX), float32(startY))
+	for i := 0; i < m; i++ {
+		next := hull[(i+1)%m]
+		mx := (hull[i].x + next.x) / 2
+		my := (hull[i].y + next.y) / 2
+		path.QuadTo(float32(hull[i].x), float32(hull[i].y), float32(mx), float32(my))
+	}
+	path.Close()
+	return path
+}
+
+func clampF(v, lo, hi float64) float64 {
+	return math.Max(lo, math.Min(hi, v))
+}

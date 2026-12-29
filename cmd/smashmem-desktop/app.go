@@ -123,6 +123,13 @@ type application struct {
 	online    bool
 	status    statusPayload
 
+	// Startup loading screen (shown until local kernel + initial Home snapshot are ready)
+	booting      bool
+	bootStep     int
+	bootStage    string
+	bootError    string
+	onBootChange func(bool)
+
 	// Home (Working Memory + Proposals)
 	wm        store.WorkingMemory
 	wmEditor  string
@@ -132,6 +139,7 @@ type application struct {
 	// Diary and focused evidence
 	graphData                              store.ThreeLayerGraph
 	diaryState, evidenceState, sourceState diaryCamera
+	graph3D                                bool
 	graphLoading                           bool
 	pressedGraphNode                       string
 	graphFailed                            bool
@@ -288,23 +296,44 @@ func (a *application) shutdown() {
 func (a *application) bootOrAttach(cfg config.Config) {
 	a.cfg = cfg
 	a.busy = true
-	a.noticeMsg = "Starting local SmashMem engine..."
+	a.errMsg = ""
+	a.noticeMsg = ""
+	a.booting = true
+	a.bootError = ""
+	a.bootStep = 0
+	a.bootStage = "Checking local engine…"
+	a.syncBootPage()
 	go func() {
 		probe := &http.Client{Timeout: 400 * time.Millisecond}
 		if resp, err := probe.Get(a.apiURL + "/health"); err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == 200 {
-				a.post(func() { a.embeddedMode = false; a.noticeMsg = ""; a.refreshAll() })
+				a.post(func() {
+					a.embeddedMode = false
+					a.bootStep = 2
+					a.bootStage = "Verifying provenance store…"
+					a.refreshAll()
+				})
 				return
 			}
 		}
+
+		a.post(func() {
+			if a.booting {
+				a.bootStep = 1
+				a.bootStage = "Starting PostgreSQL 16 & SMASH kernel…"
+			}
+		})
 
 		inst, err := daemon.Start(context.Background(), cfg, cfg.Sources.WatchEnabled)
 		if err != nil {
 			a.post(func() {
 				a.busy = false
 				a.online = false
+				a.booting = false
+				a.bootError = err.Error()
 				a.errMsg = "Embedded engine failed to start: " + err.Error()
+				a.syncBootPage()
 			})
 			return
 		}
@@ -320,7 +349,8 @@ func (a *application) bootOrAttach(cfg config.Config) {
 		a.post(func() {
 			a.embeddedMode = true
 			a.apiURL = "http://" + inst.Addr
-			a.noticeMsg = ""
+			a.bootStep = 2
+			a.bootStage = "Verifying provenance store…"
 			a.refreshAll()
 		})
 	}()
@@ -411,6 +441,11 @@ func (a *application) refreshAll() {
 				a.busy = false
 				a.online = false
 				a.errMsg = "smashmemd offline at " + a.apiURL
+				if a.booting {
+					a.booting = false
+					a.bootError = err.Error()
+					a.syncBootPage()
+				}
 			})
 			return
 		}
@@ -423,7 +458,14 @@ func (a *application) refreshAll() {
 			a.status = st
 			a.jobs = jb.Jobs
 			a.busy = false
+			if a.booting {
+				a.bootStep = 3
+				a.bootStage = "Loading workspace…"
+			}
 			a.refreshCurrentPage()
+			if a.booting && a.page != pageHome {
+				a.finishBoot()
+			}
 		})
 	}()
 }
@@ -497,6 +539,9 @@ func (a *application) loadPageData(p string, request uint64) {
 		post(func() {
 			if err != nil {
 				a.errMsg = err.Error()
+				if p == pageHome && a.booting {
+					a.finishBoot()
+				}
 				return
 			}
 			if !a.wmEditing {
@@ -507,6 +552,9 @@ func (a *application) loadPageData(p string, request uint64) {
 			if p == pageHome {
 				a.homeMemories = memories.Memories
 				a.homeThreads = threads.Threads
+				if a.booting {
+					a.finishBoot()
+				}
 			}
 		})
 	case pageAPI:
@@ -968,7 +1016,7 @@ func (a *application) sendJSON(method, path string, body any, dst any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := a.client.Do(req)
+	resp, err := api.ClientForJob(a.client, path).Do(req)
 	if err != nil {
 		return err
 	}

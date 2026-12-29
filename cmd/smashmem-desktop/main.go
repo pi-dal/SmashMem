@@ -65,6 +65,15 @@ func main() {
 		})
 		win := shell.Window()
 		a.notify = win.Invalidate
+		a.onBootChange = func(show bool) {
+			if show {
+				shell.SetPage(func(c *ui.Context) {
+					a.viewBootScreen(c, desktopPalette(c.Theme().Dark))
+				})
+				return
+			}
+			shell.SetPage(nil)
+		}
 		win.OnClose(func(*mygo.CloseEvent) { a.shutdown() })
 
 		// Crisp template Menu Bar tray icon (zero "SM" text; native macOS light/dark tint + SVG menu icons).

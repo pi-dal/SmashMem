@@ -1,95 +1,286 @@
 package main
 
 import (
+	"fmt"
+	"math"
+
+	"github.com/AstraFoundry/design/packages/mygo/sunbeam"
 	"github.com/egoist/mygo/ui"
-	"github.com/oneo-me/onevra/source/components/graph"
+	"github.com/oneo-me/onevra/source/icons/lucide"
+	"github.com/pi-dal/smashmem/internal/store"
 )
 
-func (a *application) renderNetwork(c *ui.Context, p deskColors, state *graph.State) {
-	data := graph.Data{
-		Nodes: make([]graph.Node, 0, len(a.graphData.Nodes)),
-		Edges: make([]graph.Edge, 0, len(a.graphData.Edges)),
+func (a *application) activeGraphHighlights() (map[string]bool, string) {
+	if a.analysisResult != nil && len(a.analysisResult.HighlightNodes) > 0 {
+		set := make(map[string]bool, len(a.analysisResult.HighlightNodes)+1)
+		for _, id := range a.analysisResult.HighlightNodes {
+			set[id] = true
+		}
+		if a.selectedNodeID != "" {
+			set[a.selectedNodeID] = true
+		}
+		label := "Analysis"
+		switch a.analysisResult.Analyzer {
+		case "backtrace":
+			label = "Backtrace"
+		case "blast_radius":
+			label = "Impact"
+		}
+		return set, label
 	}
-	// At overview scale label hubs and the active node. Leaf labels
-	// reappear on hover or zoom, and full titles stay in the inspector.
-	degree := map[string]int{}
-	if len(a.graphData.Nodes) > 12 && state.Zoom() < 0.65 {
+	if a.closureResult != nil && len(a.closureResult.Withheld) == 0 && len(a.closureResult.Closure.Nodes) > 0 {
+		set := make(map[string]bool, len(a.closureResult.Closure.Nodes)+1)
+		for _, n := range a.closureResult.Closure.Nodes {
+			set["D:"+n.Anchor.Doc] = true
+		}
+		if a.selectedNodeID != "" {
+			set[a.selectedNodeID] = true
+		}
+		return set, "Dependencies"
+	}
+	if a.selectedNodeID != "" && len(a.graphData.Nodes) > 2 {
+		set := map[string]bool{a.selectedNodeID: true}
 		for _, e := range a.graphData.Edges {
-			degree[e.Source]++
-			degree[e.Target]++
+			if e.Source == a.selectedNodeID {
+				set[e.Target] = true
+			} else if e.Target == a.selectedNodeID {
+				set[e.Source] = true
+			}
+		}
+		return set, ""
+	}
+	return nil, ""
+}
+
+func styleGraphStage(frame ui.Element, p deskColors, is3D bool) ui.Element {
+	canvasBg := p.Canvas.Mix(p.Sidebar, 0.55)
+	dotCol := p.Canvas.Mix(p.Ink, 0.14)
+	return frame.Clip().Radius(sunbeam.Radius3XL).Background(canvasBg).Border(1, p.Border).Draw(func(pt *ui.Painter, r ui.Rect) {
+		if is3D {
+			// In 3D mode, the perspective ground plane and reference plates provide
+			// spatial grounding; keep the outer backdrop calm without competing flat dots.
+			return
+		}
+		const step float32 = 24
+		const dot float32 = 2
+		for y := r.Y + 12; y < r.Y+r.H-8; y += step {
+			for x := r.X + 12; x < r.X+r.W-8; x += step {
+				pt.Fill(ui.Rect{X: x - dot/2, Y: y - dot/2, W: dot, H: dot}, dotCol, dot/2)
+			}
+		}
+	})
+}
+
+func (a *application) renderNetwork(c *ui.Context, p deskColors, route graphLocation, state *clusterGraphState) {
+	highlights, highlightKind := a.activeGraphHighlights()
+	matchedHighlights := 0
+	if len(highlights) > 0 {
+		for _, n := range a.graphData.Nodes {
+			if highlights[n.ID] {
+				matchedHighlights++
+			}
 		}
 	}
-	for _, n := range a.graphData.Nodes {
-		col, size := diaryNodeStyle(p, n, n.ID == a.selectedNodeID)
-		if len(degree) > 0 && degree[n.ID] <= 1 && n.ID != a.selectedNodeID && n.ID != state.Hovered() {
-			n.Label = ""
-			size = 12
-		}
-		data.Nodes = append(data.Nodes, graph.Node{
-			Size:       size,
-			ID:         n.ID,
-			Label:      n.Label,
-			Group:      n.Layer,
-			Color:      col,
-			LabelColor: p.Ink,
-			Openable:   true,
-		})
-	}
-	for _, e := range a.graphData.Edges {
-		edgeCol := p.Muted
-		if e.PropagatesClosure {
-			edgeCol = p.LayerD
-		} else if e.CrossLayer {
-			edgeCol = p.LayerE
-		}
-		data.Edges = append(data.Edges, graph.Edge{
-			Source: e.Source,
-			Target: e.Target,
-			Style:  graph.EdgeStyle{Color: edgeCol, Distance: 115, Width: 1.2, Opacity: 0.45},
-		})
-	}
-	forces := graph.Forces{}
-	if len(data.Nodes) > 12 {
-		forces = graph.Forces{Repel: -500, Collision: 39}
-	}
-	frame := ui.Column(c).Fill().Clip().Radius(14).Background(p.GraphCanvas).Border(1, p.Border)
-	if len(data.Nodes) <= 3 {
-		frame.Padding(48, 32)
-	}
+
+	state.sync(c, p, route, a.graphData, a.selectedNodeID, highlights, a.graph3D, c.Theme().Dark)
+
+	frame := styleGraphStage(ui.Box(c).Fill(), p, a.graph3D)
 	frame.Children(func() {
-		canvas := graph.View(c, state, data, graph.Options{
-			Label:     "Diary network",
-			Forces:    forces,
-			EmptyText: "No graph nodes loaded",
-			Palette: &graph.Palette{
-				Node:          p.LayerM0,
-				NodeLabel:     p.Ink,
-				Isolated:      p.Tertiary,
-				IsolatedLabel: p.Muted,
-				EdgeOpacity:   0.35,
-				Background:    p.GraphCanvas,
-			},
-			Open: func(id string) {
+		canvas := ui.Box(c.Key("smashmem.graph.canvas")).Fill().Role(ui.RoleImage).Label("Diary network").Cursor(state.cursor())
+		if !canvas.Hovered() && state.gesture == geGestureNone {
+			state.hovered = -1
+		}
+		state.nav.Handle(c, canvas, state.handleNavigate, func(ev ui.InputEvent) bool {
+			return state.handleInput(ev, func(id string) {
+				a.inspectNode(id)
+			}, func(id string) {
 				a.inspectNode(id)
 				a.dig(id)
-			},
+			})
 		})
-		canvas.ObserveInput(func(ev ui.InputEvent) {
-			switch ev.Kind {
-			case ui.InputPointerDown:
-				if ev.Button == 0 {
-					a.pressedGraphNode = state.Hovered()
-				}
-			case ui.InputPointerMove:
-				if a.pressedGraphNode != state.Hovered() {
-					a.pressedGraphNode = ""
-				}
-			case ui.InputPointerUp:
-				if ev.Button == 0 && a.pressedGraphNode != "" && a.pressedGraphNode == state.Hovered() {
-					a.inspectNode(a.pressedGraphNode)
-				}
-				a.pressedGraphNode = ""
-			}
+		canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
+			state.draw(pt, r, p)
 		})
+
+		a.graphCanvasLegend(c, p, route, matchedHighlights, highlightKind)
+		a.graphCanvasStatus(c, p, route, state)
+		a.graphCanvasHUD(c, p, state)
 	})
+}
+
+func (a *application) graphCanvasLegend(c *ui.Context, p deskColors, route graphLocation, matchedHighlights int, highlightKind string) {
+	type legendEntry struct {
+		label string
+		color ui.Color
+	}
+	var items []legendEntry
+	if route.root() {
+		present := map[string]bool{}
+		for _, n := range a.graphData.Nodes {
+			kind := n.SubKind
+			if kind != "decision" && kind != "insight" && kind != "procedure" {
+				kind = "fact"
+			}
+			present[kind] = true
+		}
+		for _, spec := range []struct {
+			key, label string
+			color      ui.Color
+		}{
+			{"decision", "Decision", diaryKindColor(p, "D", "decision")},
+			{"insight", "Insight", diaryKindColor(p, "D", "insight")},
+			{"procedure", "Procedure", diaryKindColor(p, "D", "procedure")},
+			{"fact", "Fact", diaryKindColor(p, "D", "fact")},
+		} {
+			if present[spec.key] {
+				items = append(items, legendEntry{label: spec.label, color: spec.color})
+			}
+		}
+	} else {
+		present := map[string]bool{}
+		for _, n := range a.graphData.Nodes {
+			present[n.Layer] = true
+		}
+		for _, spec := range []struct {
+			layer, label string
+			color        ui.Color
+		}{
+			{"D", "D · Diary", projectionLayerColor(p, "D")},
+			{"E", "E · Step", projectionLayerColor(p, "E")},
+			{"M0", "M0 · Source", projectionLayerColor(p, "M0")},
+		} {
+			if present[spec.layer] {
+				items = append(items, legendEntry{label: spec.label, color: spec.color})
+			}
+		}
+	}
+	if len(items) == 0 && (highlightKind == "" || matchedHighlights == 0) {
+		return
+	}
+	ui.Row(c).Absolute().Top(12).Left(12).PassThrough().
+		AlignItems(ui.Center).Gap(12).Padding(6, 12).Radius(12).
+		Background(p.Card.Alpha(0.90)).Border(1, p.Border).Children(func() {
+		for _, item := range items {
+			ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
+				ui.Box(c).Size(7, 7).Radius(4).Background(item.color).Shrink(0)
+				ui.Text(c, item.label).FontSize(12).TextColor(p.Muted).SingleLine()
+			})
+		}
+		if highlightKind != "" && matchedHighlights > 0 {
+			ui.Box(c).Size(1, 12).Background(p.Border)
+			ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
+				ui.Text(c, highlightKind).FontSize(12).FontWeight(500).TextColor(p.Ink).SingleLine()
+				ui.Text(c, fmt.Sprint(matchedHighlights)).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine()
+			})
+		}
+	})
+}
+
+func (a *application) graphCanvasStatus(c *ui.Context, p deskColors, route graphLocation, state *clusterGraphState) {
+	hoveredID := state.Hovered()
+	var hovered *store.GraphNode
+	if hoveredID != "" {
+		for i := range a.graphData.Nodes {
+			if a.graphData.Nodes[i].ID == hoveredID {
+				hovered = &a.graphData.Nodes[i]
+				break
+			}
+		}
+	}
+	ui.Row(c).Absolute().Bottom(12).Left(12).PassThrough().
+		AlignItems(ui.Center).Gap(8).Padding(6, 12).Radius(12).
+		Background(p.Card.Alpha(0.90)).Border(1, p.Border).Children(func() {
+		if hovered != nil {
+			col, _ := diaryNodeStyleForRoute(p, route, *hovered, hovered.ID == a.selectedNodeID)
+			ui.Box(c).Size(7, 7).Radius(4).Background(col).Shrink(0)
+			ui.Text(c, hovered.Label).FontSize(12).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…").MaxWidth(220)
+			ui.Text(c, hovered.Layer).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine()
+			return
+		}
+		count := len(a.graphData.Nodes)
+		unit := "nodes"
+		if route.root() {
+			unit = "entries"
+			if count == 1 {
+				unit = "entry"
+			}
+		}
+		link := "links"
+		if len(a.graphData.Edges) == 1 {
+			link = "link"
+		}
+		stats := fmt.Sprintf("%d\u00A0%s  ·  %d\u00A0%s", count, unit, len(a.graphData.Edges), link)
+		if route.root() && state.ClusterCount() > 1 {
+			stats += fmt.Sprintf("  ·  %d\u00A0clusters", state.ClusterCount())
+		}
+		if a.graphData.Counts["D"] == 200 || a.graphData.Counts["E"] == 200 || a.graphData.Counts["M0"] == 200 {
+			stats += "  ·  Limit reached"
+		}
+		ui.Text(c, stats).FontSize(12).TextColor(p.Muted).SingleLine()
+	})
+}
+
+// graphDimSegmented renders a compact 32px Sunbeam Well + Raised Thumb
+// segmented control for 2D / 3D switching with equal-width segments.
+func (a *application) graphDimSegmented(c *ui.Context, p deskColors) {
+	selected := 0
+	if a.graph3D {
+		selected = 1
+	}
+	const (
+		segW  float32 = 36
+		segH  float32 = 26
+		inset float32 = 3
+	)
+	track := ui.Row(c.Key("graph-dim-switch")).Padding(inset).Gap(inset).Radius(segH/2 + inset).
+		AlignItems(ui.Center).Shrink(0).Label("Graph dimension")
+	sunbeam.Well(c, track)
+	track.Children(func() {
+		x := track.AnimateTo("dim-thumb", float32(selected)*(segW+inset), ui.Animation{
+			Spring: ui.SpringOptions{Duration: sunbeam.DurationIndicator, Bounce: 0.2},
+		})
+		thumb := ui.Box(c).Width(segW).Height(segH).Radius(segH / 2).
+			Absolute().Left(inset + x).Top(inset).PassThrough()
+		sunbeam.Thumb(c, thumb)
+
+		for i, label := range []string{"2D", "3D"} {
+			active := i == selected
+			ink := p.Muted
+			if active {
+				ink = p.Ink
+			}
+			is3D := i == 1
+			ui.ButtonBase(c.Key("dim-"+label)).Width(segW).Height(segH).Radius(segH / 2).
+				Center().ZIndex(1).Cursor(ui.CursorPointer).
+				OnClick(func() { a.graph3D = is3D }).
+				Children(func() {
+					ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(ink).SingleLine()
+				})
+		}
+	})
+}
+
+// Floating canvas controls use Sunbeam's raised material with concentric
+// corners: 32px pills (radius 16) inside a 6px inset give an outer radius of 22.
+func (a *application) graphCanvasHUD(c *ui.Context, p deskColors, state *clusterGraphState) {
+	hud := ui.Row(c.Key("graph-canvas-hud")).Absolute().Bottom(12).Right(12).
+		AlignItems(ui.Center).Padding(6).Gap(6)
+	sunbeam.PanelSurface(c, hud).Gradient(p.Card, p.Canvas, 180).Border(1, p.Border).Radius(22).TextColor(p.Ink).
+		Children(func() {
+			sunbeam.Layer(sunbeam.Raised, func() {
+				a.graphDimSegmented(c, p)
+				if !a.graph3D && len(a.graphData.Nodes) > 2 {
+					if z := state.Zoom(); z > 0 {
+						pct := int(math.Round(float64(z) * 100))
+						ui.Text(c, fmt.Sprintf("%d%%", pct)).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).Padding(0, 2, 0, 4).SingleLine()
+					}
+				}
+				quietButton(c, p, lucide.Maximize(), "Fit graph", state.Fit)
+				refresh := ui.ButtonBase(c.Key("graph-hud-refresh")).Size(32, 32).Radius(16).Center().Shrink(0).
+					Label("Refresh graph").Tooltip("Refresh graph").Cursor(ui.CursorPointer).OnClick(a.refreshGraph)
+				sunbeam.Face(c, refresh).Children(func() {
+					ui.Icon(c, lucide.RefreshCw()).Size(14, 14).TextColor(p.Ink)
+				})
+			})
+		})
 }
