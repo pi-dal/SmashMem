@@ -319,25 +319,40 @@ func (backtraceAnalyzer) Run(ctx context.Context, s *Store, req AnalysisRequest)
 	if len(delivery.Withheld) > 0 {
 		return AnalysisResult{}, ErrMemoryWithdrawn
 	}
+	closureAnchors := make([]pgstore.Anchor, 0, len(delivery.Closure.Nodes))
 	for _, n := range delivery.Closure.Nodes {
 		highlight["D:"+n.Anchor.Doc] = true
+		closureAnchors = append(closureAnchors, n.Anchor)
 	}
-	hgRes, err := s.pg.BacktraceFromEntry(ctx, s.scope, anchor, 64*1024, pgstore.DefaultGateLimits())
-	if err != nil {
-		return AnalysisResult{}, err
+	if len(closureAnchors) == 0 {
+		closureAnchors = []pgstore.Anchor{anchor}
 	}
+
+	var hgRes []pgstore.BacktraceResult
 	projSet := map[string]bool{}
 	selected := map[string]map[string]bool{}
-	for _, r := range hgRes {
-		for _, a := range r.Selected {
-			if a.ProjectionID == "" {
-				continue
+	// A single entry may cite several outputs of the same long conversation.
+	// BacktraceFromEntry counts all candidates across those outputs before
+	// ranking. Bound that work separately from the 64 KiB delivery budget.
+	traceLimits := pgstore.DefaultGateLimits()
+	traceLimits.MaxCandidates = 4096
+	for _, ca := range closureAnchors {
+		traces, err := s.pg.BacktraceFromEntry(ctx, s.scope, ca, 64*1024, traceLimits)
+		if err != nil {
+			return AnalysisResult{}, err
+		}
+		hgRes = append(hgRes, traces...)
+		for _, r := range traces {
+			for _, a := range r.Selected {
+				if a.ProjectionID == "" {
+					continue
+				}
+				projSet[a.ProjectionID] = true
+				if selected[a.ProjectionID] == nil {
+					selected[a.ProjectionID] = map[string]bool{}
+				}
+				selected[a.ProjectionID][a.ID] = true
 			}
-			projSet[a.ProjectionID] = true
-			if selected[a.ProjectionID] == nil {
-				selected[a.ProjectionID] = map[string]bool{}
-			}
-			selected[a.ProjectionID][a.ID] = true
 		}
 	}
 	// The kernel returns projection and artifact IDs. Resolve both together
@@ -362,23 +377,26 @@ func (backtraceAnalyzer) Run(ctx context.Context, s *Store, req AnalysisRequest)
 				artCount++
 			}
 		}
+		rows.Close()
 		if err := rows.Err(); err != nil {
 			return AnalysisResult{}, err
 		}
 	}
-	// Also include direct M0 projections from pm_entry_manifest.
-	prows, err := s.db.Query(ctx, `SELECT p.source_id, p.projection_id FROM pm_entry_manifest em
-		JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
-		WHERE em.scope=$1 AND em.doc_id=$2 AND em.revision=$3 AND em.eid=$4`,
-		s.scope, anchor.Doc, anchor.Revision, anchor.EID)
-	if err == nil {
-		defer prows.Close()
-		for prows.Next() {
-			var srcID, projID string
-			if prows.Scan(&srcID, &projID) == nil {
-				highlight["M0:"+srcID] = true
-				projSet[projID] = true
+	// Also include direct M0 projections (and directly anchored E artifacts) from pm_entry_manifest across every closure node.
+	for _, ca := range closureAnchors {
+		prows, err := s.db.Query(ctx, `SELECT p.source_id, p.projection_id FROM pm_entry_manifest em
+			JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
+			WHERE em.scope=$1 AND em.doc_id=$2 AND em.revision=$3 AND em.eid=$4`,
+			s.scope, ca.Doc, ca.Revision, ca.EID)
+		if err == nil {
+			for prows.Next() {
+				var srcID, projID string
+				if prows.Scan(&srcID, &projID) == nil {
+					highlight["M0:"+srcID] = true
+					projSet[projID] = true
+				}
 			}
+			prows.Close()
 		}
 	}
 	nodes := sortedKeys(highlight)

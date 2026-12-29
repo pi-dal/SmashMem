@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pi-dal/smashmem/internal/api"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/daemon"
 	"github.com/pi-dal/smashmem/internal/importers"
@@ -563,7 +564,7 @@ func callAPI(opts cliOpts, method, path string, body any) (any, error) {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := api.ClientForJob(client, path).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("cannot reach smashmemd at %s (start with 'smashmem serve'): %w", opts.apiURL, err)
 	}

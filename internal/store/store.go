@@ -920,6 +920,33 @@ func inferStepRole(kind, projBody string, step int) string {
 	case string(pgstore.HGCheckpoint):
 		return "system"
 	default:
+		if trimmed := strings.TrimSpace(projBody); strings.HasPrefix(trimmed, "{") {
+			var raw struct {
+				Type    string `json:"type"`
+				Message struct {
+					Role string `json:"role"`
+				} `json:"message"`
+			}
+			if json.Unmarshal([]byte(trimmed), &raw) == nil {
+				switch raw.Type {
+				case "compaction", "branch_summary":
+					return "system"
+				case "custom_message":
+					return "user"
+				case "message":
+					switch raw.Message.Role {
+					case "assistant":
+						return "assistant"
+					case "user", "custom", "hookMessage", "bashExecution":
+						return "user"
+					case "toolResult", "tool":
+						return "tool_return"
+					case "system":
+						return "system"
+					}
+				}
+			}
+		}
 		if step%2 == 1 {
 			return "user"
 		}
@@ -1051,6 +1078,73 @@ func (s *Store) ListJobs(ctx context.Context, limit int) ([]Job, error) {
 	return out, rows.Err()
 }
 
+// ProjectionMeta describes an M0 projection's byte coordinates, SHA-256 hex digest, and raw slice body.
+type ProjectionMeta struct {
+	ProjectionID string `json:"projection_id"`
+	SourceID     string `json:"source_id"`
+	ByteStart    int    `json:"byte_start"`
+	ByteEnd      int    `json:"byte_end"`
+	DigestHex    string `json:"digest_hex"`
+	Body         string `json:"body"`
+}
+
+// ThreadHasCheckpoints reports whether sessionID has at least one verified compaction checkpoint in Layer E.
+func (s *Store) ThreadHasCheckpoints(ctx context.Context, sessionID string) (bool, error) {
+	if sessionID == "" {
+		return false, nil
+	}
+	var exists bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pm_hg_checkpoints WHERE scope=$1 AND session_id=$2)`,
+		s.scope, sessionID).Scan(&exists)
+	return exists, err
+}
+
+// ThreadProjections returns M0 projection metadata indexed by projection_id for sourceID.
+func (s *Store) ThreadProjections(ctx context.Context, sourceID string) (map[string]ProjectionMeta, error) {
+	out := map[string]ProjectionMeta{}
+	if sourceID == "" {
+		return out, nil
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT projection_id, source_id, byte_start, byte_end, encode(digest, 'hex'), body
+		FROM pm_projections
+		WHERE scope=$1 AND source_id=$2`, s.scope, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pm ProjectionMeta
+		if err := rows.Scan(&pm.ProjectionID, &pm.SourceID, &pm.ByteStart, &pm.ByteEnd, &pm.DigestHex, &pm.Body); err != nil {
+			return nil, err
+		}
+		out[pm.ProjectionID] = pm
+	}
+	return out, rows.Err()
+}
+
+// ThreadFnEdges returns paired tool_call -> tool_return edges for sessionID.
+func (s *Store) ThreadFnEdges(ctx context.Context, sessionID string) ([]pgstore.FnEdge, error) {
+	if sessionID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(ctx, `SELECT call_id, return_id FROM pm_hg_fn_edges WHERE scope=$1 AND session_id=$2 ORDER BY call_id`,
+		s.scope, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []pgstore.FnEdge
+	for rows.Next() {
+		var fe pgstore.FnEdge
+		if err := rows.Scan(&fe.CallID, &fe.ReturnID); err != nil {
+			return nil, err
+		}
+		out = append(out, fe)
+	}
+	return out, rows.Err()
+}
+
 // Proposal is a reviewable LLM suggestion (memory or link) anchored to M0/E before admission to D.
 type Proposal struct {
 	ProposalID   string     `json:"proposal_id"`
@@ -1061,6 +1155,7 @@ type Proposal struct {
 	UnitType     string     `json:"unit_type"`
 	Labels       []string   `json:"labels"`
 	ProjectionID string     `json:"projection_id,omitempty"`
+	Manifest     []string   `json:"manifest,omitempty"`
 	ThreadID     string     `json:"thread_id,omitempty"`
 	LinkSrc      string     `json:"link_src,omitempty"`
 	LinkKind     string     `json:"link_kind,omitempty"`
@@ -1081,12 +1176,19 @@ func (s *Store) AddProposal(ctx context.Context, p Proposal) (Proposal, error) {
 		p.UnitType = "insight"
 	}
 	p.Labels = normalizeLabels(p.Labels)
+	p.Manifest = dedupNonEmpty(p.Manifest)
+	if p.ProjectionID == "" && len(p.Manifest) > 0 {
+		p.ProjectionID = p.Manifest[0]
+	}
+	if p.ProjectionID != "" && len(p.Manifest) == 0 {
+		p.Manifest = []string{p.ProjectionID}
+	}
 	err := s.db.QueryRow(ctx, `INSERT INTO sm_proposals
-		(proposal_id, scope, kind, status, title, body, unit_type, labels, projection_id, thread_id, link_src, link_kind, link_dst)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		(proposal_id, scope, kind, status, title, body, unit_type, labels, projection_id, manifest, thread_id, link_src, link_kind, link_dst)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		RETURNING created_at`,
 		p.ProposalID, s.scope, p.Kind, p.Status, p.Title, p.Body, p.UnitType, p.Labels,
-		p.ProjectionID, p.ThreadID, p.LinkSrc, p.LinkKind, p.LinkDst).Scan(&p.CreatedAt)
+		p.ProjectionID, p.Manifest, p.ThreadID, p.LinkSrc, p.LinkKind, p.LinkDst).Scan(&p.CreatedAt)
 	return p, err
 }
 
@@ -1094,7 +1196,7 @@ func (s *Store) ListProposals(ctx context.Context, status string, limit int) ([]
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-	rows, err := s.db.Query(ctx, `SELECT proposal_id, kind, status, title, body, unit_type, labels, projection_id, thread_id, link_src, link_kind, link_dst, COALESCE(result_doc,''), created_at, resolved_at
+	rows, err := s.db.Query(ctx, `SELECT proposal_id, kind, status, title, body, unit_type, labels, projection_id, COALESCE(manifest,'{}'), thread_id, link_src, link_kind, link_dst, COALESCE(result_doc,''), created_at, resolved_at
 		FROM sm_proposals WHERE scope=$1 AND ($2='' OR status=$2) ORDER BY created_at DESC LIMIT $3`, s.scope, status, limit)
 	if err != nil {
 		return nil, err
@@ -1104,7 +1206,7 @@ func (s *Store) ListProposals(ctx context.Context, status string, limit int) ([]
 	for rows.Next() {
 		var p Proposal
 		if err := rows.Scan(&p.ProposalID, &p.Kind, &p.Status, &p.Title, &p.Body, &p.UnitType, &p.Labels,
-			&p.ProjectionID, &p.ThreadID, &p.LinkSrc, &p.LinkKind, &p.LinkDst, &p.ResultDoc, &p.CreatedAt, &p.ResolvedAt); err != nil {
+			&p.ProjectionID, &p.Manifest, &p.ThreadID, &p.LinkSrc, &p.LinkKind, &p.LinkDst, &p.ResultDoc, &p.CreatedAt, &p.ResolvedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -1119,10 +1221,10 @@ func (s *Store) ResolveProposal(ctx context.Context, proposalID string, approve 
 	err := s.db.QueryRow(ctx, `UPDATE sm_proposals
 		SET status = 'resolving'
 		WHERE scope=$1 AND proposal_id=$2 AND status='pending'
-		RETURNING proposal_id, kind, status, title, body, unit_type, labels, projection_id, thread_id, link_src, link_kind, link_dst, COALESCE(result_doc,''), created_at`,
+		RETURNING proposal_id, kind, status, title, body, unit_type, labels, projection_id, COALESCE(manifest,'{}'), thread_id, link_src, link_kind, link_dst, COALESCE(result_doc,''), created_at`,
 		s.scope, proposalID).Scan(
 		&p.ProposalID, &p.Kind, &p.Status, &p.Title, &p.Body, &p.UnitType, &p.Labels,
-		&p.ProjectionID, &p.ThreadID, &p.LinkSrc, &p.LinkKind, &p.LinkDst, &p.ResultDoc, &p.CreatedAt)
+		&p.ProjectionID, &p.Manifest, &p.ThreadID, &p.LinkSrc, &p.LinkKind, &p.LinkDst, &p.ResultDoc, &p.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Distinguish not-found vs already-resolved conflict.
 		var curStatus string
@@ -1161,6 +1263,7 @@ func (s *Store) ResolveProposal(ctx context.Context, proposalID string, approve 
 				Origin:       "llm_distill",
 				ThreadID:     p.ThreadID,
 				ProjectionID: p.ProjectionID,
+				Manifest:     p.Manifest,
 			})
 			if err != nil {
 				revertPending()
@@ -1348,6 +1451,22 @@ func normalizeLabels(in []string) []string {
 		if l != "" && !seen[l] {
 			seen[l] = true
 			out = append(out, l)
+		}
+	}
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func dedupNonEmpty(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
 		}
 	}
 	if out == nil {

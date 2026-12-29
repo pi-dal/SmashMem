@@ -1,0 +1,308 @@
+package llm
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/buildsense-ai/pledge-mem/core/knowledge"
+	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/pi-dal/smashmem/internal/store"
+)
+
+type pairedToolExec struct {
+	callArt  pgstore.HGArtifact
+	retStep  distillStep
+	toolName string
+}
+
+// tryBuildContrastiveProposals inspects Layer-E FnEdges for authentic failed -> succeeded tool pairs
+// on the same tool/operation. Only when an explicit pair exists does it invoke pgstore.ContrastBacktrace
+// and core/knowledge.BuildContrastiveLearningDraft (zero fabricated inputs).
+func (svc *Service) tryBuildContrastiveProposals(
+	ctx context.Context,
+	t store.Thread,
+	arts []pgstore.HGArtifact,
+	allSteps []distillStep,
+	projMeta map[string]store.ProjectionMeta,
+	existing *[]memoryFingerprint,
+) ([]validatedProposal, error) {
+	fnEdges, err := svc.store.ThreadFnEdges(ctx, t.SessionID)
+	if err != nil || len(fnEdges) < 2 {
+		return nil, nil
+	}
+
+	artByID := make(map[string]pgstore.HGArtifact, len(arts))
+	for _, a := range arts {
+		artByID[a.ID] = a
+	}
+	stepByArtID := make(map[string]distillStep, len(allSteps))
+	for _, ds := range allSteps {
+		stepByArtID[ds.artifact.ID] = ds
+	}
+
+	var failedCalls []pairedToolExec
+	var succeededCalls []pairedToolExec
+
+	for _, fe := range fnEdges {
+		callArt, ok1 := artByID[fe.CallID]
+		retStep, ok2 := stepByArtID[fe.ReturnID]
+		if !ok1 || !ok2 || !retStep.isToolOutcome {
+			continue
+		}
+		toolName := extractCallToolName(callArt.Body)
+		if toolName == "" {
+			continue
+		}
+		exec := pairedToolExec{
+			callArt:  callArt,
+			retStep:  retStep,
+			toolName: toolName,
+		}
+		if retStep.isToolFailed {
+			failedCalls = append(failedCalls, exec)
+		} else if retStep.isToolSucceeded {
+			succeededCalls = append(succeededCalls, exec)
+		}
+	}
+
+	// Authentic applicability check: require both an explicit failed execution AND an explicit succeeded execution!
+	if len(failedCalls) == 0 || len(succeededCalls) == 0 {
+		return nil, nil
+	}
+
+	type matchedPair struct {
+		fail pairedToolExec
+		ok   pairedToolExec
+	}
+	var pairs []matchedPair
+	// Match canonical tool arguments, not shared words (e.g. region or
+	// executable). A retry must start after the failed result was known.
+	used := make(map[string]bool)
+	for _, oc := range succeededCalls {
+		for fi := len(failedCalls) - 1; fi >= 0; fi-- {
+			fc := failedCalls[fi]
+			if used[fc.callArt.ID] || fc.retStep.artifact.Step >= oc.callArt.Step || oc.callArt.Body != fc.callArt.Body {
+				continue
+			}
+			used[fc.callArt.ID] = true
+			pairs = append(pairs, matchedPair{fail: fc, ok: oc})
+			break
+		}
+	}
+	if len(pairs) == 0 {
+		return nil, nil
+	}
+
+	dayDate := t.UpdatedAt.UTC().Format("2006-01-02")
+	if t.UpdatedAt.IsZero() || len(dayDate) != 10 {
+		dayDate = time.Now().UTC().Format("2006-01-02")
+	}
+	dk := knowledge.DayKey{
+		Scope: knowledge.Scope{
+			PrincipalID:    "smashmem",
+			AgentSubjectID: toOpaqueKnowledgeID(t.SourceKind, 32),
+			MemoryScopeID:  toOpaqueKnowledgeID(svc.store.Scope(), 48),
+		},
+		Date:     dayDate,
+		Timezone: "UTC",
+	}
+	sessOpaque := toOpaqueKnowledgeID(t.SessionID, 64)
+
+	var out []validatedProposal
+
+	for _, pair := range pairs {
+		diff, btErr := svc.store.PG().ContrastBacktrace(ctx, svc.store.Scope(), t.SessionID, pair.ok.callArt.ID, pair.fail.callArt.ID, 16*1024)
+		if btErr != nil {
+			continue
+		}
+		if len(diff.OnlyInSucceeded) == 0 && len(diff.OnlyInFailed) == 0 {
+			continue
+		}
+
+		var offered []knowledge.OfferedSource
+		offeredSeen := map[knowledge.Anchor]bool{}
+		projToAnchor := map[string]knowledge.Anchor{}
+		var unionProjs []string
+		unionProjSeen := map[string]bool{}
+
+		registerProj := func(pid string) (knowledge.Anchor, bool) {
+			if pid == "" {
+				return knowledge.Anchor{}, false
+			}
+			if a, exists := projToAnchor[pid]; exists {
+				return a, true
+			}
+			pm, ok := projMeta[pid]
+			if !ok || len(pm.DigestHex) != 64 || pm.ByteEnd <= pm.ByteStart {
+				return knowledge.Anchor{}, false
+			}
+			a := knowledge.Anchor{
+				Kind:       knowledge.AnchorKindSessionResult,
+				ID:         toOpaqueKnowledgeID(pid, 64),
+				Revision:   "rev_" + strings.ToLower(pm.DigestHex[:16]),
+				SessionID:  sessOpaque,
+				StreamID:   "main",
+				ByteOffset: int64(pm.ByteStart),
+				ByteLength: int64(pm.ByteEnd - pm.ByteStart),
+			}
+			if knowledge.ValidateAnchor(a) != nil {
+				return knowledge.Anchor{}, false
+			}
+			projToAnchor[pid] = a
+			if !offeredSeen[a] {
+				offeredSeen[a] = true
+				offered = append(offered, knowledge.OfferedSource{
+					Anchor:      a,
+					Role:        knowledge.SourceRoleOrganic,
+					ContentHash: "sha256:" + strings.ToLower(pm.DigestHex),
+				})
+			}
+			if !unionProjSeen[pid] {
+				unionProjSeen[pid] = true
+				unionProjs = append(unionProjs, pid)
+			}
+			return a, true
+		}
+
+		var posAnchors []knowledge.Anchor
+		var conditions []string
+		for _, a := range diff.OnlyInSucceeded {
+			// In sequential linear retries (fail -> fix -> ok), fail's return precedes ok and thus enters Vis(ok);
+			// never classify the failed attempt itself or any failed tool return as a positive precondition!
+			if a.ID == pair.fail.callArt.ID || a.ID == pair.fail.retStep.artifact.ID {
+				continue
+			}
+			if st, exists := stepByArtID[a.ID]; exists && st.isToolFailed {
+				continue
+			}
+			if ka, ok := registerProj(a.ProjectionID); ok {
+				posAnchors = append(posAnchors, ka)
+			}
+			clean := sanitizeLocalPaths(a.Body, t.Workspace, t.SourcePath)
+			if clean != "" && len(conditions) < 3 {
+				conditions = append(conditions, compactSingleLine(clean, 160))
+			}
+		}
+		// Require at least one genuine distinguishing positive condition or negative pre-failure condition
+		// (pure transient retries with no intervening change produce no contrastive rule).
+		if len(conditions) == 0 && len(diff.OnlyInFailed) == 0 {
+			continue
+		}
+		if ka, ok := registerProj(pair.ok.retStep.artifact.ProjectionID); ok && len(posAnchors) == 0 {
+			posAnchors = append(posAnchors, ka)
+		} else if ok {
+			// Also include terminal verified return projection in manifest for end-to-end reproof.
+			posAnchors = append(posAnchors, ka)
+		}
+
+		var negAnchors []knowledge.Anchor
+		var omissions []string
+		for _, a := range diff.OnlyInFailed {
+			if ka, ok := registerProj(a.ProjectionID); ok {
+				negAnchors = append(negAnchors, ka)
+			}
+			clean := sanitizeLocalPaths(a.Body, t.Workspace, t.SourcePath)
+			if clean != "" && len(omissions) < 3 {
+				omissions = append(omissions, "avoid when "+compactSingleLine(clean, 160))
+			}
+		}
+		if ka, ok := registerProj(pair.fail.retStep.artifact.ProjectionID); ok {
+			negAnchors = append(negAnchors, ka)
+			if len(omissions) == 0 && pair.fail.retStep.cleanBody != "" {
+				omissions = append(omissions, "avoid "+compactSingleLine(pair.fail.retStep.cleanBody, 160))
+			}
+		}
+
+		if len(posAnchors) == 0 || len(negAnchors) == 0 || (len(conditions) == 0 && len(omissions) == 0) {
+			continue
+		}
+
+		title := fmt.Sprintf("Contrastive precondition for %s", pair.ok.toolName)
+		summary := fmt.Sprintf("Observed a failed and a successful run of %s. Verify these differences before inferring a cause.", pair.ok.toolName)
+
+		draftRes, draftErr := knowledge.BuildContrastiveLearningDraft(knowledge.ContrastiveDraftSpec{
+			DayKey:          dk,
+			Title:           title,
+			Summary:         summary,
+			Conditions:      conditions,
+			Omissions:       omissions,
+			PositiveAnchors: posAnchors,
+			NegativeAnchors: negAnchors,
+			Tags:            deriveDomainLabels(pair.ok.callArt.Body + " " + strings.Join(conditions, " ")),
+			Offered:         offered,
+			GeneratedAt:     time.Now().UTC(),
+			GeneratedBy:     "smashmem-contrast/1",
+		})
+		if draftErr != nil || draftRes.Entry.Status != knowledge.EntryStatusDraft {
+			continue
+		}
+		if knowledge.ValidateWriteRequest(draftRes.WriteRequest) != nil {
+			continue
+		}
+
+		sort.Strings(unionProjs)
+		for i, pid := range unionProjs {
+			if pid == pair.ok.retStep.artifact.ProjectionID {
+				unionProjs[0], unionProjs[i] = pid, unionProjs[0]
+				break
+			}
+		}
+		fp := buildFingerprint(draftRes.Entry.Title, draftRes.Entry.Text)
+		if isDuplicateFingerprint(fp, *existing) {
+			continue
+		}
+		*existing = append(*existing, fp)
+
+		out = append(out, validatedProposal{
+			title:        draftRes.Entry.Title,
+			body:         draftRes.Entry.Text,
+			unitType:     "learning",
+			labels:       filterProposalLabels(draftRes.Entry.Tags),
+			projectionID: unionProjs[0],
+			manifest:     unionProjs,
+		})
+	}
+	return out, nil
+}
+
+func extractCallToolName(body string) string {
+	b := strings.TrimSpace(body)
+	if b == "" {
+		return ""
+	}
+	if sp := strings.IndexAny(b, " \t\n{"); sp > 0 {
+		return strings.ToLower(strings.TrimSpace(b[:sp]))
+	}
+	return strings.ToLower(b)
+}
+
+func toOpaqueKnowledgeID(raw string, maxLen int) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		out = "default"
+	}
+	if len(out) > maxLen {
+		out = out[:maxLen-13] + "_" + store.SHA256Hex([]byte(out))[:12]
+	}
+	return out
+}
+
+func compactSingleLine(s string, maxChars int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	rs := []rune(s)
+	if len(rs) > maxChars {
+		return string(rs[:maxChars-1]) + "…"
+	}
+	return s
+}

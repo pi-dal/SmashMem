@@ -19,11 +19,12 @@ const (
 
 // LLMConfig configures the optional OpenAI-compatible Hybrid LLM distiller (including local Magpie gateway).
 type LLMConfig struct {
-	Enabled  bool   `json:"enabled"`
-	Provider string `json:"provider,omitempty"` // magpie | openai | ollama
-	BaseURL  string `json:"base_url"`
-	APIKey   string `json:"api_key"`
-	Model    string `json:"model"`
+	Enabled             bool   `json:"enabled"`
+	Provider            string `json:"provider,omitempty"` // magpie | openai | ollama
+	BaseURL             string `json:"base_url"`
+	APIKey              string `json:"api_key"`
+	Model               string `json:"model"`
+	ContextWindowTokens int    `json:"context_window_tokens,omitempty"` // Optional context limit for distillation.
 }
 
 // SourcesConfig holds default discovery directories for agent session importers.

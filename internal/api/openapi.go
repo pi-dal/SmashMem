@@ -27,9 +27,12 @@ func RegisteredEndpoints() []EndpointDoc {
 
 		{"GET", "/api/v1/memories", "memories", "List or SearchFTS Layer-D memories with pre-LIMIT Visible_T filtering"},
 		{"POST", "/api/v1/memories", "memories", "Add an M0-anchored Layer-D memory"},
+		{"POST", "/api/v1/memories/inline-context", "memories", "Pack Step-0 inline memories atomically with SelectInlineEntries, changepoint re-verification, and conjunctive coverage receipts"},
+		{"POST", "/api/v1/feedback", "memories", "Record validated recall FeedbackEvent outcomes for low-yield draft demotion"},
 		{"GET", "/api/v1/memories/{doc}", "memories", "Get full Layer-D memory detail and projections"},
 		{"GET", "/api/v1/memories/{doc}/history", "memories", "Get immutable EVOLVES revision chain"},
 		{"POST", "/api/v1/memories/{doc}/links", "memories", "Append a typed SMASH link (requires/corrects/supplements/supersedes/related)"},
+		{"POST", "/api/v1/memories/{doc}/compact-supplements", "memories", "Compact an oversized active supplements chain into an O(1) frontier entry preserving union M0 provenance"},
 		{"DELETE", "/api/v1/memories/{doc}", "memories", "Withdraw a Layer-D memory (append-only)"},
 
 		{"GET", "/api/v1/threads", "threads", "List agent sessions by source and q with limit, offset and filtered total"},

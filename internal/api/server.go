@@ -143,9 +143,12 @@ func (s *Server) routes() {
 	// Memories (Layer D)
 	s.mux.HandleFunc("GET /api/v1/memories", s.handleListMemories)
 	s.mux.HandleFunc("POST /api/v1/memories", s.handleAddMemory)
+	s.mux.HandleFunc("POST /api/v1/memories/inline-context", s.handleSelectInlineContext)
+	s.mux.HandleFunc("POST /api/v1/feedback", s.handleRecordFeedback)
 	s.mux.HandleFunc("GET /api/v1/memories/{doc}", s.handleGetMemory)
 	s.mux.HandleFunc("GET /api/v1/memories/{doc}/history", s.handleMemoryHistory)
 	s.mux.HandleFunc("POST /api/v1/memories/{doc}/links", s.handleLinkMemory)
+	s.mux.HandleFunc("POST /api/v1/memories/{doc}/compact-supplements", s.handleCompactSupplements)
 	s.mux.HandleFunc("DELETE /api/v1/memories/{doc}", s.handleWithdrawMemory)
 
 	// Threads & Session Importers (M0 + E)
@@ -462,6 +465,47 @@ func (s *Server) handleWithdrawMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"doc": doc, "withdrawn_revision": rev})
+}
+
+func (s *Server) handleSelectInlineContext(w http.ResponseWriter, r *http.Request) {
+	var in store.InlineContextRequest
+	_ = decodeJSON(r, &in)
+	res, err := s.store.SelectInlineContext(r.Context(), in)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) handleRecordFeedback(w http.ResponseWriter, r *http.Request) {
+	var in store.MemoryFeedbackInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	res, err := s.store.RecordMemoryFeedback(r.Context(), in)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) handleCompactSupplements(w http.ResponseWriter, r *http.Request) {
+	var in store.CompactSupplementsInput
+	_ = decodeJSON(r, &in)
+	in.TargetDoc = r.PathValue("doc")
+	res, err := s.store.CompactSupplements(r.Context(), in)
+	if err != nil {
+		if errors.Is(err, store.ErrMemoryWithdrawn) {
+			writeErr(w, 409, err)
+			return
+		}
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, res)
 }
 
 func (s *Server) handleListThreads(w http.ResponseWriter, r *http.Request) {

@@ -154,6 +154,7 @@ CREATE TABLE IF NOT EXISTS sm_proposals (
     unit_type     TEXT NOT NULL DEFAULT 'insight',
     labels        TEXT[] NOT NULL DEFAULT '{}',
     projection_id TEXT NOT NULL DEFAULT '',
+    manifest      TEXT[] NOT NULL DEFAULT '{}',
     thread_id     TEXT NOT NULL DEFAULT '',
     link_src      TEXT NOT NULL DEFAULT '',
     link_kind     TEXT NOT NULL DEFAULT '',
@@ -163,7 +164,22 @@ CREATE TABLE IF NOT EXISTS sm_proposals (
     resolved_at   TIMESTAMPTZ
 );
 ALTER TABLE sm_proposals ADD COLUMN IF NOT EXISTS result_doc TEXT NOT NULL DEFAULT '';
+ALTER TABLE sm_proposals ADD COLUMN IF NOT EXISTS manifest TEXT[] NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS sm_proposals_status_idx ON sm_proposals (scope, status, created_at DESC);
+
+-- Step-0 inline recall FeedbackEvent ledger (core/knowledge.FeedbackEvent).
+CREATE TABLE IF NOT EXISTS sm_feedback_events (
+    scope          TEXT NOT NULL,
+    event_id       TEXT NOT NULL,
+    trace_id       TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    outcome        TEXT NOT NULL,
+    occurred_at_ms BIGINT NOT NULL,
+    payload        JSONB NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, event_id)
+);
+CREATE INDEX IF NOT EXISTS sm_feedback_events_scope_ts_idx ON sm_feedback_events (scope, occurred_at_ms DESC);
 
 -- API & MCP Request Audit ring (for Desktop API Inspector).
 CREATE TABLE IF NOT EXISTS sm_api_audit (

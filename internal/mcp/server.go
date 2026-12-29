@@ -200,6 +200,15 @@ func (s *Server) toolSchemas() []map[string]any {
 		t("memory_link", "Create a typed SMASH edge (requires/corrects/supplements/supersedes/related) between two Layer-D memories.", map[string]any{
 			"src_doc": str("Source memory doc ID"), "kind": str("requires|corrects|supplements|supersedes|related"), "dst_doc": str("Target memory doc ID"),
 		}, "src_doc", "kind", "dst_doc"),
+		t("memory_compact_supplements", "Compact an oversized active supplements tree into an O(1) frontier entry preserving union M0 provenance.", map[string]any{
+			"target_doc": str("Root memory doc ID"), "compacted_doc": str("Optional target compacted doc ID"), "max_supplements": num("Threshold above which compaction triggers"), "max_total_bytes": num("Optional byte threshold"),
+		}, "target_doc"),
+		t("memory_inline_context", "Select Step-0 inline memories atomically with SelectInlineEntries, changepoint re-verification, and conjunctive coverage receipts.", map[string]any{
+			"query": str("Optional task/question query"), "byte_budget": num("Inline byte budget (default 16384)"), "independent_only": bl("Restrict to single-node independent closures"),
+		}),
+		t("memory_feedback", "Record validated recall FeedbackEvent delivery/citation/retention outcomes.", map[string]any{
+			"outcome": str("completed|failed|cancelled"), "delivered_docs": arr("Delivered memory doc IDs"), "cited_docs": arr("Cited memory doc IDs"), "retained_docs": arr("Retained memory doc IDs"), "trace_id": str("Optional recall-* trace ID"),
+		}, "outcome", "delivered_docs"),
 		t("memory_withdraw", "Withdraw a Layer-D memory append-only (preserving full audit history).", map[string]any{"doc": str("Memory doc ID")}, "doc"),
 		t("thread_list", "List imported agent sessions (pi, codex, claude, agy) stored in M0 + E.", map[string]any{
 			"source_kind": str("pi|codex|claude|agy"), "query": str("Keyword filter"), "limit": num("Max threads"),
@@ -280,6 +289,22 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 			return nil, err
 		}
 		return s.store.LinkMemories(ctx, a.SrcDoc, a.Kind, a.DstDoc)
+	case "memory_compact_supplements":
+		var in store.CompactSupplementsInput
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		return s.store.CompactSupplements(ctx, in)
+	case "memory_inline_context":
+		var in store.InlineContextRequest
+		_ = json.Unmarshal(raw, &in)
+		return s.store.SelectInlineContext(ctx, in)
+	case "memory_feedback":
+		var in store.MemoryFeedbackInput
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		return s.store.RecordMemoryFeedback(ctx, in)
 	case "memory_withdraw":
 		var a struct {
 			Doc string `json:"doc"`

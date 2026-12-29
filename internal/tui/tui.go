@@ -1107,7 +1107,7 @@ func postJSON(client *http.Client, u string, body any, dst any) error {
 	if err != nil {
 		return err
 	}
-	resp, err := client.Post(u, "application/json", bytes.NewReader(raw))
+	resp, err := api.ClientForJob(client, u).Post(u, "application/json", bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}

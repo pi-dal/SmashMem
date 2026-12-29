@@ -34,11 +34,12 @@ type Bundle struct {
 	Projections []ProjectionRow `json:"projections"`
 
 	// Layer E (session execution hypergraph)
-	HGArtifacts  []HGArtifactRow  `json:"hg_artifacts"`
-	HGHyperedges []HGHyperedgeRow `json:"hg_hyperedges"`
-	HGVis        []HGEdgeRefRow   `json:"hg_vis"`
-	HGOut        []HGEdgeRefRow   `json:"hg_out"`
-	HGFnEdges    []HGFnEdgeRow    `json:"hg_fn_edges"`
+	HGArtifacts   []HGArtifactRow   `json:"hg_artifacts"`
+	HGHyperedges  []HGHyperedgeRow  `json:"hg_hyperedges"`
+	HGVis         []HGEdgeRefRow    `json:"hg_vis"`
+	HGOut         []HGEdgeRefRow    `json:"hg_out"`
+	HGFnEdges     []HGFnEdgeRow     `json:"hg_fn_edges"`
+	HGCheckpoints []HGCheckpointRow `json:"hg_checkpoints,omitempty"`
 
 	// Layer D (cross-session dependency graph)
 	Documents      []DocumentRow      `json:"documents"`
@@ -101,6 +102,18 @@ type HGFnEdgeRow struct {
 	SessionID string `json:"session_id"`
 	CallID    string `json:"call_id"`
 	ReturnID  string `json:"return_id"`
+}
+
+type HGCheckpointRow struct {
+	SessionID           string   `json:"session_id"`
+	CheckpointID        string   `json:"checkpoint_id"`
+	Revision            int      `json:"revision"`
+	PrevCheckpointID    *string  `json:"prev_checkpoint_id,omitempty"`
+	SummaryArtifactID   string   `json:"summary_artifact_id"`
+	SummarySHA256       []byte   `json:"summary_sha256"`
+	CoveredSubgraphHash []byte   `json:"covered_subgraph_sha256"`
+	LastMessageRef      string   `json:"last_message_ref"`
+	FrontierRefs        []string `json:"frontier_refs"`
 }
 
 type DocumentRow struct {
@@ -452,6 +465,15 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		}
 		rows.Close()
 	}
+	if rows, err := db.Query(ctx, `SELECT session_id, checkpoint_id, revision, prev_checkpoint_id, summary_artifact_id, summary_sha256, covered_subgraph_sha256, last_message_ref, frontier_refs FROM pm_hg_checkpoints WHERE scope=$1 ORDER BY session_id, revision ASC`, scope); err == nil {
+		for rows.Next() {
+			var r HGCheckpointRow
+			if rows.Scan(&r.SessionID, &r.CheckpointID, &r.Revision, &r.PrevCheckpointID, &r.SummaryArtifactID, &r.SummarySHA256, &r.CoveredSubgraphHash, &r.LastMessageRef, &r.FrontierRefs) == nil {
+				b.HGCheckpoints = append(b.HGCheckpoints, r)
+			}
+		}
+		rows.Close()
+	}
 
 	// D
 	if rows, err := db.Query(ctx, `SELECT doc_id, head_revision FROM pm_documents WHERE scope=$1`, scope); err == nil {
@@ -667,6 +689,20 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 	for _, r := range b.HGFnEdges {
 		_, _ = tx.Exec(ctx, `INSERT INTO pm_hg_fn_edges (scope, session_id, call_id, return_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
 			scope, r.SessionID, r.CallID, r.ReturnID)
+	}
+	for _, r := range b.HGCheckpoints {
+		fr := r.FrontierRefs
+		if fr == nil {
+			fr = []string{}
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO pm_hg_checkpoints
+			(scope, session_id, checkpoint_id, revision, prev_checkpoint_id, summary_artifact_id, summary_sha256, covered_subgraph_sha256, last_message_ref, frontier_refs)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			ON CONFLICT (scope, session_id, checkpoint_id) DO NOTHING`,
+			scope, r.SessionID, r.CheckpointID, r.Revision, r.PrevCheckpointID, r.SummaryArtifactID, r.SummarySHA256, r.CoveredSubgraphHash, r.LastMessageRef, fr)
+		if err != nil {
+			return st, fmt.Errorf("merge pm_hg_checkpoints %s: %w", r.CheckpointID, err)
+		}
 	}
 
 	// 3. Layer D (insert revisions first — note pm_documents is updated by trigger or upsert!)

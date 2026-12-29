@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/buildsense-ai/pledge-mem/core/knowledge"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/store"
 )
@@ -103,7 +104,17 @@ func (svc *Service) RefreshWorkingMemory(ctx context.Context, dayKey string) (st
 	if dayKey == "" {
 		dayKey = time.Now().Format("2006-01-02")
 	}
-	mems, _ := svc.store.ListMemories(ctx, "", "", "", 15)
+	inlineCtx, err := svc.store.SelectInlineContext(ctx, store.InlineContextRequest{
+		ByteBudget:      knowledge.DefaultInlineByteBudget,
+		IndependentOnly: true,
+	})
+	if err != nil {
+		return store.WorkingMemory{}, err
+	}
+	preCPSet := map[string]bool{}
+	for _, d := range inlineCtx.PreChangepointDocs {
+		preCPSet[d] = true
+	}
 	threads, _ := svc.store.ListThreads(ctx, "", "", 10)
 	st, _ := svc.store.Stats(ctx)
 
@@ -114,15 +125,14 @@ func (svc *Service) RefreshWorkingMemory(ctx context.Context, dayKey string) (st
 	fmt.Fprintf(&md, "- **Layer E (Execution Hypergraph)**: %d artifacts, %d hyperedges\n", st.HGArtifactsE, st.HGHyperedgesE)
 	fmt.Fprintf(&md, "- **Layer M0 (Raw Sources)**: %d sources, %d projections across %d threads\n\n", st.SourcesM0, st.ProjectionsM0, st.Threads)
 
-	if len(mems) > 0 {
+	if len(inlineCtx.AdmittedMemories) > 0 {
 		md.WriteString("## Active Decisions & Memories\n")
-		for _, m := range mems {
-			if ok, err := svc.independent(ctx, m); err != nil {
-				return store.WorkingMemory{}, err
-			} else if !ok {
-				continue
+		for _, m := range inlineCtx.AdmittedMemories {
+			statusNote := "visible"
+			if preCPSet[m.Doc] {
+				statusNote = "visible, pre-changepoint: re-verify"
 			}
-			fmt.Fprintf(&md, "- **[%s]** %s (`%s`, visible)\n", m.UnitType, m.Title, m.Doc)
+			fmt.Fprintf(&md, "- **[%s]** %s (`%s`, %s)\n", m.UnitType, m.Title, m.Doc, statusNote)
 		}
 		md.WriteString("\n")
 	}
@@ -133,7 +143,7 @@ func (svc *Service) RefreshWorkingMemory(ctx context.Context, dayKey string) (st
 			if err != nil {
 				continue
 			}
-			fmt.Fprintf(&md, "- **[%s]** %s (%d turns, `%s`)\n", t.SourceKind, t.Title, t.TurnCount, t.Workspace)
+			fmt.Fprintf(&md, "- **[%s]** %s (%d turns)\n", t.SourceKind, sanitizeLocalPaths(t.Title, t.Workspace, t.SourcePath), t.TurnCount)
 		}
 	}
 
@@ -159,188 +169,6 @@ func (svc *Service) RefreshWorkingMemory(ctx context.Context, dayKey string) (st
 	return wm, err
 }
 
-// DistillThread extracts M0/E-anchored memory proposals from a thread into sm_proposals.
-func (svc *Service) DistillThread(ctx context.Context, threadID string) ([]store.Proposal, error) {
-	t, arts, err := svc.store.GetThread(ctx, threadID)
-	if err != nil {
-		return nil, err
-	}
-	anchorProj := ""
-	var excerpt strings.Builder
-	for i, a := range arts {
-		if anchorProj == "" && a.ProjectionID != "" {
-			anchorProj = a.ProjectionID
-		}
-		if i < 20 {
-			fmt.Fprintf(&excerpt, "[step %d %s] %s\n", a.Step, a.Kind, a.Body)
-		}
-	}
-
-	type rawProposal struct {
-		Title    string   `json:"title"`
-		Body     string   `json:"body"`
-		UnitType string   `json:"unit_type"`
-		Labels   []string `json:"labels"`
-	}
-
-	cfg := svc.configSnapshot()
-	var parsed []rawProposal
-	if isLLMConfigured(cfg) {
-		sys := `Extract up to 3 durable, concrete developer memories (decisions, learnings, procedures, or facts) from this coding session. Return ONLY a JSON array of objects: [{"title":"...","body":"...","unit_type":"decision|learning|procedure|fact","labels":["..."]}].`
-		out, err := svc.chatWithConfig(ctx, cfg, sys, excerpt.String())
-		if err == nil {
-			out = extractJSONBlock(out)
-			_ = json.Unmarshal([]byte(out), &parsed)
-		}
-	}
-	if len(parsed) == 0 {
-		// Deterministic fallback proposal anchored directly to the thread's M0 projection.
-		body := fmt.Sprintf("Session [%s] %s (%d turns) in workspace %s.", t.SourceKind, t.Title, t.TurnCount, t.Workspace)
-		if len(arts) > 0 {
-			body += " First step: " + arts[0].Body
-		}
-		parsed = []rawProposal{{
-			Title:    t.Title,
-			Body:     body,
-			UnitType: "context",
-			Labels:   []string{t.SourceKind, "session-distill"},
-		}}
-	}
-
-	var created []store.Proposal
-	for _, rp := range parsed {
-		if strings.TrimSpace(rp.Body) == "" {
-			continue
-		}
-		p, err := svc.store.AddProposal(ctx, store.Proposal{
-			Kind:         "memory",
-			Title:        rp.Title,
-			Body:         rp.Body,
-			UnitType:     rp.UnitType,
-			Labels:       rp.Labels,
-			ProjectionID: anchorProj,
-			ThreadID:     t.ThreadID,
-		})
-		if err == nil {
-			created = append(created, p)
-		}
-	}
-	_ = svc.store.RecordJob(ctx, store.Job{
-		Kind:    "llm_distill",
-		Status:  "done",
-		Target:  threadID,
-		Summary: fmt.Sprintf("proposals=%d mode=%s", len(created), modeLabel(isLLMConfigured(cfg))),
-	})
-	return created, nil
-}
-
-// SuggestLinks proposes typed SMASH edges (requires/corrects/supplements/related) for a memory doc.
-func (svc *Service) SuggestLinks(ctx context.Context, doc string) ([]store.Proposal, error) {
-	src, err := svc.store.GetMemory(ctx, doc, 0, "e1")
-	if err != nil {
-		return nil, err
-	}
-	if !src.Visible {
-		return nil, store.ErrMemoryWithdrawn
-	}
-	cfg := svc.configSnapshot()
-	if isLLMConfigured(cfg) {
-		ok, err := svc.independent(ctx, src)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("link suggestions require an independent, verified memory")
-		}
-	}
-	candidates, err := svc.store.ListMemories(ctx, "", "", "", 20)
-	if err != nil {
-		return nil, err
-	}
-	var others []store.Memory
-	for _, c := range candidates {
-		if c.Doc != src.Doc && c.Visible && c.Body != "" {
-			if isLLMConfigured(cfg) {
-				ok, err := svc.independent(ctx, c)
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					continue
-				}
-			}
-			others = append(others, c)
-		}
-	}
-	if len(others) == 0 {
-		return nil, nil
-	}
-
-	type linkDraft struct {
-		DstDoc string `json:"dst_doc"`
-		Kind   string `json:"kind"`
-		Reason string `json:"reason"`
-	}
-	var drafts []linkDraft
-	if isLLMConfigured(cfg) {
-		var sb strings.Builder
-		fmt.Fprintf(&sb, "Source memory %s (%s): %s\n\nCandidate target memories:\n", src.Doc, src.Title, src.Body)
-		for _, o := range others {
-			fmt.Fprintf(&sb, "- %s (%s): %s\n", o.Doc, o.Title, o.Body)
-		}
-		sys := `Identify up to 2 valid SMASH typed links from the source memory to candidate memories. Allowed kinds: requires, corrects, supplements, related. Return ONLY JSON array: [{"dst_doc":"...","kind":"...","reason":"..."}].`
-		if out, err := svc.chatWithConfig(ctx, cfg, sys, sb.String()); err == nil {
-			_ = json.Unmarshal([]byte(extractJSONBlock(out)), &drafts)
-		}
-	} else {
-		// Deterministic label overlap suggestion when offline.
-		srcLabels := map[string]bool{}
-		for _, l := range src.Labels {
-			srcLabels[l] = true
-		}
-		for _, o := range others {
-			for _, l := range o.Labels {
-				if srcLabels[l] {
-					drafts = append(drafts, linkDraft{
-						DstDoc: o.Doc,
-						Kind:   "related",
-						Reason: "shared label: " + l,
-					})
-					break
-				}
-			}
-			if len(drafts) >= 2 {
-				break
-			}
-		}
-	}
-
-	var out []store.Proposal
-	for _, d := range drafts {
-		if d.DstDoc == "" || d.Kind == "" {
-			continue
-		}
-		p, err := svc.store.AddProposal(ctx, store.Proposal{
-			Kind:     "link",
-			Title:    fmt.Sprintf("%s --%s--> %s", src.Doc, d.Kind, d.DstDoc),
-			Body:     d.Reason,
-			LinkSrc:  src.Doc,
-			LinkKind: d.Kind,
-			LinkDst:  d.DstDoc,
-		})
-		if err == nil {
-			out = append(out, p)
-		}
-	}
-	_ = svc.store.RecordJob(ctx, store.Job{
-		Kind:    "llm_links",
-		Status:  "done",
-		Target:  doc,
-		Summary: fmt.Sprintf("proposals=%d", len(out)),
-	})
-	return out, nil
-}
-
 // Ask re-proves the selected revision at send time. Legacy callers without
 // a seed consented only to recent excerpts, never to extra dependencies.
 func (svc *Service) Ask(ctx context.Context, question string, seeds ...string) (string, error) {
@@ -357,6 +185,7 @@ func (svc *Service) Ask(ctx context.Context, question string, seeds ...string) (
 		Body   string `json:"body"`
 	}
 	var entries []evidence
+	payloadMap := map[string]any{"question": question}
 	switch len(seeds) {
 	case 1:
 		anchor, err := svc.store.ParseOrResolveAnchor(ctx, seeds[0])
@@ -379,28 +208,29 @@ func (svc *Service) Ask(ctx context.Context, question string, seeds ...string) (
 			entries = append(entries, evidence{node.Anchor.String(), node.Body})
 		}
 	case 0:
-		recent, err := svc.store.ListMemories(ctx, "", "", "", 8)
+		inlineCtx, err := svc.store.SelectInlineContext(ctx, store.InlineContextRequest{
+			Query:           question,
+			ByteBudget:      knowledge.DefaultInlineByteBudget,
+			IndependentOnly: true,
+		})
 		if err != nil {
 			return "", err
 		}
-		for _, m := range recent {
-			ok, err := svc.independent(ctx, m)
-			if err != nil {
-				return "", err
-			}
-			if !ok {
-				continue
-			}
-			body := []rune(m.Body)
-			entries = append(entries, evidence{m.ID, string(body[:min(len(body), 1500)])})
+		for _, m := range inlineCtx.AdmittedMemories {
+			entries = append(entries, evidence{m.ID, m.Body})
 		}
 		if len(entries) == 0 {
 			return "", fmt.Errorf("no independent verified memories available")
 		}
+		payloadMap["coverage_receipt"] = inlineCtx.ConjunctiveCoverage
+		if len(inlineCtx.PreChangepointDocs) > 0 {
+			payloadMap["pre_changepoint_reverify_docs"] = inlineCtx.PreChangepointDocs
+		}
 	default:
 		return "", fmt.Errorf("select one memory")
 	}
-	body, err := json.Marshal(map[string]any{"question": question, "entries": entries})
+	payloadMap["entries"] = entries
+	body, err := json.Marshal(payloadMap)
 	if err != nil {
 		return "", err
 	}
