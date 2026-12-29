@@ -563,12 +563,17 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 			if len(ents) == 0 {
 				ents = deriveTurnEntities(pa.toolName, pa.body)
 			}
+			bodySafe := pgTextSafe(pa.body)
+			entsSafe := make([]string, len(ents))
+			for i, e := range ents {
+				entsSafe[i] = pgTextSafe(e)
+			}
 			if err := m.store.PG().PutArtifact(ctx, m.store.Scope(), sessionID, pgstore.HGArtifact{
 				ID:           pa.artID,
 				Kind:         pa.kind,
 				Step:         pa.step,
-				Body:         pa.body,
-				Entities:     ents,
+				Body:         bodySafe,
+				Entities:     entsSafe,
 				ProjectionID: pa.projID,
 			}); err != nil && !isUniqueViolation(err) {
 				return fmt.Errorf("PutArtifact %s: %w", pa.artID, err)
@@ -1047,13 +1052,22 @@ func buildSearchableChildChunks(cleanText, rootBody string, rawSlice []byte, max
 	return chunks
 }
 
+func pgTextSafe(s string) string {
+	if !strings.ContainsRune(s, 0) {
+		return s
+	}
+	return strings.ReplaceAll(s, "\x00", "")
+}
+
 // putProjectionSafe inserts p idempotently (tolerating 23505 on retries) and automatically halves p.Body
 // on SQLSTATE 54000 (program_limit_exceeded / tsvector > 1 MiB) while strictly preserving authentic raw byte spans.
 func (m *Manager) putProjectionSafe(ctx context.Context, p pgstore.Projection, pa plannedArtifact, rawBody []byte, sp canonicalSpan) error {
 	cur := p
+	cur.Body = pgTextSafe(cur.Body)
 	budget := len(cur.Body)
 	rawSlice := rawBody[sp.start:sp.end]
 	for attempt := 0; attempt < 6; attempt++ {
+		cur.Body = pgTextSafe(cur.Body)
 		err := m.store.PG().PutProjection(ctx, m.store.Scope(), cur)
 		if err == nil || isUniqueViolation(err) {
 			return nil

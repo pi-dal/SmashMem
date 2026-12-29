@@ -295,14 +295,31 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 		return id
 	}
 
-	// 3. Layer M0: Immutable Raw Sources (pm_sources + sm_threads enrichment)
+	// 3. Layer M0: Immutable Raw Sources (pm_sources + sm_threads enrichment).
+	// Order head-linked conversations newest-first and omit superseded
+	// intermediate watcher snapshots unless focused or pinned by a D manifest.
 	if opt.IncludeM0 {
 		rows, err := s.db.Query(ctx, `
 			SELECT s.source_id, octet_length(s.body), s.withdrawn,
-				COALESCE(t.source_kind, 'source'), COALESCE(t.title, s.source_id), COALESCE(t.workspace, ''), COALESCE(t.thread_id, '')
+				COALESCE(t.source_kind, ''), COALESCE(t.title, ''), COALESCE(t.workspace, ''), COALESCE(t.thread_id, '')
 			FROM pm_sources s
 			LEFT JOIN sm_threads t ON t.scope=s.scope AND t.source_id=s.source_id
 			WHERE s.scope=$1
+				AND (
+					t.source_id IS NOT NULL
+					OR 'M0:'||s.source_id = $4
+					OR s.source_id !~ '^src-(pi|codex|claude|agy)-.+-[0-9a-f]{8}$'
+					OR EXISTS (
+						SELECT 1 FROM pm_projections p
+						JOIN pm_entry_manifest em ON em.scope=p.scope AND em.projection_id=p.projection_id
+						WHERE p.scope=s.scope AND p.source_id=s.source_id
+					)
+					OR NOT EXISTS (
+						SELECT 1 FROM sm_threads t2
+						WHERE t2.scope=s.scope AND t2.source_id <> s.source_id
+							AND t2.source_id LIKE left(s.source_id, length(s.source_id)-8) || '%'
+					)
+				)
 				AND ($3='' OR (NOT s.withdrawn AND strpos(lower(concat_ws(' ',t.title,s.source_id,t.workspace,t.source_kind)),$3)>0))
 			ORDER BY ('M0:'||s.source_id=$4) DESC,
 			  (s.source_id IN (SELECT p.source_id FROM pm_projections p JOIN pm_hg_artifacts a
@@ -310,7 +327,8 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			  (s.source_id IN (SELECT p.source_id FROM pm_projections p JOIN pm_entry_manifest em
 			   ON em.scope=p.scope AND em.projection_id=p.projection_id JOIN pm_documents d ON d.scope=em.scope
 			   AND d.doc_id=em.doc_id AND d.head_revision=em.revision WHERE em.scope=$1 AND 'D:'||em.doc_id=$4)) DESC,
-			  COALESCE(t.updated_at, now()) DESC, s.source_id DESC
+			  (t.source_id IS NOT NULL) DESC,
+			  t.updated_at DESC NULLS LAST, s.source_id DESC
 			LIMIT $2`, s.scope, opt.LimitPerLayer, qFilter, opt.Focus, focusSession, focusArt)
 		if err != nil {
 			return res, err
@@ -322,6 +340,16 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			if err := rows.Scan(&srcID, &byteLen, &withdrawn, &kind, &title, &ws, &thread); err != nil {
 				rows.Close()
 				return res, err
+			}
+			if kind == "" {
+				kind = inferSourceKindFromID(srcID)
+			}
+			if title == "" {
+				if strings.HasPrefix(srcID, "src-mem-") {
+					title = "Manual memory source"
+				} else {
+					title = srcID
+				}
 			}
 			status := "visible"
 			why := ""
@@ -536,4 +564,166 @@ func stripAnchorRevision(raw string) string {
 		return raw[:idx]
 	}
 	return raw
+}
+
+func inferSourceKindFromID(srcID string) string {
+	switch {
+	case strings.HasPrefix(srcID, "src-pi-"):
+		return "pi"
+	case strings.HasPrefix(srcID, "src-codex-"):
+		return "codex"
+	case strings.HasPrefix(srcID, "src-claude-"):
+		return "claude"
+	case strings.HasPrefix(srcID, "src-agy-"):
+		return "agy"
+	case strings.HasPrefix(srcID, "src-mem-"):
+		return "memory"
+	default:
+		return "source"
+	}
+}
+
+func workspaceClusterName(ws, kind string) string {
+	w := strings.TrimSpace(strings.TrimRight(ws, "/\\"))
+	if w != "" {
+		parts := strings.FieldsFunc(w, func(r rune) bool { return r == '/' || r == '\\' })
+		if len(parts) > 0 {
+			last := parts[len(parts)-1]
+			if last != "" && last != "." && last != "~" {
+				return last
+			}
+		}
+	}
+	switch kind {
+	case "pi":
+		return "Pi sessions"
+	case "codex":
+		return "Codex sessions"
+	case "claude":
+		return "Claude Code"
+	case "agy":
+		return "Antigravity"
+	default:
+		return "Workspace"
+	}
+}
+
+func isRawUUIDTitle(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) != 36 {
+		return false
+	}
+	for i, ch := range s {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if ch != '-' {
+				return false
+			}
+			continue
+		}
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// SessionDirectoryGraph builds SMASH's $0 deterministic cross-session directory
+// graph (D_det): visible, non-withdrawn sessions grouped by L2 workspace cluster
+// and linked chronologically via canonical `continues` edges, each anchored to M0.
+func (s *Store) SessionDirectoryGraph(ctx context.Context, query string, limit int) (ThreeLayerGraph, error) {
+	if limit <= 0 {
+		limit = 64
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	qFilter := strings.ToLower(strings.TrimSpace(query))
+	res := ThreeLayerGraph{
+		Scope:  s.scope,
+		Layers: []string{"M0"},
+		Counts: map[string]int{"D": 0, "E": 0, "M0": 0, "OVERLAY": 0},
+	}
+
+	rows, err := s.db.Query(ctx, `
+		SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
+		       t.turn_count, t.artifact_count, octet_length(s.body)
+		FROM sm_threads t
+		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
+		WHERE t.scope=$1 AND NOT s.withdrawn
+			AND ($2='' OR strpos(lower(concat_ws(' ', t.title, t.workspace, t.source_kind, t.thread_id)), $2) > 0)
+		ORDER BY t.updated_at DESC, t.thread_id DESC
+		LIMIT $3`, s.scope, qFilter, limit)
+	if err != nil {
+		return res, err
+	}
+	defer rows.Close()
+
+	type sessRow struct {
+		nodeID     string
+		clusterKey string
+	}
+	byCluster := map[string][]string{}
+	clusterOrder := []string{}
+	for rows.Next() {
+		var tid, kind, srcID, sessID, title, ws string
+		var turns, arts, byteLen int
+		if err := rows.Scan(&tid, &kind, &srcID, &sessID, &title, &ws, &turns, &arts, &byteLen); err != nil {
+			return res, err
+		}
+		cluster := workspaceClusterName(ws, kind)
+		label := strings.TrimSpace(title)
+		if label == "" || isRawUUIDTitle(label) || strings.HasPrefix(label, "src-") {
+			label = fmt.Sprintf("%s · %s", cluster, kind)
+		}
+		label = firstLine(label, 52)
+		sub := fmt.Sprintf("%s · %d turns", kind, turns)
+		if cluster != "" && !strings.EqualFold(cluster, kind) {
+			sub = fmt.Sprintf("%s · %s · %d turns", kind, cluster, turns)
+		}
+		nodeID := "M0:" + srcID
+		res.Nodes = append(res.Nodes, GraphNode{
+			ID:       nodeID,
+			RawID:    srcID,
+			Layer:    "M0",
+			SubKind:  kind,
+			Label:    label,
+			Subtitle: sub,
+			Status:   "visible",
+			Properties: map[string]any{
+				"thread_id":      tid,
+				"source_id":      srcID,
+				"session_id":     sessID,
+				"workspace":      ws,
+				"cluster_key":    cluster,
+				"turn_count":     turns,
+				"artifact_count": arts,
+				"bytes":          byteLen,
+			},
+		})
+		res.Counts["M0"]++
+		if _, seen := byCluster[cluster]; !seen {
+			clusterOrder = append(clusterOrder, cluster)
+		}
+		byCluster[cluster] = append(byCluster[cluster], nodeID)
+	}
+	if err := rows.Err(); err != nil {
+		return res, err
+	}
+
+	// Within each workspace L2 cluster, connect sessions in chronological chain
+	// (rows arrived newest-first, so index i continues from index i+1).
+	edgeSeq := 0
+	for _, cluster := range clusterOrder {
+		members := byCluster[cluster]
+		for i := 0; i+1 < len(members); i++ {
+			edgeSeq++
+			res.Edges = append(res.Edges, GraphEdge{
+				ID:     fmt.Sprintf("se-%d", edgeSeq),
+				Source: members[i],
+				Target: members[i+1],
+				Kind:   "continues",
+			})
+		}
+	}
+	return res, nil
 }

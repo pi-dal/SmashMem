@@ -181,6 +181,52 @@ func TestDiaryGraphClusteringAnd2D3DSwitch(t *testing.T) {
 	}
 }
 
+func TestDiaryGraphAutoFallsBackToZeroDollarSessions(t *testing.T) {
+	a := newApplication("")
+	a.page = pageGraph
+	a.graphData = store.ThreeLayerGraph{
+		Layers: []string{"M0"},
+		Counts: map[string]int{"D": 0, "E": 0, "M0": 4},
+		Nodes: []store.GraphNode{
+			{ID: "M0:s1", RawID: "s1", Layer: "M0", SubKind: "pi", Label: "Redesign Graph page", Subtitle: "pi · SmashMem · 14 turns", Status: "visible", Properties: map[string]any{"cluster_key": "SmashMem", "thread_id": "pi:1", "workspace": "/Users/dev/SmashMem"}},
+			{ID: "M0:s2", RawID: "s2", Layer: "M0", SubKind: "pi", Label: "Add boot splash", Subtitle: "pi · SmashMem · 8 turns", Status: "visible", Properties: map[string]any{"cluster_key": "SmashMem", "thread_id": "pi:2", "workspace": "/Users/dev/SmashMem"}},
+			{ID: "M0:s3", RawID: "s3", Layer: "M0", SubKind: "codex", Label: "Lean4 closure proofs", Subtitle: "codex · SMASH · 20 turns", Status: "visible", Properties: map[string]any{"cluster_key": "SMASH", "thread_id": "codex:3", "workspace": "/Users/dev/SMASH"}},
+			{ID: "M0:s4", RawID: "s4", Layer: "M0", SubKind: "agy", Label: "Benchmark BEAM 1M", Subtitle: "agy · SMASH · 11 turns", Status: "visible", Properties: map[string]any{"cluster_key": "SMASH", "thread_id": "agy:4", "workspace": "/Users/dev/SMASH"}},
+		},
+		Edges: []store.GraphEdge{
+			{Source: "M0:s1", Target: "M0:s2", Kind: "continues"},
+			{Source: "M0:s3", Target: "M0:s4", Kind: "continues"},
+		},
+	}
+
+	tt := ui.NewTester(a.view, 1280, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+
+	if !a.isSessionGraph() {
+		t.Fatal("expected session graph mode when D=0 and M0>0")
+	}
+	if got := a.diaryState.ClusterCount(); got != 2 {
+		t.Fatalf("expected 2 workspace clusters (SmashMem, SMASH), got %d", got)
+	}
+	if !tt.HasText("Session clusters") || !tt.HasText("2\u00A0clusters") {
+		t.Fatalf("missing session cluster UI: %v", tt.Texts())
+	}
+	dir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+	savePNG(t, dir, "sessions-2d-light.png", tt)
+	checkSurface(t, tt, "sessions-2d-light", false)
+
+	if err := tt.Click("3D"); err != nil {
+		t.Fatal(err)
+	}
+	tt.SetDark(true)
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+	savePNG(t, dir, "sessions-3d-dark.png", tt)
+	checkSurface(t, tt, "sessions-3d-dark", true)
+}
+
 func TestFocusedEvidenceChecksActualProjection(t *testing.T) {
 	source := store.GraphNode{ID: "M0:s", Layer: "M0", RawID: "s", Status: "visible"}
 	step := store.GraphNode{ID: "E:session/a", Layer: "E", Status: "visible", Properties: map[string]any{"source_id": "s", "projection_id": "p"}}

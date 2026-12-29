@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"net/url"
 	"slices"
@@ -17,6 +18,7 @@ type graphLocation struct {
 	focus, projection   string
 	selected, query     string
 	diary, anchor, step string
+	scope               string // "" (auto: Diary, fallback to $0 Sessions when Diary empty), "diary", or "sessions"
 }
 
 func (a *application) graphLocation() graphLocation {
@@ -75,9 +77,30 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 	})
 }
 
+func (a *application) isSessionGraph() bool {
+	if !a.graphLocation().root() {
+		return false
+	}
+	if a.graphLocation().scope == "sessions" {
+		return true
+	}
+	if a.graphLocation().scope == "diary" {
+		return false
+	}
+	return len(a.graphData.Nodes) > 0 && a.graphData.Counts["D"] == 0 && a.graphData.Counts["M0"] > 0
+}
+
+func (a *application) setGraphScope(scope string) {
+	a.navigate(location{page: pageGraph, graph: graphLocation{scope: scope}})
+}
+
 func (a *application) fetchDiary(route graphLocation) (store.ThreeLayerGraph, error) {
 	var g store.ThreeLayerGraph
-	path := "/api/v1/graph/layers?limit=200&overlays=none"
+	limit := 200
+	if strings.HasPrefix(route.focus, "M0:") {
+		limit = 40
+	}
+	path := fmt.Sprintf("/api/v1/graph/layers?limit=%d&overlays=none", limit)
 	if route.focus != "" {
 		if err := a.getJSON(path+"&d=0&e=1&m0=1&focus="+url.QueryEscape(route.focus), &g); err != nil {
 			return store.ThreeLayerGraph{}, err
@@ -95,6 +118,12 @@ func (a *application) fetchDiary(route graphLocation) (store.ThreeLayerGraph, er
 		}
 		return focusedEvidence(g, route)
 	}
+	if route.root() && route.scope == "sessions" {
+		if err := a.getJSON("/api/v1/graph/sessions?limit=64&q="+url.QueryEscape(route.query), &g); err != nil {
+			return store.ThreeLayerGraph{}, err
+		}
+		return g, nil
+	}
 	path += "&d=1&visible_d=1"
 	if route.root() {
 		path += "&e=0&m0=0&q=" + url.QueryEscape(route.query)
@@ -104,7 +133,17 @@ func (a *application) fetchDiary(route graphLocation) (store.ThreeLayerGraph, er
 		if err := a.getJSON(path, &g); err != nil {
 			return g, err
 		}
-		return diaryOnly(g), nil
+		out := diaryOnly(g)
+		// Align with SMASH §3.1: when no authored D-layer memories exist yet,
+		// automatically surface the $0 deterministic session directory (D_det)
+		// so workspaces with imported conversations always render a live graph.
+		if len(out.Nodes) == 0 && route.scope == "" && route.query == "" && route.selected == "" {
+			var sess store.ThreeLayerGraph
+			if err := a.getJSON("/api/v1/graph/sessions?limit=64", &sess); err == nil && len(sess.Nodes) > 0 {
+				return sess, nil
+			}
+		}
+		return out, nil
 	}
 	if err := a.getJSON(path+"&e=1&m0=1&focus="+url.QueryEscape(route.diary), &g); err != nil {
 		return g, err

@@ -115,25 +115,45 @@ func (a *application) graphCanvasLegend(c *ui.Context, p deskColors, route graph
 	}
 	var items []legendEntry
 	if route.root() {
-		present := map[string]bool{}
-		for _, n := range a.graphData.Nodes {
-			kind := n.SubKind
-			if kind != "decision" && kind != "insight" && kind != "procedure" {
-				kind = "fact"
+		if a.isSessionGraph() {
+			present := map[string]bool{}
+			for _, n := range a.graphData.Nodes {
+				present[n.SubKind] = true
 			}
-			present[kind] = true
-		}
-		for _, spec := range []struct {
-			key, label string
-			color      ui.Color
-		}{
-			{"decision", "Decision", diaryKindColor(p, "D", "decision")},
-			{"insight", "Insight", diaryKindColor(p, "D", "insight")},
-			{"procedure", "Procedure", diaryKindColor(p, "D", "procedure")},
-			{"fact", "Fact", diaryKindColor(p, "D", "fact")},
-		} {
-			if present[spec.key] {
-				items = append(items, legendEntry{label: spec.label, color: spec.color})
+			for _, spec := range []struct {
+				key, label string
+				color      ui.Color
+			}{
+				{"pi", "Pi", diaryKindColor(p, "M0", "pi")},
+				{"claude", "Claude", diaryKindColor(p, "M0", "claude")},
+				{"codex", "Codex", diaryKindColor(p, "M0", "codex")},
+				{"agy", "Antigravity", diaryKindColor(p, "M0", "agy")},
+			} {
+				if present[spec.key] {
+					items = append(items, legendEntry{label: spec.label, color: spec.color})
+				}
+			}
+		} else {
+			present := map[string]bool{}
+			for _, n := range a.graphData.Nodes {
+				kind := n.SubKind
+				if kind != "decision" && kind != "insight" && kind != "procedure" {
+					kind = "fact"
+				}
+				present[kind] = true
+			}
+			for _, spec := range []struct {
+				key, label string
+				color      ui.Color
+			}{
+				{"decision", "Decision", diaryKindColor(p, "D", "decision")},
+				{"insight", "Insight", diaryKindColor(p, "D", "insight")},
+				{"procedure", "Procedure", diaryKindColor(p, "D", "procedure")},
+				{"fact", "Fact", diaryKindColor(p, "D", "fact")},
+			} {
+				if present[spec.key] {
+					items = append(items, legendEntry{label: spec.label, color: spec.color})
+				}
 			}
 		}
 	} else {
@@ -200,9 +220,16 @@ func (a *application) graphCanvasStatus(c *ui.Context, p deskColors, route graph
 		count := len(a.graphData.Nodes)
 		unit := "nodes"
 		if route.root() {
-			unit = "entries"
-			if count == 1 {
-				unit = "entry"
+			if a.isSessionGraph() {
+				unit = "sessions"
+				if count == 1 {
+					unit = "session"
+				}
+			} else {
+				unit = "entries"
+				if count == 1 {
+					unit = "entry"
+				}
 			}
 		}
 		link := "links"
@@ -211,7 +238,11 @@ func (a *application) graphCanvasStatus(c *ui.Context, p deskColors, route graph
 		}
 		stats := fmt.Sprintf("%d\u00A0%s  ·  %d\u00A0%s", count, unit, len(a.graphData.Edges), link)
 		if route.root() && state.ClusterCount() > 1 {
-			stats += fmt.Sprintf("  ·  %d\u00A0clusters", state.ClusterCount())
+			if state.width > 0 && state.width < 520 {
+				stats = fmt.Sprintf("%d\u00A0%s  ·  %d\u00A0clusters", count, unit, state.ClusterCount())
+			} else {
+				stats += fmt.Sprintf("  ·  %d\u00A0clusters", state.ClusterCount())
+			}
 		}
 		if a.graphData.Counts["D"] == 200 || a.graphData.Counts["E"] == 200 || a.graphData.Counts["M0"] == 200 {
 			stats += "  ·  Limit reached"
@@ -269,7 +300,7 @@ func (a *application) graphCanvasHUD(c *ui.Context, p deskColors, state *cluster
 		Children(func() {
 			sunbeam.Layer(sunbeam.Raised, func() {
 				a.graphDimSegmented(c, p)
-				if !a.graph3D && len(a.graphData.Nodes) > 2 {
+				if !a.graph3D && len(a.graphData.Nodes) > 2 && (state.width == 0 || state.width >= 520) {
 					if z := state.Zoom(); z > 0 {
 						pct := int(math.Round(float64(z) * 100))
 						ui.Text(c, fmt.Sprintf("%d%%", pct)).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).Padding(0, 2, 0, 4).SingleLine()

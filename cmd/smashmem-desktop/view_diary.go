@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/AstraFoundry/design/packages/mygo/sunbeam"
@@ -32,6 +33,10 @@ func (a *application) dig(id string) {
 			if anchor, _ := n.Properties["anchor"].(string); anchor != "" {
 				a.navigate(location{page: pageGraph, graph: graphLocation{diary: id, anchor: anchor}})
 			}
+		} else if route.root() && n.Layer == "M0" {
+			// Drilling into a session node from the $0 D_det session directory opens
+			// its verified E -> M0 execution hypergraph projection.
+			a.openGraphNode(id)
 		} else if route.diary != "" && route.step == "" && n.Layer == "E" {
 			a.navigate(location{page: pageGraph, graph: graphLocation{diary: route.diary, anchor: route.anchor, step: id}})
 		}
@@ -44,7 +49,18 @@ func diaryKindColor(p deskColors, layer, subKind string) ui.Color {
 	case "E":
 		return p.LayerE
 	case "M0":
-		return p.Ok
+		switch subKind {
+		case "pi":
+			return p.Link
+		case "claude":
+			return p.Warn
+		case "codex":
+			return p.Ok
+		case "agy":
+			return p.LayerE.Mix(p.Ok, 0.45)
+		default:
+			return p.Ok
+		}
 	}
 	switch subKind {
 	case "decision":
@@ -108,7 +124,7 @@ func (a *application) viewDiaryGraph(c *ui.Context, p deskColors) {
 	// Fit against the new viewport. Each depth keeps its camera while
 	// navigating up and down at the same window size.
 	w, h := c.Size()
-	focus := route.focus + "|" + route.diary + "|" + route.step + "|" + a.graphSearch
+	focus := route.scope + "|" + route.focus + "|" + route.diary + "|" + route.step + "|" + a.graphSearch
 	if state.w != w || state.h != h || state.focus != focus {
 		*state = diaryCamera{w: w, h: h, focus: focus}
 	}
@@ -132,28 +148,59 @@ func (a *application) viewDiaryGraph(c *ui.Context, p deskColors) {
 		return
 	}
 
+	narrow := w > 0 && w < 1160
 	inspectorW := float32(332)
-	searchW := float32(236)
-	titleSize := float32(36)
-	if w > 0 && w < 1160 {
+	searchW := float32(210)
+	titleSize := float32(34)
+	if narrow {
 		inspectorW = 300
-		searchW = 192
 		titleSize = 32
 	}
 
 	ui.Row(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).FillHeight().Padding(24, 20, 20, 20).Gap(14).Children(func() {
 			if route.root() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
-					pageTitle(c, p, "Diary graph").FontSize(titleSize).LetterSpacing(-0.68).SingleLine()
-					ui.Spacer(c)
-					components.TextBox(c, &a.graphSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
-						Label("Search diary").Placeholder("Search diary…").
-						Height(34).Width(searchW).Radius(17).OnChange(func() {
+				sessionsMode := a.isSessionGraph()
+				placeholder := "Search diary…"
+				if sessionsMode {
+					placeholder = "Search sessions…"
+				}
+				searchBox := func(fill bool) {
+					tb := components.TextBox(c, &a.graphSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
+						Label("Search diary").Placeholder(placeholder).
+						Height(34).Radius(17).OnChange(func() {
 						a.inspectNode("")
 						a.refreshGraph()
 					})
-				})
+					if fill {
+						tb.FillWidth()
+					} else {
+						tb.Width(searchW)
+					}
+				}
+				if narrow {
+					ui.Column(c).FillWidth().Gap(10).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+							pageTitle(c, p, "Diary graph").FontSize(titleSize).LetterSpacing(-0.64).SingleLine()
+							ui.Spacer(c)
+							ui.Row(c).AlignItems(ui.Center).Gap(2).Children(func() {
+								pillTab(c, p, "Diary", !sessionsMode, func() { a.setGraphScope("diary") })
+								pillTab(c, p, "Sessions", sessionsMode, func() { a.setGraphScope("sessions") })
+							})
+						})
+						searchBox(true)
+					})
+				} else {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+						pageTitle(c, p, "Diary graph").FontSize(titleSize).LetterSpacing(-0.68).SingleLine()
+						ui.Row(c).AlignItems(ui.Center).Gap(2).Margin(2, 0, 0, 4).Children(func() {
+							pillTab(c, p, "Diary", !sessionsMode, func() { a.setGraphScope("diary") })
+							pillTab(c, p, "Sessions", sessionsMode, func() { a.setGraphScope("sessions") })
+						})
+						ui.Spacer(c)
+						searchBox(false)
+					})
+				}
 			} else {
 				ui.Column(c).FillWidth().Gap(6).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
@@ -281,8 +328,12 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 	if sel.ID == "" {
 		if route.root() {
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				heading := "Diary entries"
+				if a.isSessionGraph() {
+					heading = "Session clusters"
+				}
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					sectionTitle(c, p, "Diary entries")
+					sectionTitle(c, p, heading)
 					ui.Spacer(c)
 					if len(a.graphData.Nodes) > 0 {
 						ui.Row(c).Height(22).Padding(0, 8).Radius(11).Center().Background(p.Well).Children(func() {
@@ -292,7 +343,9 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 				})
 				if len(a.graphData.Nodes) > 0 {
 					hint := "Select an entry to see its links. Double-click to explore the evidence."
-					if a.graph3D {
+					if a.isSessionGraph() {
+						hint = "SMASH $0 session directory grouped by workspace. Double-click a session to explore its execution graph."
+					} else if a.graph3D {
 						hint = "Drag to orbit in 3D. Select an entry or double-click to explore evidence."
 					}
 					ui.Text(c, hint).FontSize(13).LineHeight(1.5).TextColor(p.Muted)
@@ -322,7 +375,7 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 		// Group 2: Primary navigation actions (always natural pill widths)
 		anchor, _ := sel.Properties["anchor"].(string)
 		thread, _ := sel.Properties["thread_id"].(string)
-		hasNavActions := (route.root() && anchor != "") ||
+		hasNavActions := (route.root() && (anchor != "" || sel.Layer == "M0")) ||
 			(!route.root() && ((route.focus != "" && sel.Layer == "E") || (sel.Layer == "E" && route.step == "") || thread != ""))
 		if hasNavActions {
 			ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
@@ -334,6 +387,18 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 						quietButton(c, p, lucide.BookOpen(), "Open memory", func() {
 							a.navigate(location{page: pageMemories, memory: &store.Memory{Doc: sel.RawID, ID: anchor}})
 						})
+					} else if sel.Layer == "M0" {
+						primaryButton(c, p, "Explore execution", func() {
+							a.dig(sel.ID)
+						})
+						if thread != "" {
+							quietButton(c, p, lucide.MessagesSquare(), "Open conversation", func() {
+								a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: thread, Title: sel.Label}})
+							})
+							quietButton(c, p, lucide.Sparkles(), "Distill", func() {
+								a.requestProposals("/api/v1/threads/" + url.PathEscape(thread) + "/distill")
+							})
+						}
 					}
 				} else {
 					if route.focus != "" && sel.Layer == "E" {
@@ -357,6 +422,13 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 			inspectorMetaRow(c, p, "Identifier", sel.ID)
 			if sel.Layer == "D" && anchor != "" {
 				inspectorMetaRow(c, p, "Anchor", anchor)
+			}
+			if ws, _ := sel.Properties["workspace"].(string); ws != "" {
+				inspectorMetaRow(c, p, "Workspace", ws)
+			}
+			if turns, ok := sel.Properties["turn_count"].(float64); ok && turns > 0 {
+				arts, _ := sel.Properties["artifact_count"].(float64)
+				inspectorMetaRow(c, p, "Execution", fmt.Sprintf("%.0f turns · %.0f E-artifacts", turns, arts))
 			}
 			if !route.root() {
 				if ids, ok := sel.Properties["projection_ids"].([]string); ok {

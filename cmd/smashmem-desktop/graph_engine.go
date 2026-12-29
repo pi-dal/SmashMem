@@ -39,6 +39,7 @@ type graphClusterSummary struct {
 
 type simNode struct {
 	id, label, layer, subKind string
+	clusterKey                string
 	x, y, z                   float64
 	vx, vy                    float64
 	pinned                    bool
@@ -324,11 +325,13 @@ func (s *clusterGraphState) rebuildTopology(p deskColors, route graphLocation, g
 			continue
 		}
 		index[n.ID] = len(nodes)
+		ck, _ := n.Properties["cluster_key"].(string)
 		nodes = append(nodes, simNode{
-			id:      n.ID,
-			label:   n.Label,
-			layer:   n.Layer,
-			subKind: n.SubKind,
+			id:         n.ID,
+			label:      n.Label,
+			layer:      n.Layer,
+			subKind:    n.SubKind,
+			clusterKey: ck,
 		})
 	}
 	adj := make([][]int, len(nodes))
@@ -413,6 +416,61 @@ func detectClusters(p deskColors, isRoot bool, nodes []simNode, edges []simEdge)
 				members:  members,
 				color:    projectionLayerColor(p, spec.layer),
 			})
+		}
+		return clusters
+	}
+
+	// When nodes carry explicit SMASH L2 workspace cluster keys (e.g. $0 D_det
+	// session directory), cluster directly by workspace so each project forms a
+	// clear, human-named constellation in both 2D and 3D.
+	hasExplicitCluster := false
+	for _, nd := range nodes {
+		if nd.clusterKey != "" {
+			hasExplicitCluster = true
+			break
+		}
+	}
+	if hasExplicitCluster {
+		byKey := map[string][]int{}
+		for i, nd := range nodes {
+			k := nd.clusterKey
+			if k == "" {
+				k = "Workspace"
+			}
+			byKey[k] = append(byKey[k], i)
+		}
+		clusters := make([]simCluster, 0, len(byKey))
+		for label, members := range byKey {
+			sort.Ints(members)
+			hub := members[0]
+			for _, idx := range members {
+				if nodes[idx].degree > nodes[hub].degree {
+					hub = idx
+				}
+			}
+			clusters = append(clusters, simCluster{
+				label:    label,
+				hubIndex: hub,
+				layer:    nodes[hub].layer,
+				members:  members,
+			})
+		}
+		sort.Slice(clusters, func(i, j int) bool {
+			mi, mj := len(clusters[i].members) > 1, len(clusters[j].members) > 1
+			if mi != mj {
+				return mi
+			}
+			if len(clusters[i].members) != len(clusters[j].members) {
+				return len(clusters[i].members) > len(clusters[j].members)
+			}
+			return clusters[i].members[0] < clusters[j].members[0]
+		})
+		for cid := range clusters {
+			clusters[cid].id = cid
+			clusters[cid].color = clusterTintColor(p, cid)
+			for _, idx := range clusters[cid].members {
+				nodes[idx].cluster = cid
+			}
 		}
 		return clusters
 	}
