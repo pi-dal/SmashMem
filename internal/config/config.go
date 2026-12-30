@@ -25,6 +25,19 @@ type LLMConfig struct {
 	APIKey              string `json:"api_key"`
 	Model               string `json:"model"`
 	ContextWindowTokens int    `json:"context_window_tokens,omitempty"` // Optional context limit for distillation.
+	AutoMemory          *bool  `json:"auto_memory,omitempty"`           // Auto-distill settled sessions & auto-link Layer D (default true when Enabled).
+}
+
+// AutoMemoryEnabled reports whether background auto-distill + auto-link +
+// auto-commit into Layer D should run when the daemon watcher is active.
+func (c LLMConfig) AutoMemoryEnabled() bool {
+	if !c.Enabled {
+		return false
+	}
+	if c.AutoMemory != nil {
+		return *c.AutoMemory
+	}
+	return true
 }
 
 // SourcesConfig holds default discovery directories for agent session importers.

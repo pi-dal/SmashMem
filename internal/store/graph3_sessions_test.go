@@ -141,3 +141,83 @@ func TestSessionDirectoryGraphClustersByWorkspaceAndFailsClosedOnWithdrawal(t *t
 		}
 	}
 }
+
+func TestGraphEdgeOriginDistinguishesExecutionAuthoredAndInferred(t *testing.T) {
+	srv, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srv.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srv.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "edge-origin-test")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	mA, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: "doc-a", Title: "A", Body: "Body A", UnitType: "decision"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mB, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: "doc-b", Title: "B", Body: "Body B", UnitType: "decision"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mC, err := s.AddMemory(ctx, store.AddMemoryInput{Doc: "doc-c", Title: "C", Body: "Body C", UnitType: "decision"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Explicitly authored link: doc-a --requires--> doc-b
+	if _, err := s.LinkMemories(ctx, mA.Doc, "requires", mB.Doc); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Feynman/LLM inferred link via proposal approval: doc-c --supplements--> doc-b
+	prop, err := s.AddProposal(ctx, store.Proposal{
+		Kind: "link", Title: "doc-c --supplements--> doc-b", Body: "Feynman semantic qualifier",
+		LinkSrc: mC.Doc, LinkKind: "supplements", LinkDst: mB.Doc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ResolveProposal(ctx, prop.ProposalID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	opt := store.DefaultGraphOptions()
+	opt.IncludeD, opt.IncludeE, opt.IncludeM0 = true, false, true
+	opt.IncludeOverlays = []string{"__none__"}
+	g, err := s.BuildThreeLayerGraph(ctx, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenAuthored, seenInferred, seenExecution := false, false, false
+	for _, e := range g.Edges {
+		switch {
+		case e.Source == "D:doc-a" && e.Target == "D:doc-b" && e.Kind == "requires":
+			if e.Origin != "authored" {
+				t.Errorf("authored link got origin=%q, want authored", e.Origin)
+			}
+			seenAuthored = true
+		case e.Source == "D:doc-c" && e.Target == "D:doc-b" && e.Kind == "supplements":
+			if e.Origin != "inferred" || e.Reason != "Feynman semantic qualifier" {
+				t.Errorf("inferred link got origin=%q reason=%q", e.Origin, e.Reason)
+			}
+			seenInferred = true
+		case e.Kind == "anchors_to":
+			if e.Origin != "execution" {
+				t.Errorf("provenance anchor got origin=%q, want execution", e.Origin)
+			}
+			seenExecution = true
+		}
+	}
+	if !seenAuthored || !seenInferred || !seenExecution {
+		t.Fatalf("missing edge origin coverage: authored=%v inferred=%v execution=%v edges=%+v", seenAuthored, seenInferred, seenExecution, g.Edges)
+	}
+}

@@ -553,6 +553,9 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 			continue
 		}
 		label := dir + strings.ReplaceAll(e.Kind, "_", " ")
+		if e.Origin == "inferred" {
+			label += " · inferred"
+		}
 		if e.TargetAnchor != "" {
 			label += " · " + e.TargetAnchor
 		}

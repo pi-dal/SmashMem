@@ -53,6 +53,27 @@ func renderMarkdown(c *ui.Context, p deskColors, raw string) {
 			if trimmed == "" {
 				continue
 			}
+			if trimmed == "---" || trimmed == "***" {
+				ui.Box(c).FillWidth().Height(1).Background(p.Border).Margin(4, 0)
+				continue
+			}
+			if strings.HasPrefix(trimmed, "|") && strings.HasSuffix(trimmed, "|") {
+				// Skip separator rows like |---|---|
+				cleanSep := strings.NewReplacer("|", "", "-", "", ":", "", " ", "").Replace(trimmed)
+				if cleanSep == "" {
+					continue
+				}
+				rawCells := strings.Split(strings.Trim(trimmed, "|"), "|")
+				ui.Row(c).FillWidth().Gap(8).Padding(4, 6).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+					for _, cell := range rawCells {
+						cell = strings.TrimSpace(cell)
+						ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+							renderInlineSpans(c, p, cell, 12.5, p.Ink)
+						})
+					}
+				})
+				continue
+			}
 
 			switch {
 			case strings.HasPrefix(trimmed, "### "):
@@ -74,6 +95,15 @@ func renderMarkdown(c *ui.Context, p deskColors, raw string) {
 					})
 				})
 			default:
+				if num, rest, ok := splitOrderedListPrefix(trimmed); ok {
+					ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Padding(1, 0, 1, 4).Children(func() {
+						ui.Text(c, num).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).Shrink(0)
+						ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+							renderInlineSpans(c, p, rest, 13.5, p.Ink)
+						})
+					})
+					continue
+				}
 				renderInlineSpans(c, p, trimmed, 13.5, p.Ink)
 			}
 		}
@@ -122,6 +152,23 @@ func parseInlineSpans(s string, p deskColors, size float32, baseColor ui.Color) 
 				continue
 			}
 		}
+		// Markdown link: [text](url)
+		if s[i] == '[' {
+			if mid := strings.Index(s[i+1:], "]("); mid > 0 {
+				if end := strings.IndexByte(s[i+1+mid+2:], ')'); end > 0 {
+					flushPlain()
+					label := s[i+1 : i+1+mid]
+					spans = append(spans, ui.Span{
+						Text:   label,
+						Size:   size,
+						Weight: 500,
+						Color:  p.Link,
+					})
+					i = i + 1 + mid + 2 + end + 1
+					continue
+				}
+			}
+		}
 		// Bold: **...**
 		if i+1 < len(s) && s[i] == '*' && s[i+1] == '*' {
 			if end := strings.Index(s[i+2:], "**"); end > 0 {
@@ -142,6 +189,19 @@ func parseInlineSpans(s string, p deskColors, size float32, baseColor ui.Color) 
 	}
 	flushPlain()
 	return spans
+}
+
+func splitOrderedListPrefix(s string) (num, rest string, ok bool) {
+	dot := strings.IndexByte(s, '.')
+	if dot <= 0 || dot > 3 || dot+1 >= len(s) || s[dot+1] != ' ' {
+		return "", "", false
+	}
+	for i := 0; i < dot; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", "", false
+		}
+	}
+	return s[:dot+1], strings.TrimSpace(s[dot+2:]), true
 }
 
 // formatToolSummary converts raw JSON tool arguments (e.g. `bash {"cmd":"go test ./..."}`) into a clean human 1-line summary.

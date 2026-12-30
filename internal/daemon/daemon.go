@@ -58,6 +58,9 @@ func Start(parentCtx context.Context, cfg config.Config, watch bool) (*Instance,
 		_ = imp.StartWatcher(ctx)
 	}
 	llmSvc := llm.New(s, cfg.LLM)
+	if watch && cfg.LLM.AutoMemoryEnabled() {
+		startAutoMemoryLoop(ctx, s, llmSvc)
+	}
 	syncSvc := syncer.New(s, cfg.Sync)
 	syncSvc.StartLoop(ctx)
 	apiSrv := api.New(cfg, s, imp, llmSvc, pgVer)

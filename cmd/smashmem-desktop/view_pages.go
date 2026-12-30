@@ -239,13 +239,21 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 										if st.Role == "tool_call" {
 											if pairs, ok := parseToolCallArgs(st.ToolName, st.Body); ok {
 												for _, kv := range pairs {
-													val := kv[1]
-													if len(val) > 1200 {
-														val = val[:1200] + "…"
-													}
-													ui.Column(c).FillWidth().Gap(2).Children(func() {
+													ui.Column(c).FillWidth().Gap(4).Children(func() {
 														ui.Text(c, kv[0]).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
-														ui.Text(c, val).Font("JetBrains Mono").FontSize(12).LineHeight(1.4).TextColor(p.Ink).Selectable()
+														if kv[0] == "edits" && renderEditDiffs(c, p, kv[1]) {
+															return
+														}
+														val := kv[1]
+														if len(val) > 1200 {
+															val = val[:1200] + "…"
+														}
+														switch detectOutputFormat(val) {
+														case outputJSON, outputDiff, outputMarkdown, outputLog:
+															renderRichOutput(c, p, val)
+														default:
+															ui.Text(c, val).Font("JetBrains Mono").FontSize(12).LineHeight(1.4).TextColor(p.Ink).Selectable()
+														}
 													})
 												}
 												return
@@ -255,7 +263,7 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 										if len(body) > 16000 {
 											body = body[:16000] + "\n… (truncated at 16 KiB)"
 										}
-										ui.Text(c, body).Font("JetBrains Mono").FontSize(12).LineHeight(1.45).TextColor(p.Muted).Selectable()
+										renderRichOutput(c, p, body)
 									})
 								}
 							})

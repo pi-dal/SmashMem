@@ -61,6 +61,7 @@ type simNode struct {
 type simEdge struct {
 	source, target    int
 	kind              string
+	origin            string // execution | authored | inferred | extension
 	crossLayer        bool
 	propagatesClosure bool
 	interCluster      bool
@@ -346,6 +347,7 @@ func (s *clusterGraphState) rebuildTopology(p deskColors, route graphLocation, g
 			source:            si,
 			target:            ti,
 			kind:              e.Kind,
+			origin:            e.Origin,
 			crossLayer:        e.CrossLayer,
 			propagatesClosure: e.PropagatesClosure,
 		})
@@ -1617,11 +1619,22 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 				cx := mx - dy/dist*bow
 				cy := my + dx/dist*bow
 				path := new(ui.Path)
+				if e.origin == "inferred" {
+					path.Dash(0, 5, 4)
+				}
 				path.MoveTo(float32(x0), float32(y0))
 				path.QuadTo(float32(cx), float32(cy), float32(x1), float32(y1))
 				pt.StrokePath(path, e.width, col)
 				continue
 			}
+		}
+		if e.origin == "inferred" {
+			path := new(ui.Path)
+			path.Dash(0, 5, 4)
+			path.MoveTo(float32(x0), float32(y0))
+			path.LineTo(float32(x1), float32(y1))
+			pt.StrokePath(path, e.width, col)
+			continue
 		}
 		drawSegment(pt, x0, y0, x1, y1, e.width, col)
 	}
@@ -1825,6 +1838,14 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 		col := e.color.Alpha(e.opacity * depthFade)
 		if s.hovered >= 0 && (e.source == s.hovered || e.target == s.hovered) {
 			col = p.Ink.Alpha(0.88)
+		}
+		if e.origin == "inferred" {
+			path := new(ui.Path)
+			path.Dash(0, 5, 4)
+			path.MoveTo(float32(a.sx+ox), float32(a.sy+oy))
+			path.LineTo(float32(b.sx+ox), float32(b.sy+oy))
+			pt.StrokePath(path, e.width, col)
+			continue
 		}
 		drawSegment(pt, a.sx+ox, a.sy+oy, b.sx+ox, b.sy+oy, e.width, col)
 	}

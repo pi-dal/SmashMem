@@ -196,6 +196,17 @@ func (a *application) graphCanvasLegend(c *ui.Context, p deskColors, route graph
 				ui.Text(c, fmt.Sprint(matchedHighlights)).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine()
 			})
 		}
+		hasInferred := false
+		for _, e := range a.graphData.Edges {
+			if e.Origin == "inferred" {
+				hasInferred = true
+				break
+			}
+		}
+		if hasInferred {
+			ui.Box(c).Size(1, 12).Background(p.Border)
+			ui.Text(c, "--- inferred").Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine()
+		}
 	})
 }
 

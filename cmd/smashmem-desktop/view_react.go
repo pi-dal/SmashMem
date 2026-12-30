@@ -770,13 +770,21 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 				})
 				if parsed && !expanded {
 					for _, kv := range pairs {
-						val, trunc := previewOutputLines(kv[1], 6, 360)
-						if trunc {
-							val += "…"
-						}
-						ui.Column(c).FillWidth().Gap(2).Children(func() {
+						ui.Column(c).FillWidth().Gap(4).Children(func() {
 							ui.Text(c, kv[0]).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted)
-							ui.Text(c, val).Font("JetBrains Mono").FontSize(12).LineHeight(1.4).TextColor(p.Ink).Selectable()
+							if kv[0] == "edits" && renderEditDiffs(c, p, kv[1]) {
+								return
+							}
+							val, trunc := previewOutputLines(kv[1], 10, 640)
+							if trunc {
+								val += "…"
+							}
+							switch detectOutputFormat(val) {
+							case outputJSON, outputDiff, outputMarkdown, outputLog:
+								renderRichOutput(c, p, val)
+							default:
+								ui.Text(c, val).Font("JetBrains Mono").FontSize(12).LineHeight(1.4).TextColor(p.Ink).Selectable()
+							}
 						})
 					}
 				} else {
@@ -791,13 +799,15 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 		case sel.Kind == "turn_result":
 			_, meta, isErr := summarizeOutput(sel.Body, 80)
 			expanded := a.expandedTools[sel.ID]
-			shown, truncated := previewOutputLines(sel.Body, 12, 640)
+			rawMode := a.expandedTools["raw:"+sel.ID]
+			shown, truncated := previewOutputLines(sel.Body, 16, 1200)
 			if expanded {
 				shown = strings.TrimSpace(sel.Body)
 				if len(shown) > 16000 {
 					shown = shown[:16000] + "\n… (truncated at 16 KiB)"
 				}
 			}
+			fmtBadge := outputFormatBadge(detectOutputFormat(shown))
 			ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(12).Background(p.Well).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 					label := "Output"
@@ -807,13 +817,28 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 						col = p.Danger
 					}
 					ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(col)
+					if fmtBadge != "" {
+						ui.Text(c, fmtBadge).Font("JetBrains Mono").FontSize(11).TextColor(p.Link)
+					}
 					ui.Spacer(c)
 					ui.Text(c, meta).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted)
+					if shown != "" {
+						ui.Text(c, "·").FontSize(12).TextColor(p.BorderStrong)
+						toggleLbl := "Raw"
+						if rawMode {
+							toggleLbl = "Rich"
+						}
+						ui.Text(c, toggleLbl).FontSize(12).FontWeight(500).TextColor(p.Muted).Cursor(ui.CursorPointer).OnClick(func() {
+							a.expandedTools["raw:"+sel.ID] = !a.expandedTools["raw:"+sel.ID]
+						})
+					}
 				})
 				if shown == "" {
 					ui.Text(c, "(empty output)").Font("JetBrains Mono").FontSize(12).TextColor(p.Muted)
-				} else {
+				} else if rawMode {
 					ui.Text(c, shown).Font("JetBrains Mono").FontSize(12).LineHeight(1.45).TextColor(p.Ink).Selectable()
+				} else {
+					renderRichOutput(c, p, shown)
 				}
 				if truncated || expanded {
 					btnLabel := "Show full output"
@@ -830,7 +855,7 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 
 		case sel.Body != "":
 			expanded := a.expandedTools[sel.ID]
-			body, truncated := previewOutputLines(sel.Body, 16, 900)
+			body, truncated := previewOutputLines(sel.Body, 20, 1200)
 			if expanded {
 				body = sel.Body
 				if len(body) > 12000 {
@@ -838,11 +863,7 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 				}
 			}
 			ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(12).Background(p.Well).Children(func() {
-				if sel.Kind == "message" {
-					renderMarkdown(c, p, body)
-				} else {
-					ui.Text(c, body).FontSize(13).LineHeight(1.5).TextColor(p.Ink).Selectable()
-				}
+				renderRichContent(c, p, body)
 				if truncated || expanded {
 					btnLabel := "Show full"
 					if expanded {

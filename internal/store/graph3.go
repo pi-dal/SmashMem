@@ -25,12 +25,17 @@ type GraphNode struct {
 }
 
 // GraphEdge is a directed or undirected relationship within or across layers.
+// Origin distinguishes observed mechanical execution/provenance facts ("execution"),
+// explicitly authored Diary links ("authored"), Feynman/LLM inferred links ("inferred"),
+// and custom user extension links ("extension").
 type GraphEdge struct {
 	ID                string `json:"id"`
 	Source            string `json:"source"`
 	Target            string `json:"target"`
 	TargetAnchor      string `json:"target_anchor,omitempty"`
 	Extension         bool   `json:"extension,omitempty"`
+	Origin            string `json:"origin,omitempty"` // execution | authored | inferred | extension
+	Reason            string `json:"reason,omitempty"`
 	Kind              string `json:"kind"` // requires, corrects, supplements, supersedes, related, vis_to_out, anchors_to, ext, overlay
 	CrossLayer        bool   `json:"cross_layer"`
 	PropagatesClosure bool   `json:"propagates_closure"`
@@ -463,20 +468,40 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 		}
 	}
 
-	// 5. Intra-D SMASH Typed Links (pm_links)
+	// 5. Intra-D SMASH Typed Links (pm_links), distinguishing explicitly authored
+	// links from Feynman/LLM inferred links recorded in sm_proposals.
 	if opt.IncludeD {
+		inferredReason := map[string]string{}
+		if prows, perr := s.db.Query(ctx, `
+			SELECT link_src, link_kind, link_dst, COALESCE(body, '')
+			FROM sm_proposals
+			WHERE scope=$1 AND kind='link' AND status='approved'`, s.scope); perr == nil {
+			for prows.Next() {
+				var lsrc, lkind, ldst, lbody string
+				if prows.Scan(&lsrc, &lkind, &ldst, &lbody) == nil {
+					inferredReason[lsrc+"|"+lkind+"|"+ldst] = lbody
+				}
+			}
+			prows.Close()
+		}
 		if err := s.forEachDiaryLink(ctx, func(src, kind string, dst pgstore.Anchor) {
 			before := len(res.Edges)
 			addEdge("D:"+src, "D:"+dst.Doc, kind, false, edgeTypeClosure[kind], edgeTypeColor[kind])
 			if len(res.Edges) > before {
 				res.Edges[before].TargetAnchor = dst.String()
+				if reason, ok := inferredReason[src+"|"+kind+"|"+dst.Doc]; ok {
+					res.Edges[before].Origin = "inferred"
+					res.Edges[before].Reason = reason
+				} else {
+					res.Edges[before].Origin = "authored"
+				}
 			}
 		}); err != nil {
 			return res, err
 		}
 	}
 
-	// 6. Intra-E Execution Hyperedges (pm_hg_vis -> pm_hg_out)
+	// 6. Intra-E Execution Hyperedges (pm_hg_vis -> pm_hg_out) — mechanical execution facts.
 	if opt.IncludeE {
 		var eRawIDs []string
 		for _, n := range res.Nodes {
@@ -493,7 +518,11 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			for hrows.Next() {
 				var sess, visID, outID string
 				if hrows.Scan(&sess, &visID, &outID) == nil {
+					before := len(res.Edges)
 					addEdge(ExecutionNodeID(sess, visID), ExecutionNodeID(sess, outID), "vis_to_out", false, false, "#0c6c86")
+					if len(res.Edges) > before {
+						res.Edges[before].Origin = "execution"
+					}
 				}
 			}
 			hrows.Close()
@@ -541,11 +570,19 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			}
 			if nodes := eProjToArt[projID]; len(nodes) > 0 {
 				for _, node := range nodes {
+					before := len(res.Edges)
 					addEdge("D:"+doc, node, "provenance", true, false, "#3451b2")
+					if len(res.Edges) > before {
+						res.Edges[before].Origin = "execution"
+					}
 				}
 			} else if opt.IncludeM0 && (!opt.IncludeE || !hasStep) {
 				// A step outside the window is not a manually authored memory.
+				before := len(res.Edges)
 				addEdge("D:"+doc, "M0:"+srcID, "anchors_to", true, false, "#3451b2")
+				if len(res.Edges) > before {
+					res.Edges[before].Origin = "execution"
+				}
 			}
 		}
 		if err := mrows.Err(); err != nil {
@@ -556,7 +593,11 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 		for _, n := range res.Nodes {
 			if n.Layer == "E" {
 				if src, _ := n.Properties["source_id"].(string); src != "" {
+					before := len(res.Edges)
 					addEdge(n.ID, "M0:"+src, "anchors_to", true, false, "#0c6c86")
+					if len(res.Edges) > before {
+						res.Edges[before].Origin = "execution"
+					}
 				}
 			}
 		}
@@ -575,6 +616,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				addEdge(src, dst, et, sl != dl, false, edgeTypeColor[et])
 				if len(res.Edges) > before {
 					res.Edges[before].Extension = true
+					res.Edges[before].Origin = "extension"
 				}
 			}
 		}
