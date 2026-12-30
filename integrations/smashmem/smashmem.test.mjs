@@ -322,11 +322,15 @@ test("service.mjs serves token-guarded live Kanban UI and proxies SmashMem activ
   const realFetch = globalThis.fetch;
   const restore = mockFetch(async (url, init) => {
     const u = String(url);
-    if (u.startsWith("http://127.0.0.1:14343/status")) {
+    if (u.startsWith("http://127.0.0.1:14343/health")) {
       return new Response(
-        JSON.stringify({ status: "ok", version: "0.1.0", stats: { memories_d: 12, threads: 8 } }),
+        JSON.stringify({ status: "ok", service: "smashmemd", version: "0.1.14" }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
+    }
+    if (u.startsWith("http://127.0.0.1:14343/status")) {
+      // Simulate large production DB where full /status closure scan times out under heavy background load
+      throw new Error("timeout");
     }
     if (u.startsWith("http://127.0.0.1:14343/api/v1/activity/hits")) {
       return new Response(

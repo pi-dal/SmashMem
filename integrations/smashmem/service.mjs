@@ -13,6 +13,22 @@ const TOKEN_HEADER = "x-smashmem-token";
 let instance = null;
 let starting = null;
 let runtimeOptions = {};
+let statusCache = { url: "", data: null, updatedAt: 0, inflight: null };
+
+function refreshStatusBackground(opts) {
+  const now = Date.now();
+  if (statusCache.url === opts.serverUrl && now - statusCache.updatedAt < 30000) {
+    return;
+  }
+  if (statusCache.inflight) return;
+  statusCache.inflight = fetchBackendJson(opts, "/status", 18000)
+    .then((st) => {
+      statusCache = { url: opts.serverUrl, data: st, updatedAt: Date.now(), inflight: null };
+    })
+    .catch(() => {
+      statusCache.inflight = null;
+    });
+}
 
 function clamp(value, fallback, min, max) {
   if (value == null || value === "") return fallback;
@@ -174,15 +190,18 @@ async function handleApi(req, res, url) {
     }
 
     try {
-      const [status, feed] = await Promise.all([
-        fetchBackendJson(opts, "/status", 2500),
-        fetchBackendJson(opts, `/api/v1/activity/hits?${q.toString()}`, 3500),
+      const [health, feed] = await Promise.all([
+        fetchBackendJson(opts, "/health", 2500),
+        fetchBackendJson(opts, `/api/v1/activity/hits?${q.toString()}`, 5000),
       ]);
+      refreshStatusBackground(opts);
+      const cached = statusCache.url === opts.serverUrl ? statusCache.data : null;
       return json(res, 200, {
         ok: true,
         online: true,
         serverUrl: opts.serverUrl,
-        status,
+        version: health?.version ?? cached?.version ?? "",
+        status: cached,
         summary: feed?.summary ?? null,
         hits: Array.isArray(feed?.hits) ? feed.hits : [],
       });
@@ -364,4 +383,5 @@ export function stopService() {
   }
   instance = null;
   starting = null;
+  statusCache = { url: "", data: null, updatedAt: 0, inflight: null };
 }

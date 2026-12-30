@@ -91,6 +91,7 @@ const COPY = {
     tabActivity: "Memory Flow",
     tabSettings: "Settings",
     onlinePill: "Online · {mem} D · {th} threads",
+    onlineReadyPill: "Online · v{ver}",
     offlinePill: "Daemon offline",
     offlineTitle: "SmashMem local service unreachable",
     offlineDesc: "Launch SmashMem Desktop or run smashmem serve on http://127.0.0.1:14343, or check Server URL in Settings.",
@@ -175,6 +176,7 @@ const COPY = {
     tabActivity: "记忆流向",
     tabSettings: "连接与设置",
     onlinePill: "已连接 · {mem} 条记忆 · {th} 个会话",
+    onlineReadyPill: "已连接 · v{ver}",
     offlinePill: "服务未连接",
     offlineTitle: "未连接到本机 SmashMem 服务",
     offlineDesc: "请启动 SmashMem 桌面端或运行 smashmem serve（默认 http://127.0.0.1:14343），或在「连接与设置」中修改地址。",
@@ -263,6 +265,7 @@ const state = {
   facet: "all",
   q: "",
   online: true,
+  daemonVersion: "",
   daemonStatus: null,
   summary: null,
   allAgents: [],
@@ -594,6 +597,7 @@ async function loadActivity() {
     const res = await serviceApi(`api/activity?${q.toString()}`);
     if (reqId !== activitySeq) return;
     state.online = res.online === true;
+    state.daemonVersion = typeof res.version === "string" ? res.version : "";
     state.daemonStatus = res.status ?? null;
     state.summary = res.summary ?? null;
     if (!askedAgent && Array.isArray(res.summary?.agents)) {
@@ -628,9 +632,13 @@ function renderActivity(forceParticles = false) {
   const banner = document.getElementById("offline-banner");
   if (state.online) {
     pill.dataset.online = "true";
-    const mem = state.daemonStatus?.stats?.memories_d ?? 0;
-    const th = state.daemonStatus?.stats?.threads ?? 0;
-    pill.textContent = t("onlinePill", { mem, th });
+    if (state.daemonStatus?.stats) {
+      const mem = state.daemonStatus.stats.memories_d ?? 0;
+      const th = state.daemonStatus.stats.threads ?? 0;
+      pill.textContent = t("onlinePill", { mem, th });
+    } else {
+      pill.textContent = t("onlineReadyPill", { ver: state.daemonVersion || "0.1.14" });
+    }
     banner.hidden = true;
   } else {
     pill.dataset.online = "false";
