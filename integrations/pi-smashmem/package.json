@@ -4,9 +4,40 @@
   "description": "Thin, fail-open Pi extension complementing pi-vcc and Magpie: post-compaction SMASH Layer-D constraint re-pinning, immediate checkpoint sync, and local write-tool WriteGuard.",
   "type": "module",
   "license": "MIT",
-  "keywords": ["pi-package", "pi-extension", "smashmem", "memory", "compaction"],
+  "author": "pi-dal <hi@pi-dal.com>",
+  "homepage": "https://github.com/pi-dal/SmashMem/tree/main/integrations/pi-smashmem#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pi-dal/SmashMem.git",
+    "directory": "integrations/pi-smashmem"
+  },
+  "bugs": {
+    "url": "https://github.com/pi-dal/SmashMem/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "smashmem",
+    "memory",
+    "compaction",
+    "write-guard"
+  ],
+  "files": [
+    "index.ts",
+    "core.mjs",
+    "README.md",
+    "LICENSE"
+  ],
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "test": "node --test index.test.mjs"
