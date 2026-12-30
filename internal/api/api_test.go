@@ -103,13 +103,29 @@ func TestHTTPAPIAndDualMCPTransports(t *testing.T) {
 	}
 	docsResp.Body.Close()
 
-	// 2. Create memory via REST API
-	addBody := `{"doc":"mem-api-1","title":"API Test Memory","body":"Use SMASH three-layer graph","unit_type":"decision","labels":["smash","api"]}`
+	// 2. Create workspace-scoped memories via REST API and verify workspace filtering
+	addBody := `{"doc":"mem-api-1","title":"API Test Memory","body":"Use SMASH three-layer graph","unit_type":"decision","labels":["smash","api"],"workspace":"/Users/dev/RepoAlpha"}`
 	postResp, err := http.Post(ts.URL+"/api/v1/memories", "application/json", strings.NewReader(addBody))
 	if err != nil || postResp.StatusCode != 201 {
 		t.Fatalf("POST /api/v1/memories failed: status=%v err=%v", postResp.StatusCode, err)
 	}
 	postResp.Body.Close()
+
+	wsMemResp, err := http.Get(ts.URL + "/api/v1/memories?workspace=/Users/dev/RepoAlpha")
+	if err != nil || wsMemResp.StatusCode != 200 {
+		t.Fatalf("GET /api/v1/memories?workspace failed: %v", err)
+	}
+	var wsMemOut struct {
+		Memories []store.Memory `json:"memories"`
+		Total    int            `json:"total"`
+	}
+	if err := json.NewDecoder(wsMemResp.Body).Decode(&wsMemOut); err != nil {
+		t.Fatalf("decode workspace memories: %v", err)
+	}
+	wsMemResp.Body.Close()
+	if wsMemOut.Total != 1 || wsMemOut.Memories[0].Doc != "mem-api-1" {
+		t.Fatalf("expected strictly 1 workspace-filtered memory (mem-api-1), got total=%d %+v", wsMemOut.Total, wsMemOut.Memories)
+	}
 
 	// 3. Query Three-Layer Graph via REST API
 	gResp, err := http.Get(ts.URL + "/api/v1/graph/layers")
@@ -132,7 +148,7 @@ func TestHTTPAPIAndDualMCPTransports(t *testing.T) {
 	}
 	wmResp.Body.Close()
 
-	// 5. Streamable HTTP MCP (/mcp)
+	// 5. Streamable HTTP MCP (/mcp defaults to 4-tool Lite profile; /mcp/full exposes full catalog)
 	mcpReq := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
 	mResp, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(mcpReq))
 	if err != nil || mResp.StatusCode != 200 {
@@ -147,8 +163,25 @@ func TestHTTPAPIAndDualMCPTransports(t *testing.T) {
 		t.Fatalf("decode mcp: %v", err)
 	}
 	mResp.Body.Close()
-	if len(mcpOut.Result.Tools) < 15 {
-		t.Fatalf("expected >=15 MCP tools, got %d", len(mcpOut.Result.Tools))
+	if len(mcpOut.Result.Tools) != 4 {
+		t.Fatalf("expected 4 Lite MCP tools on /mcp, got %d", len(mcpOut.Result.Tools))
+	}
+
+	fullResp, err := http.Post(ts.URL+"/mcp/full", "application/json", strings.NewReader(mcpReq))
+	if err != nil || fullResp.StatusCode != 200 {
+		t.Fatalf("POST /mcp/full failed: status=%v err=%v", fullResp.StatusCode, err)
+	}
+	var fullOut struct {
+		Result struct {
+			Tools []map[string]any `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(fullResp.Body).Decode(&fullOut); err != nil {
+		t.Fatalf("decode /mcp/full: %v", err)
+	}
+	fullResp.Body.Close()
+	if len(fullOut.Result.Tools) < 25 {
+		t.Fatalf("expected >=25 Full MCP tools on /mcp/full, got %d", len(fullOut.Result.Tools))
 	}
 
 	// 6. Stdio MCP transport

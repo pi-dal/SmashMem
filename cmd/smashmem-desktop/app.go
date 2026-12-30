@@ -83,6 +83,9 @@ type application struct {
 	notify    func()
 
 	daemonMu     sync.Mutex
+	livePollOnce sync.Once
+	stopOnce     sync.Once
+	stopCh       chan struct{}
 	embedded     *daemon.Instance
 	embeddedMode bool
 	shuttingDown bool
@@ -194,7 +197,18 @@ type application struct {
 	selectedThread   *store.Thread
 	threadArtifacts  []pgstore.HGArtifact
 	threadSteps      []store.ThreadStep
+	threadSmashHits  []store.AgentHit
 	lastImportReport *importers.ImportReport
+
+	// Live Agent Hit Flow (Agents page & active trace correlation)
+	agentHitFeed         store.AgentHitFeed
+	agentHitAllAgents    []store.AgentHitActor
+	agentHitAgent        string
+	agentHitFacet        string
+	agentHitQuery        string
+	agentHitDays         int
+	agentHitSelected     int64
+	agentHitAutoExpanded bool
 
 	// Write Guard
 	guardToolInput            string
@@ -250,6 +264,7 @@ func newApplication(apiURL string) *application {
 		apiURL:          strings.TrimRight(apiURL, "/"),
 		client:          &http.Client{Timeout: 30 * time.Second},
 		events:          make(chan func(), 128),
+		stopCh:          make(chan struct{}),
 		notify:          func() {},
 		page:            pageHome,
 		history:         []location{{page: pageHome}},
@@ -261,6 +276,7 @@ func newApplication(apiURL string) *application {
 		aiModelTab:      "Magpie",
 		modelGroup:      "Recommended",
 		threadShowTools: true,
+		agentHitDays:    7,
 		expandedTools:   map[string]bool{},
 		apiMethod:       "GET",
 		guardToolInput:  "restore_snapshot",
@@ -293,6 +309,11 @@ func (a *application) frame(c *ui.Context) *ui.Theme {
 }
 
 func (a *application) shutdown() {
+	a.stopOnce.Do(func() {
+		if a.stopCh != nil {
+			close(a.stopCh)
+		}
+	})
 	a.daemonMu.Lock()
 	if a.shuttingDown {
 		a.daemonMu.Unlock()
@@ -311,6 +332,7 @@ func (a *application) shutdown() {
 // SmashMem engine (managed PG16 + SMASH store + importers + HTTP/MCP API) IN-PROCESS so launching
 // SmashMem Desktop works standalone with zero separate daemon command.
 func (a *application) bootOrAttach(cfg config.Config) {
+	a.startLiveActivityPoller()
 	a.cfg = cfg
 	a.busy = true
 	a.errMsg = ""
@@ -421,7 +443,7 @@ func (a *application) moveTo(index int) {
 	a.collectionQuery = dest.collectionQuery
 	a.searchOpen = false
 	a.threadRequest++
-	a.threadSteps, a.threadArtifacts = nil, nil
+	a.threadSteps, a.threadArtifacts, a.threadSmashHits = nil, nil, nil
 	a.threadMsgSearch = ""
 	a.errMsg = ""
 	a.jobsOpen = false
@@ -447,6 +469,129 @@ func (a *application) showDirectory(page string) {
 		}
 	}
 	a.selectPage(page)
+}
+
+func (a *application) openMemoryByDoc(doc string) {
+	doc = strings.TrimSpace(doc)
+	if doc == "" {
+		return
+	}
+	a.pageRequest++
+	req := a.pageRequest
+	go func() {
+		var m store.Memory
+		err := a.getJSON("/api/v1/memories/"+url.PathEscape(doc), &m)
+		a.post(func() {
+			if req != a.pageRequest {
+				return
+			}
+			if err != nil {
+				a.errMsg = err.Error()
+				return
+			}
+			if m.Doc != "" {
+				a.navigate(location{page: pageMemories, memory: &m})
+			}
+		})
+	}()
+}
+
+func (a *application) openThreadByID(threadID string) {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return
+	}
+	a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: threadID, Title: threadID}})
+}
+
+func (a *application) startLiveActivityPoller() {
+	a.livePollOnce.Do(func() {
+		stopCh := a.stopCh
+		go func() {
+			tk := time.NewTicker(3500 * time.Millisecond)
+			defer tk.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-tk.C:
+				}
+				var curPage, agFilter, agQuery, tid string
+				var agDays int
+				var online, thVerified bool
+				var pageReq, threadReq uint64
+				doneSnap := make(chan struct{})
+				snapFn := func() {
+					online = a.online && !a.booting
+					curPage = a.page
+					pageReq = a.pageRequest
+					threadReq = a.threadRequest
+					thVerified = a.threadVerified
+					agFilter = a.agentHitAgent
+					agQuery = a.agentHitQuery
+					agDays = a.agentHitDays
+					if a.selectedThread != nil {
+						tid = a.selectedThread.ThreadID
+					}
+					close(doneSnap)
+				}
+				select {
+				case <-stopCh:
+					return
+				case a.events <- snapFn:
+					if a.notify != nil {
+						a.notify()
+					}
+				default:
+					continue
+				}
+				select {
+				case <-stopCh:
+					return
+				case <-doneSnap:
+				case <-time.After(time.Second):
+					continue
+				}
+				if !online {
+					continue
+				}
+				if curPage == pageAgents {
+					if agDays <= 0 {
+						agDays = 7
+					}
+					path := fmt.Sprintf("/api/v1/activity/hits?limit=60&days=%d&agent=%s&q=%s",
+						agDays, url.QueryEscape(agFilter), url.QueryEscape(strings.TrimSpace(agQuery)))
+					var feed store.AgentHitFeed
+					if err := a.getJSON(path, &feed); err == nil {
+						a.post(func() {
+							if a.page == pageAgents && a.pageRequest == pageReq {
+								a.agentHitFeed = feed
+								if agFilter == "" && len(feed.Summary.Agents) > 0 {
+									a.agentHitAllAgents = feed.Summary.Agents
+								}
+								a.ensureDefaultHitExpanded()
+							}
+						})
+					}
+				} else if curPage == pageThreads && tid != "" && thVerified {
+					var detail struct {
+						Thread    store.Thread     `json:"thread"`
+						SmashHits []store.AgentHit `json:"smash_hits"`
+					}
+					if err := a.getJSON("/api/v1/threads/"+url.PathEscape(tid), &detail); err == nil {
+						a.post(func() {
+							if a.page == pageThreads && a.threadVerified && a.threadRequest == threadReq &&
+								a.selectedThread != nil && a.selectedThread.ThreadID == tid {
+								a.selectedThread.SmashCallCount = detail.Thread.SmashCallCount
+								a.selectedThread.LastSmashOutcome = detail.Thread.LastSmashOutcome
+								a.threadSmashHits = detail.SmashHits
+							}
+						})
+					}
+				}
+			}
+		}()
+	})
 }
 
 func (a *application) refreshAll() {
@@ -513,9 +658,41 @@ func (a *application) refreshCurrentPage() {
 		a.refreshCollection()
 	case pageGraph:
 		a.refreshGraph()
+	case pageAgents:
+		a.refreshAgents()
 	default:
 		go a.loadPageData(a.page, a.pageRequest)
 	}
+}
+
+func (a *application) refreshAgents() {
+	request := a.pageRequest
+	days := a.agentHitDays
+	if days <= 0 {
+		days = 7
+	}
+	agFilter := a.agentHitAgent
+	agQuery := strings.TrimSpace(a.agentHitQuery)
+	go func() {
+		path := fmt.Sprintf("/api/v1/activity/hits?limit=60&days=%d&agent=%s&q=%s",
+			days, url.QueryEscape(agFilter), url.QueryEscape(agQuery))
+		var feed store.AgentHitFeed
+		err := a.getJSON(path, &feed)
+		a.post(func() {
+			if request != a.pageRequest {
+				return
+			}
+			if err != nil {
+				a.errMsg = err.Error()
+				return
+			}
+			a.agentHitFeed = feed
+			if agFilter == "" && len(feed.Summary.Agents) > 0 {
+				a.agentHitAllAgents = feed.Summary.Agents
+			}
+			a.ensureDefaultHitExpanded()
+		})
+	}()
 }
 
 func (a *application) loadPageData(p string, request uint64) {
@@ -835,7 +1012,7 @@ func (a *application) refreshThreads() {
 	request := a.threadRequest
 	a.threadLoading = true
 	a.threadVerified = false
-	a.threadSteps, a.threadArtifacts = nil, nil
+	a.threadSteps, a.threadArtifacts, a.threadSmashHits = nil, nil, nil
 	a.errMsg = ""
 	detail := a.selectedThread
 	offset := a.threadPage * threadPageSize
@@ -852,6 +1029,7 @@ func (a *application) refreshThreads() {
 			Thread    store.Thread         `json:"thread"`
 			Artifacts []pgstore.HGArtifact `json:"artifacts"`
 			Steps     []store.ThreadStep   `json:"steps"`
+			SmashHits []store.AgentHit     `json:"smash_hits"`
 		}
 		err := a.getJSON(path, &out)
 		// Older running engines ignore offset and report only the number
@@ -879,7 +1057,7 @@ func (a *application) refreshThreads() {
 			if detail != nil {
 				a.threadVerified = true
 				a.selectedThread = &out.Thread
-				a.threadArtifacts, a.threadSteps = out.Artifacts, out.Steps
+				a.threadArtifacts, a.threadSteps, a.threadSmashHits = out.Artifacts, out.Steps, out.SmashHits
 				return
 			}
 			if last := max(0, out.Total-1) / threadPageSize; a.threadPage > last {

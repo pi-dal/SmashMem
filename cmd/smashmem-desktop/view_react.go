@@ -145,6 +145,16 @@ func reactStatusSummary(rg store.ReActGraph, focusedThread string, memoryMode bo
 		}
 		stats += fmt.Sprintf("  ·  %d\u00A0%s", rg.Stats.Delegations, unit)
 	}
+	smashCalls := 0
+	for _, nd := range rg.Nodes {
+		if (focusedThread == "" || nd.ThreadID == "" || nd.ThreadID == focusedThread) &&
+			nd.Kind == "tool_call" && store.IsSmashMemToolCall(nd.ToolName, nd.Body) {
+			smashCalls++
+		}
+	}
+	if smashCalls > 0 {
+		stats += fmt.Sprintf("  ·  %d\u00A0SmashMem", smashCalls)
+	}
 	return stats
 }
 
@@ -338,6 +348,11 @@ func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 						components.Icon(c, reactNodeIcon(nd.Kind)).Size(13, 13).TextColor(accent)
 						ui.Text(c, nd.Title).FontSize(12).FontWeight(600).TextColor(p.Ink).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+						if nd.Kind == "tool_call" && store.IsSmashMemToolCall(nd.ToolName, nd.Body) {
+							ui.Row(c).Height(16).Padding(0, 5).Radius(8).Center().Background(p.Selected).Shrink(0).Children(func() {
+								ui.Text(c, "SMASH").Font("JetBrains Mono").FontSize(10.5).FontWeight(600).TextColor(p.Ok).SingleLine()
+							})
+						}
 						if len(nd.DiaryDocs) > 0 {
 							ui.Row(c).Height(16).Padding(0, 5).Radius(8).Center().Background(p.Selected).Shrink(0).Children(func() {
 								ui.Text(c, "D").Font("JetBrains Mono").FontSize(11).FontWeight(600).TextColor(p.Ink).SingleLine()

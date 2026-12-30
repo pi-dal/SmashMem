@@ -11,11 +11,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/pi-dal/smashmem/internal/agentkit"
 	"github.com/pi-dal/smashmem/internal/api"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/daemon"
@@ -57,7 +60,8 @@ Commands:
   sync              Cross-device memory sync (status|now|export|import)
   config            Show or initialize ~/.smashmem/config.json (show|init|path)
   api               Inspect HTTP API (routes|spec|logs)
-  mcp               Serve MCP JSON-RPC 2.0 over stdio
+  mcp               Serve MCP JSON-RPC 2.0 over stdio (4-tool Lite default; --full for all tools)
+  agent             Zero-hook agent integration (status|mcp-config|install)
   version           Print SmashMem version
 `
 
@@ -128,7 +132,9 @@ func main() {
 	case "serve":
 		runServe(ctx, cfg, rest)
 	case "mcp":
-		runMCP(ctx, cfg)
+		runMCP(ctx, cfg, rest)
+	case "agent":
+		runAgent(opts, rest)
 	case "status":
 		printResult(opts, mustAPI(opts, http.MethodGet, "/status", nil))
 	case "doctor":
@@ -185,7 +191,17 @@ func runServe(ctx context.Context, cfg config.Config, args []string) {
 	<-ctx.Done()
 }
 
-func runMCP(ctx context.Context, cfg config.Config) {
+func runMCP(ctx context.Context, cfg config.Config, args []string) {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	full := fs.Bool("full", false, "Expose full debug MCP tool catalog instead of 4-tool Lite agent profile")
+	profile := fs.String("profile", string(mcp.ProfileLite), "MCP profile (lite|full)")
+	_ = fs.Parse(args)
+
+	prof := mcp.Profile(*profile)
+	if *full {
+		prof = mcp.ProfileFull
+	}
+
 	pg, err := runtime.Start(ctx, cfg)
 	if err != nil {
 		fatalf("mcp postgres: %v", err)
@@ -198,7 +214,7 @@ func runMCP(ctx context.Context, cfg config.Config) {
 	}
 	imp := importers.NewManager(s, cfg.Sources)
 	llmSvc := llm.New(s, cfg.LLM)
-	srv := mcp.New(s, imp, llmSvc)
+	srv := mcp.NewWithProfile(s, imp, llmSvc, prof)
 	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
 		fatalf("mcp stdio: %v", err)
 	}
@@ -258,14 +274,24 @@ func runMemories(opts cliOpts, args []string) {
 		limit := fs.Int("limit", 30, "Limit")
 		unitType := fs.String("type", "", "Filter unit_type")
 		label := fs.String("label", "", "Filter label")
+		workspace := fs.String("workspace", "", "Filter project workspace path (use . for cwd)")
 		_ = fs.Parse(rest)
-		q := fmt.Sprintf("/api/v1/memories?limit=%d&unit_type=%s&label=%s", *limit, url.QueryEscape(*unitType), url.QueryEscape(*label))
+		ws := resolveCLIWorkspace(*workspace)
+		q := fmt.Sprintf("/api/v1/memories?limit=%d&unit_type=%s&label=%s&workspace=%s",
+			*limit, url.QueryEscape(*unitType), url.QueryEscape(*label), url.QueryEscape(ws))
 		printResult(opts, mustAPI(opts, http.MethodGet, q, nil))
 	case "search":
-		if len(rest) == 0 {
-			fatalf("usage: smashmem memories search <query>")
+		fs := flag.NewFlagSet("memories search", flag.ExitOnError)
+		workspace := fs.String("workspace", "", "Filter project workspace path (use . for cwd)")
+		unitType := fs.String("type", "", "Filter unit_type")
+		limit := fs.Int("limit", 30, "Limit")
+		_ = fs.Parse(rest)
+		if len(fs.Args()) == 0 {
+			fatalf("usage: smashmem memories search [--workspace .] <query>")
 		}
-		q := "/api/v1/memories?q=" + url.QueryEscape(strings.Join(rest, " "))
+		ws := resolveCLIWorkspace(*workspace)
+		q := fmt.Sprintf("/api/v1/memories?q=%s&workspace=%s&unit_type=%s&limit=%d",
+			url.QueryEscape(strings.Join(fs.Args(), " ")), url.QueryEscape(ws), url.QueryEscape(*unitType), *limit)
 		printResult(opts, mustAPI(opts, http.MethodGet, q, nil))
 	case "add":
 		fs := flag.NewFlagSet("memories add", flag.ExitOnError)
@@ -273,10 +299,11 @@ func runMemories(opts cliOpts, args []string) {
 		unitType := fs.String("type", "fact", "Unit type")
 		labels := fs.String("labels", "", "Comma-separated labels")
 		doc := fs.String("doc", "", "Optional explicit doc ID")
+		workspace := fs.String("workspace", "", "Optional workspace path (use . for cwd)")
 		_ = fs.Parse(rest)
 		body := strings.TrimSpace(strings.Join(fs.Args(), " "))
 		if body == "" {
-			fatalf("usage: smashmem memories add [--title T] [--type decision] [--labels a,b] <body>")
+			fatalf("usage: smashmem memories add [--title T] [--type decision] [--workspace .] [--labels a,b] <body>")
 		}
 		var lbls []string
 		if *labels != "" {
@@ -286,8 +313,9 @@ func runMemories(opts cliOpts, args []string) {
 				}
 			}
 		}
+		ws := resolveCLIWorkspace(*workspace)
 		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/memories", map[string]any{
-			"doc": *doc, "title": *title, "body": body, "unit_type": *unitType, "labels": lbls, "origin": "cli",
+			"doc": *doc, "title": *title, "body": body, "unit_type": *unitType, "labels": lbls, "workspace": ws, "origin": "cli",
 		}))
 	case "show":
 		if len(rest) == 0 {
@@ -342,6 +370,7 @@ func runThreads(opts cliOpts, args []string) {
 func runM0Search(opts cliOpts, args []string) {
 	fs := flag.NewFlagSet("m0-search", flag.ExitOnError)
 	verbatim := fs.Bool("verbatim", false, "Return verbatim M0 projection bodies instead of excerpts")
+	workspace := fs.String("workspace", "", "Filter sessions to project workspace path (use . for cwd)")
 	limit := fs.Int("limit", 20, "Page size limit")
 	cursor := fs.String("cursor", "", "Opaque pagination cursor")
 	excludeSource := fs.String("exclude-source", "", "Exclude a live self-session source ID")
@@ -358,6 +387,7 @@ func runM0Search(opts cliOpts, args []string) {
 	}
 	req := store.M0SearchRequest{
 		Query:           strings.TrimSpace(strings.Join(fs.Args(), " ")),
+		Workspace:       resolveCLIWorkspace(*workspace),
 		FromSeq:         *fromSeq,
 		ToSeq:           *toSeq,
 		Limit:           *limit,
@@ -369,6 +399,22 @@ func runM0Search(opts cliOpts, args []string) {
 		ExcerptBytes:    *excerptBytes,
 	}
 	printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/m0/search", req))
+}
+
+func resolveCLIWorkspace(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	if v == "." {
+		if wd, err := os.Getwd(); err == nil {
+			return wd
+		}
+	}
+	if abs, err := filepath.Abs(store.NormalizeWorkspacePath(v)); err == nil {
+		return abs
+	}
+	return store.NormalizeWorkspacePath(v)
 }
 
 func runClosureSQL(opts cliOpts, args []string) {
@@ -566,15 +612,8 @@ func runLLMFeynman(ctx context.Context, cfg config.Config, opts cliOpts, args []
 	defer pg.Stop()
 
 	s := store.New(pg.Pool(), cfg.Scope)
-	var hasSchema bool
-	_ = pg.Pool().QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM information_schema.columns
-		WHERE table_schema='public' AND table_name='sm_memory_meta' AND column_name='workspace'
-	)`).Scan(&hasSchema)
-	if !hasSchema {
-		if err := s.Migrate(ctx); err != nil {
-			fatalf("llm feynman migrate: %v", err)
-		}
+	if err := s.Migrate(ctx); err != nil {
+		fatalf("llm feynman migrate: %v", err)
 	}
 	imp := importers.NewManager(s, cfg.Sources)
 	llmSvc := llm.New(s, cfg.LLM)
@@ -619,7 +658,9 @@ func runSync(ctx context.Context, cfg config.Config, opts cliOpts, args []string
 		}
 		defer pg.Stop()
 		s := store.New(pg.Pool(), cfg.Scope)
-		_ = s.Migrate(ctx)
+		if err := s.Migrate(ctx); err != nil {
+			fatalf("sync migrate: %v", err)
+		}
 		n, err := syncer.New(s, cfg.Sync).ExportFile(ctx, args[1])
 		if err != nil {
 			fatalf("sync export: %v", err)
@@ -635,7 +676,9 @@ func runSync(ctx context.Context, cfg config.Config, opts cliOpts, args []string
 		}
 		defer pg.Stop()
 		s := store.New(pg.Pool(), cfg.Scope)
-		_ = s.Migrate(ctx)
+		if err := s.Migrate(ctx); err != nil {
+			fatalf("sync migrate: %v", err)
+		}
 		ms, err := syncer.New(s, cfg.Sync).ImportFile(ctx, args[1])
 		if err != nil {
 			fatalf("sync import: %v", err)
@@ -684,6 +727,139 @@ func runAPIInspect(opts cliOpts, args []string) {
 	default:
 		fatalf("unknown api subcommand %q (expected routes|spec|logs)", args[0])
 	}
+}
+
+func runAgent(opts cliOpts, args []string) {
+	sub := "status"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	rest := []string{}
+	if len(args) > 1 {
+		rest = args[1:]
+	}
+
+	switch sub {
+	case "status":
+		skillDirs := agentkit.DefaultSkillDirs()
+		skills := map[string]bool{}
+		for _, d := range skillDirs {
+			p := filepath.Join(d, "smashmem", "SKILL.md")
+			skills[p] = pathExists(p)
+		}
+		_, err := callAPI(opts, http.MethodGet, "/health", nil)
+		printResult(opts, map[string]any{
+			"mode":              "pull-only (zero-hook)",
+			"hooks_installed":   0,
+			"mcp_lite_http_url": strings.TrimRight(opts.apiURL, "/") + "/mcp",
+			"mcp_full_http_url": strings.TrimRight(opts.apiURL, "/") + "/mcp/full",
+			"daemon_reachable":  err == nil,
+			"skills":            skills,
+		})
+	case "mcp-config":
+		fs := flag.NewFlagSet("agent mcp-config", flag.ExitOnError)
+		stdio := fs.Bool("stdio", false, "Emit stdio command config instead of Streamable HTTP URL")
+		full := fs.Bool("full", false, "Point to Full debug tool catalog instead of 4-tool Lite profile")
+		bin := fs.String("bin", "", "Explicit smashmem binary path for --stdio")
+		_ = fs.Parse(rest)
+		transport := "http"
+		if *stdio {
+			transport = "stdio"
+		}
+		raw, err := agentkit.MCPConfigJSON(opts.apiURL, transport, *bin, *full)
+		if err != nil {
+			fatalf("mcp-config: %v", err)
+		}
+		fmt.Println(string(raw))
+	case "install":
+		fs := flag.NewFlagSet("agent install", flag.ExitOnError)
+		skillDir := fs.String("skill-dir", "", "Override target skills directory (default ~/.agents/skills)")
+		mcpFile := fs.String("mcp-file", "", "Optional JSON MCP config file to merge smashmem into")
+		useMagpie := fs.Bool("magpie", false, "Install SmashMem native Magpie plugin (tools + gateway hooks + settings page)")
+		magpiePluginDir := fs.String("magpie-plugin-dir", "", "Path to integrations/smashmem directory (auto-detected when omitted)")
+		full := fs.Bool("full", false, "Use Full debug MCP catalog instead of 4-tool Lite profile")
+		_ = fs.Parse(rest)
+
+		var dirs []string
+		if strings.TrimSpace(*skillDir) != "" {
+			dirs = []string{strings.TrimSpace(*skillDir)}
+		}
+		installed, err := agentkit.InstallSkill(dirs)
+		if err != nil {
+			fatalf("install skill: %v", err)
+		}
+		res := map[string]any{
+			"mode":             "pull-only (zero-hook)",
+			"installed_skills": installed,
+			"mcp_url":          strings.TrimRight(opts.apiURL, "/") + "/mcp",
+		}
+		if *full {
+			res["mcp_url"] = strings.TrimRight(opts.apiURL, "/") + "/mcp/full"
+		}
+		if strings.TrimSpace(*mcpFile) != "" {
+			p := store.NormalizeWorkspacePath(*mcpFile)
+			if err := agentkit.MergeMCPConfigFile(p, opts.apiURL, *full); err != nil {
+				fatalf("merge mcp-file %s: %v", p, err)
+			}
+			res["merged_mcp_file"] = p
+		}
+		if *useMagpie {
+			pDir := resolveMagpiePluginDir(*magpiePluginDir)
+			if pDir != "" {
+				cmd := exec.Command("magpie", "plugin", "add", pDir)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					fatalf("magpie plugin add %s: %v (%s)", pDir, err, strings.TrimSpace(string(out)))
+				}
+				res["magpie_plugin_installed"] = pDir
+				res["magpie_output"] = strings.TrimSpace(string(out))
+			} else {
+				mcpURL := res["mcp_url"].(string)
+				cmd := exec.Command("magpie", "library", "mcp", "add", "smashmem", mcpURL, "--local")
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					fatalf("magpie library mcp add: %v (%s)", err, strings.TrimSpace(string(out)))
+				}
+				res["magpie_registered"] = true
+				res["magpie_output"] = strings.TrimSpace(string(out))
+			}
+		}
+		printResult(opts, res)
+	default:
+		fatalf("unknown agent subcommand %q (expected status|mcp-config|install)", sub)
+	}
+}
+
+func resolveMagpiePluginDir(override string) string {
+	if strings.TrimSpace(override) != "" {
+		p := store.NormalizeWorkspacePath(override)
+		if pathExists(filepath.Join(p, "package.json")) {
+			if abs, err := filepath.Abs(p); err == nil {
+				return abs
+			}
+			return p
+		}
+	}
+	var candidates []string
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(wd, "integrations", "smashmem"))
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "integrations", "smashmem"),
+			filepath.Join(exeDir, "..", "integrations", "smashmem"),
+		)
+	}
+	for _, c := range candidates {
+		if pathExists(filepath.Join(c, "package.json")) {
+			if abs, err := filepath.Abs(c); err == nil {
+				return abs
+			}
+			return c
+		}
+	}
+	return ""
 }
 
 func mustAPI(opts cliOpts, method, path string, body any) any {

@@ -142,9 +142,22 @@ func TestSmash46OpenAPIAndMCPToolSchemas(t *testing.T) {
 		}
 	}
 
-	// MCP tools/list checks
+	// MCP tools/list checks: /mcp is Lite (4 tools), /mcp/full exposes full SMASH #46 toolset
 	mcpReq := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
-	mResp, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(mcpReq))
+	liteResp, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(mcpReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	liteRaw := new(bytes.Buffer)
+	_, _ = liteRaw.ReadFrom(liteResp.Body)
+	liteResp.Body.Close()
+	for _, want := range []string{"smash_recall", "smash_raw", "smash_trace", "smash_remember"} {
+		if !strings.Contains(liteRaw.String(), want) {
+			t.Fatalf("Lite MCP tools/list missing %s", want)
+		}
+	}
+
+	mResp, err := http.Post(ts.URL+"/mcp/full", "application/json", strings.NewReader(mcpReq))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,12 +174,12 @@ func TestSmash46OpenAPIAndMCPToolSchemas(t *testing.T) {
 		"atif",
 	} {
 		if !strings.Contains(toolsText, want) {
-			t.Fatalf("MCP tools/list missing %s", want)
+			t.Fatalf("Full MCP tools/list missing %s", want)
 		}
 	}
 
-	// Stdio MCP tools/list sanity
-	mcpSrv := mcp.New(s, importers.NewManager(s, config.Default().Sources), llm.New(s, config.Default().LLM))
+	// Stdio Full MCP tools/list sanity
+	mcpSrv := mcp.NewWithProfile(s, importers.NewManager(s, config.Default().Sources), llm.New(s, config.Default().LLM), mcp.ProfileFull)
 	var out bytes.Buffer
 	if err := mcpSrv.ServeStdio(context.Background(), strings.NewReader(mcpReq+"\n"), &out); err != nil {
 		t.Fatal(err)

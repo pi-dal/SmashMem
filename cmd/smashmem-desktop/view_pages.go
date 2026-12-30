@@ -41,8 +41,11 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 				return
 			}
 			t := a.selectedThread
-			msgCount, toolCount := 0, 0
+			msgCount, toolCount, stepSmashCalls := 0, 0, 0
 			for _, st := range a.threadSteps {
+				if st.Role == "tool_call" && store.IsSmashMemToolCall(st.ToolName, st.Body) {
+					stepSmashCalls++
+				}
 				if len(st.InlineSkills) > 0 {
 					toolCount += len(st.InlineSkills)
 					if st.Role != "tool_call" && st.Role != "tool_return" && strings.TrimSpace(st.Body) != "" {
@@ -56,13 +59,21 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 					msgCount++
 				}
 			}
+			totalSmashCalls := max(t.SmashCallCount, max(stepSmashCalls, len(a.threadSmashHits)))
+			hasWithheldHit := t.LastSmashOutcome == "withheld" || t.LastSmashOutcome == "blocked"
+			for _, h := range a.threadSmashHits {
+				if h.Outcome == "withheld" || h.Outcome == "blocked" || len(h.WithheldDocs) > 0 {
+					hasWithheldHit = true
+					break
+				}
+			}
 
 			// Serene Conversation Header
 			ui.Column(c).FillWidth().Padding(0, 34, 14, 34).Gap(10).
 				BorderWidth(0, 0, 0.5, 0).BorderColor(p.Border).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Start).Justify(ui.SpaceBetween).Gap(12).Children(func() {
 					ui.Column(c).Gap(6).MinWidth(0).Grow(1).Children(func() {
-						ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Row(c).Wrap().AlignItems(ui.Center).Gap(8).Children(func() {
 							ui.Row(c).Size(22, 22).Radius(6).Background(p.Card).Border(1, p.Border).
 								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
 								components.Icon(c, connectorIcon(t.SourceKind)).Size(12, 12).TextColor(p.Ink)
@@ -75,12 +86,22 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 							if len(a.threadSteps) > 0 && a.threadSteps[0].Digest != "" {
 								softTag(c, p, "ok", "M0 anchored")
 							}
+							if totalSmashCalls > 0 {
+								kind := "ok"
+								if hasWithheldHit {
+									kind = "warn"
+								}
+								softTag(c, p, kind, smashCallLabel(totalSmashCalls))
+							} else {
+								softTag(c, p, "neutral", "No SmashMem calls")
+							}
 						})
 						sectionTitle(c, p, t.Title).SingleLine().Ellipsis("…")
 						ui.Text(c, t.Workspace).FontSize(12).TextColor(p.Tertiary).SingleLine().Ellipsis("…").Selectable()
 					})
 
 					ui.Row(c).Gap(8).Shrink(0).Children(func() {
+						quietButton(c, p, lucide.RefreshCw(), "Refresh trace", a.refreshThreads)
 						quietButton(c, p, lucide.GitGraph(), "View source", func() {
 							a.openGraphNode("M0:" + t.SourceID)
 						})
@@ -89,6 +110,11 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 						})
 					})
 				})
+
+				// Live SmashMem Execution Trace Call Strip (Masking-inspired inline call audit)
+				if totalSmashCalls > 0 {
+					a.renderThreadSmashTraceStrip(c, p, stepSmashCalls)
+				}
 
 				// Conversation filter bar: in-thread search + Tools toggle + optional Provenance toggle
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
@@ -124,9 +150,20 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 						}
 						return
 					}
+					prevWasSmash := false
 					for _, st := range a.threadSteps {
 						st := st
 						isTool := st.Role == "tool_call" || st.Role == "tool_return"
+						isSmashStep := false
+						if st.Role == "tool_call" {
+							isSmashStep = store.IsSmashMemToolCall(st.ToolName, st.Body)
+							prevWasSmash = isSmashStep
+						} else if st.Role == "tool_return" {
+							isSmashStep = prevWasSmash || strings.HasPrefix(strings.TrimSpace(st.Body), "[smash_")
+							prevWasSmash = false
+						} else {
+							prevWasSmash = false
+						}
 						hasInlineSkills := len(st.InlineSkills) > 0
 						if !hasInlineSkills && isTool && !a.threadShowTools {
 							continue
@@ -213,15 +250,23 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 							if expanded {
 								chev = lucide.ChevronDown()
 							}
+							stripBorder := p.Border
+							if isSmashStep {
+								stripBorder = p.BorderStrong
+							}
 							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(8, 12).Gap(6).Radius(10).
-								Background(p.ToolSurface).Border(1, p.Border).Children(func() {
+								Background(p.ToolSurface).Border(1, stripBorder).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
 									Cursor(ui.CursorPointer).OnClick(func() {
 									a.expandedTools[st.ID] = !a.expandedTools[st.ID]
 								}).Children(func() {
 									ui.Row(c).AlignItems(ui.Center).Gap(7).MinWidth(0).Grow(1).Children(func() {
 										components.Icon(c, chev).Size(13, 13).TextColor(p.Tertiary)
-										ui.Box(c).Size(6, 6).Radius(999).Background(dotColor).Shrink(0)
+										if isSmashStep {
+											softTag(c, p, "ok", "SmashMem")
+										} else {
+											ui.Box(c).Size(6, 6).Radius(999).Background(dotColor).Shrink(0)
+										}
 										ui.Text(c, roleLabel).Font("JetBrains Mono").FontSize(12).FontWeight(600).TextColor(p.Ink).Shrink(0)
 										if !expanded {
 											ui.Text(c, summary).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").Grow(1)
@@ -397,6 +442,169 @@ func firstSingleLine(s string, maxRunes int) string {
 		return s
 	}
 	return string(rs[:maxRunes-1]) + "…"
+}
+
+func (a *application) renderThreadSmashTraceStrip(c *ui.Context, p deskColors, stepSmashCalls int) {
+	agentKey := ""
+	wsFallback := ""
+	if a.selectedThread != nil {
+		agentKey = a.selectedThread.SourceKind
+		wsFallback = a.selectedThread.Workspace
+	}
+
+	ui.Column(c).FillWidth().Padding(12, 16).Gap(10).Radius(14).
+		Background(p.Card).Border(1, p.Border).Children(func() {
+		// Masking-style Route Header: [Agent] ───▸ [SmashMem Gate]
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+			ui.Row(c).Wrap().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Row(c).Size(22, 22).Radius(11).Background(p.Well).Border(1, p.Border).Center().Shrink(0).Children(func() {
+					components.Icon(c, connectorIcon(agentKey)).Size(12, 12).TextColor(p.Ink)
+				})
+				if agentKey != "" {
+					ui.Text(c, agentKey).FontSize(12.5).FontWeight(600).TextColor(p.Ink)
+				}
+				ui.Box(c).Width(22).Height(1).Background(p.Ok.Alpha(0.55))
+				ui.Row(c).Size(22, 22).Radius(11).Background(p.Card).Border(1, p.Ok.Mix(p.Border, 0.35)).Center().Shrink(0).Children(func() {
+					components.Icon(c, smashBrandSVG).Size(12, 12).TextColor(p.Ok)
+				})
+				ui.Text(c, "SmashMem calls in this trace").FontSize(12.5).FontWeight(600).TextColor(p.Ink)
+				if stepSmashCalls > 0 {
+					ui.Text(c, fmt.Sprintf("· %d in Layer-E transcript", stepSmashCalls)).FontSize(11.5).TextColor(p.Muted)
+				}
+			})
+			quietButton(c, p, nil, "Open Memory Flow", func() { a.selectPage(pageAgents) })
+		})
+
+		// Connected 4-Stage Trace Pipeline Rows
+		var rows []store.AgentHit
+		if len(a.threadSmashHits) > 0 {
+			limit := min(len(a.threadSmashHits), 3)
+			rows = a.threadSmashHits[:limit]
+		} else {
+			for _, st := range a.threadSteps {
+				if st.Role == "tool_call" && store.IsSmashMemToolCall(st.ToolName, st.Body) {
+					rows = append(rows, store.AgentHit{
+						ID:        int64(st.Step),
+						Agent:     agentKey,
+						Transport: "layer-e",
+						Action:    st.ToolName,
+						Workspace: wsFallback,
+						Query:     formatToolSummary(st.ToolName, st.Body),
+						Outcome:   "hit",
+						Lane:      "verified",
+					})
+					if len(rows) >= 3 {
+						break
+					}
+				}
+			}
+		}
+
+		for idx, h := range rows {
+			idx, h := idx, h
+			wsText := shortWorkspaceName(h.Workspace)
+			if wsText == "" {
+				wsText = shortWorkspaceName(wsFallback)
+			}
+			if wsText == "" {
+				wsText = "Workspace scoped"
+			}
+			callSub := h.Action
+			if strings.TrimSpace(h.Query) != "" {
+				callSub = h.Action + " · " + h.Query
+			}
+			timePrefix := ""
+			if !h.CreatedAt.IsZero() {
+				timePrefix = h.CreatedAt.Local().Format("15:04:05") + " · "
+			}
+			metricText := "Recorded in E"
+			if h.PayloadBytes > 0 || h.DurationMs > 0 {
+				metricText = fmt.Sprintf("%s · %.1f ms", formatCompactBytes(h.PayloadBytes), h.DurationMs)
+			}
+
+			pipe := ui.Row(c.Key(fmt.Sprintf("th-pipe-%d-%d", idx, h.ID))).FillWidth().AlignItems(ui.Start).Gap(10).
+				Padding(10, 2, 2, 2).BorderWidth(1, 0, 0, 0).BorderColor(p.Border)
+			pipe.Children(func() {
+				// Stage 1: Tool Call
+				ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Row(c).Size(19, 19).Radius(10).Background(p.Card).Border(1, p.BorderStrong).Center().Shrink(0).Children(func() {
+							ui.Text(c, "1").Font("JetBrains Mono").FontSize(10).FontWeight(600).TextColor(p.Ink)
+						})
+						ui.Box(c).Grow(1).Height(1).Background(p.BorderStrong)
+					})
+					ui.Text(c, timePrefix+strings.ToUpper(h.Transport)).Font("JetBrains Mono").FontSize(10.5).TextColor(p.Muted).SingleLine().Ellipsis("…")
+					ui.Text(c, callSub).Font("JetBrains Mono").FontSize(11.5).FontWeight(600).TextColor(p.Ink).SingleLine().Ellipsis("…")
+				})
+
+				// Stage 2: Workspace Gate
+				ui.Column(c).Width(156).Shrink(0).Gap(4).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Row(c).Size(19, 19).Radius(10).Background(p.Card).Border(1, p.BorderStrong).Center().Shrink(0).Children(func() {
+							ui.Text(c, "2").Font("JetBrains Mono").FontSize(10).FontWeight(600).TextColor(p.Ink)
+						})
+						ui.Box(c).Grow(1).Height(1).Background(p.BorderStrong)
+					})
+					ui.Text(c, "Workspace Gate").FontSize(11).FontWeight(600).TextColor(p.Ink).SingleLine()
+					ui.Text(c, wsText).Font("JetBrains Mono").FontSize(11).TextColor(p.Muted).SingleLine().Ellipsis("…")
+				})
+
+				// Stage 3: Cl_T / M0 Gate + Clickable Memory Chips
+				gateCol := p.Ok
+				if len(h.WithheldDocs) > 0 || h.Outcome == "withheld" || h.Outcome == "blocked" {
+					gateCol = p.Danger
+				} else if h.Outcome == "empty" {
+					gateCol = p.Muted
+				}
+				gateBorder := gateCol.Alpha(0.6)
+				ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Row(c).Size(19, 19).Radius(10).Background(p.Card).Border(1, gateBorder).Center().Shrink(0).Children(func() {
+							ui.Text(c, "3").Font("JetBrains Mono").FontSize(10).FontWeight(600).TextColor(gateCol)
+						})
+						ui.Box(c).Grow(1).Height(1).Background(p.BorderStrong)
+					})
+					ui.Text(c, "Cl_T / M0 Gate").FontSize(11).FontWeight(600).TextColor(p.Ink).SingleLine()
+					ui.Row(c).Wrap().AlignItems(ui.Center).Gap(5).Children(func() {
+						for _, wd := range h.WithheldDocs {
+							softTag(c, p, "danger", "withheld "+wd)
+						}
+						for _, md := range h.MatchedDocs {
+							md := md
+							if strings.HasPrefix(md, "mem-") {
+								chip := ui.Row(c.Key("jump-"+md)).Height(20).Padding(0, 8).Radius(8).
+									Background(p.Selected).Border(1, p.Ok.Alpha(0.4)).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+									OnClick(func() { a.openMemoryByDoc(md) })
+								chip.Children(func() {
+									ui.Text(c, md).Font("JetBrains Mono").FontSize(11).FontWeight(600).TextColor(p.Ink)
+								})
+							} else {
+								softTag(c, p, "ok", md)
+							}
+						}
+						if len(h.WithheldDocs) == 0 && len(h.MatchedDocs) == 0 {
+							tagKind := "ok"
+							if h.Outcome == "withheld" || h.Outcome == "blocked" {
+								tagKind = "danger"
+							} else if h.Outcome == "empty" {
+								tagKind = "neutral"
+							}
+							softTag(c, p, tagKind, agentStageShort(h))
+						}
+					})
+				})
+
+				// Stage 4: Delivered Payload & Latency
+				ui.Column(c).Width(134).Shrink(0).Gap(4).Children(func() {
+					ui.Row(c).Size(19, 19).Radius(10).Background(p.Card).Border(1, p.BorderStrong).Center().Shrink(0).Children(func() {
+						ui.Text(c, "4").Font("JetBrains Mono").FontSize(10).FontWeight(600).TextColor(p.Ink)
+					})
+					ui.Text(c, "Delivered").FontSize(11).FontWeight(600).TextColor(p.Ink).SingleLine()
+					ui.Text(c, metricText).Font("JetBrains Mono").FontSize(11).TextColor(p.Muted).SingleLine()
+				})
+			})
+		}
+	})
 }
 
 // Write Guard — calm editorial SMASH pledge-guard & W↑ posture + labelled verifier.

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/buildsense-ai/pledge-mem/core/guard"
@@ -17,15 +19,80 @@ import (
 
 const ProtocolVersion = "2024-11-05"
 
-// Server exposes SmashMem over MCP JSON-RPC 2.0 (both stdio and Streamable HTTP).
-type Server struct {
-	store     *store.Store
-	importers *importers.Manager
-	llm       *llm.Service
+// Profile controls which MCP tool surface tools/list advertises to agents.
+type Profile string
+
+const (
+	// ProfileLite (default) advertises only 4 orthogonal, compact tools (~400 tokens)
+	// with zero hooks and zero startup context injection.
+	ProfileLite Profile = "lite"
+	// ProfileFull advertises all debug, admin, overlay, and low-level SMASH tools.
+	ProfileFull Profile = "full"
+)
+
+func normalizeProfile(p Profile) Profile {
+	if strings.EqualFold(strings.TrimSpace(string(p)), string(ProfileFull)) {
+		return ProfileFull
+	}
+	return ProfileLite
 }
 
+// Server exposes SmashMem over MCP JSON-RPC 2.0 (both stdio and Streamable HTTP).
+type Server struct {
+	store      *store.Store
+	importers  *importers.Manager
+	llm        *llm.Service
+	profile    Profile
+	agentMu    sync.RWMutex
+	stdioAgent string
+}
+
+func (s *Server) setDefaultAgent(name string) {
+	s.agentMu.Lock()
+	s.stdioAgent = name
+	s.agentMu.Unlock()
+}
+
+func (s *Server) defaultAgent() string {
+	s.agentMu.RLock()
+	defer s.agentMu.RUnlock()
+	return s.stdioAgent
+}
+
+type callerContextKey struct{}
+
+type callerMeta struct {
+	Agent     string
+	Transport string
+	SessionID string
+	ThreadID  string
+}
+
+func withCallerMeta(ctx context.Context, m callerMeta) context.Context {
+	return context.WithValue(ctx, callerContextKey{}, m)
+}
+
+func callerFromContext(ctx context.Context, fallbackAgent string) callerMeta {
+	if m, ok := ctx.Value(callerContextKey{}).(callerMeta); ok {
+		if m.Agent == "" {
+			m.Agent = fallbackAgent
+		}
+		if m.Transport == "" {
+			m.Transport = "mcp"
+		}
+		return m
+	}
+	return callerMeta{Agent: fallbackAgent, Transport: "mcp"}
+}
+
+// New returns an MCP Server defaulting to ProfileLite (4 compact agent tools).
 func New(s *store.Store, imp *importers.Manager, l *llm.Service) *Server {
-	return &Server{store: s, importers: imp, llm: l}
+	return NewWithProfile(s, imp, l, ProfileLite)
+}
+
+// NewWithProfile returns an MCP Server configured for ProfileLite or ProfileFull.
+func NewWithProfile(s *store.Store, imp *importers.Manager, l *llm.Service, profile Profile) *Server {
+	return &Server{store: s, importers: imp, llm: l, profile: normalizeProfile(profile)}
 }
 
 type rpcRequest struct {
@@ -65,7 +132,7 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 			_ = enc.Encode(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
 			continue
 		}
-		resp, send := s.dispatch(ctx, req)
+		resp, send := s.dispatch(ctx, req, s.profile)
 		if send {
 			if err := enc.Encode(resp); err != nil {
 				return err
@@ -75,7 +142,8 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 	return sc.Err()
 }
 
-// HandleHTTP serves Streamable HTTP MCP JSON-RPC requests at POST /mcp.
+// HandleHTTP serves Streamable HTTP MCP JSON-RPC requests at POST /mcp (lite default)
+// and POST /mcp/full or POST /mcp?profile=full (full debug catalog).
 func (s *Server) HandleHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required for MCP JSON-RPC", http.StatusMethodNotAllowed)
@@ -88,7 +156,22 @@ func (s *Server) HandleHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: err.Error()}})
 		return
 	}
-	resp, send := s.dispatch(r.Context(), req)
+	prof := s.requestProfile(r)
+	agent := strings.TrimSpace(r.Header.Get("X-SmashMem-Agent"))
+	if agent == "" {
+		agent = strings.TrimSpace(r.Header.Get("User-Agent"))
+	}
+	transport := strings.TrimSpace(r.Header.Get("X-SmashMem-Transport"))
+	if transport == "" {
+		transport = "mcp"
+	}
+	ctx := withCallerMeta(r.Context(), callerMeta{
+		Agent:     agent,
+		Transport: transport,
+		SessionID: strings.TrimSpace(r.Header.Get("X-SmashMem-Session")),
+		ThreadID:  strings.TrimSpace(r.Header.Get("X-SmashMem-Thread")),
+	})
+	resp, send := s.dispatch(ctx, req, prof)
 	if !send {
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -97,10 +180,31 @@ func (s *Server) HandleHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func (s *Server) dispatch(ctx context.Context, req rpcRequest) (rpcResponse, bool) {
+func (s *Server) requestProfile(r *http.Request) Profile {
+	if strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/full") {
+		return ProfileFull
+	}
+	if q := strings.TrimSpace(r.URL.Query().Get("profile")); q != "" {
+		return normalizeProfile(Profile(q))
+	}
+	if h := strings.TrimSpace(r.Header.Get("X-SmashMem-Profile")); h != "" {
+		return normalizeProfile(Profile(h))
+	}
+	return s.profile
+}
+
+func (s *Server) dispatch(ctx context.Context, req rpcRequest, prof Profile) (rpcResponse, bool) {
 	start := time.Now()
 	switch req.Method {
 	case "initialize":
+		var initParams struct {
+			ClientInfo struct {
+				Name string `json:"name"`
+			} `json:"clientInfo"`
+		}
+		if len(req.Params) > 0 && json.Unmarshal(req.Params, &initParams) == nil && strings.TrimSpace(initParams.ClientInfo.Name) != "" {
+			s.setDefaultAgent(store.NormalizeAgentID(initParams.ClientInfo.Name))
+		}
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -123,7 +227,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) (rpcResponse, boo
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": s.toolSchemas()},
+			Result:  map[string]any{"tools": s.toolSchemasFor(prof)},
 		}, true
 	case "tools/call":
 		var params struct {
@@ -138,14 +242,16 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) (rpcResponse, boo
 		if err != nil {
 			status = 500
 		}
+		durMs := float64(time.Since(start).Microseconds()) / 1000.0
 		s.store.RecordAudit(ctx, store.APIAuditEntry{
 			Transport:  "mcp",
 			Method:     "CALL",
 			Path:       "mcp://" + params.Name,
 			StatusCode: status,
-			DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+			DurationMs: durMs,
 		})
 		if err != nil {
+			s.recordToolHit(ctx, params.Name, params.Arguments, "", durMs, err)
 			return rpcResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
@@ -155,12 +261,17 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) (rpcResponse, boo
 				},
 			}, true
 		}
-		raw, _ := json.MarshalIndent(out, "", "  ")
+		textOut, isPlain := out.(string)
+		if !isPlain {
+			raw, _ := json.MarshalIndent(out, "", "  ")
+			textOut = string(raw)
+		}
+		s.recordToolHit(ctx, params.Name, params.Arguments, textOut, durMs, nil)
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"content": []map[string]any{{"type": "text", "text": string(raw)}},
+				"content": []map[string]any{{"type": "text", "text": textOut}},
 			},
 		}, true
 	default:
@@ -172,7 +283,14 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) (rpcResponse, boo
 	}
 }
 
-func (s *Server) toolSchemas() []map[string]any {
+func (s *Server) toolSchemasFor(prof Profile) []map[string]any {
+	if normalizeProfile(prof) == ProfileFull {
+		return append(s.liteToolSchemas(), s.fullToolSchemas()...)
+	}
+	return s.liteToolSchemas()
+}
+
+func (s *Server) fullToolSchemas() []map[string]any {
 	t := func(name, desc string, props map[string]any, req ...string) map[string]any {
 		schema := map[string]any{"type": "object", "properties": props}
 		if len(req) > 0 {
@@ -189,7 +307,7 @@ func (s *Server) toolSchemas() []map[string]any {
 
 	return []map[string]any{
 		t("memory_search", "Search SMASH Layer-D memories using zero-embedding GIN FTS with pre-LIMIT Visible_T filtering, or list recent memories.", map[string]any{
-			"query": str("Optional FTS query"), "unit_type": str("Filter unit_type"), "label": str("Filter label"), "limit": num("Max results"),
+			"query": str("Optional FTS query"), "unit_type": str("Filter unit_type"), "label": str("Filter label"), "workspace": str("Optional workspace path filter"), "all_workspaces": bl("Search across all workspaces"), "limit": num("Max results"),
 		}),
 		t("memory_add", "Save a Layer-D memory anchored to an immutable M0 projection.", map[string]any{
 			"title": str("Short title"), "body": str("Memory content"), "unit_type": str("decision|fact|preference|procedure|insight|event|plan|context"),
@@ -259,17 +377,34 @@ func (s *Server) toolSchemas() []map[string]any {
 
 func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage) (any, error) {
 	switch name {
+	case "smash_recall":
+		return s.callSmashRecall(ctx, raw)
+	case "smash_raw":
+		return s.callSmashRaw(ctx, raw)
+	case "smash_trace":
+		return s.callSmashTrace(ctx, raw)
+	case "smash_remember":
+		return s.callSmashRemember(ctx, raw)
 	case "stats":
 		return s.store.Stats(ctx)
 	case "memory_search":
 		var a struct {
-			Query    string `json:"query"`
-			UnitType string `json:"unit_type"`
-			Label    string `json:"label"`
-			Limit    int    `json:"limit"`
+			Query         string `json:"query"`
+			UnitType      string `json:"unit_type"`
+			Label         string `json:"label"`
+			Workspace     string `json:"workspace"`
+			AllWorkspaces bool   `json:"all_workspaces"`
+			Limit         int    `json:"limit"`
 		}
 		_ = json.Unmarshal(raw, &a)
-		return s.store.ListMemories(ctx, a.Query, a.UnitType, a.Label, a.Limit)
+		return s.store.ListMemoriesWithOpts(ctx, store.ListMemoriesOptions{
+			Query:         a.Query,
+			UnitType:      a.UnitType,
+			Label:         a.Label,
+			Workspace:     a.Workspace,
+			AllWorkspaces: a.AllWorkspaces,
+			Limit:         a.Limit,
+		})
 	case "memory_add":
 		var in store.AddMemoryInput
 		if err := json.Unmarshal(raw, &in); err != nil {

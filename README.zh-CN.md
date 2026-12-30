@@ -74,7 +74,7 @@ smashmem agent mcp-config
 }
 ```
 
-也可以直接把配置合并进现有 MCP JSON 文件（`smashmem agent install --mcp-file <path>`）、一键注册到 Magpie 纳管的全部 Agent（`smashmem agent install --magpie`），或在未启动常驻守护进程时直接以 stdio 模式运行（`smashmem mcp`）。
+也可以直接把配置合并进现有 MCP JSON 文件（`smashmem agent install --mcp-file <path>`）、安装原生 Magpie 插件 [`integrations/smashmem`](integrations/smashmem)（`magpie plugin add ./integrations/smashmem` 或 `smashmem agent install --magpie`，自动接入 Magpie MCP Hub 四工具、`Plugins › SmashMem` 实时流线命中舞台与可选网关召回/会话采集），或在未启动常驻守护进程时直接以 stdio 模式运行（`smashmem mcp`）。
 
 #### Pi 可选极薄插件：`pi-smashmem`
 

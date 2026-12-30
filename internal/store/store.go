@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -248,6 +250,7 @@ type Memory struct {
 	Labels            []string          `json:"labels"`
 	Origin            string            `json:"origin"`
 	ThreadID          string            `json:"thread_id,omitempty"`
+	Workspace         string            `json:"workspace,omitempty"`
 	Projections       []string          `json:"projections"`
 	ProjectionSources map[string]string `json:"projection_sources,omitempty"`
 	Links             []pgstore.Link    `json:"links,omitempty"`
@@ -266,6 +269,7 @@ type AddMemoryInput struct {
 	Labels       []string       `json:"labels,omitempty"`
 	Origin       string         `json:"origin,omitempty"`
 	ThreadID     string         `json:"thread_id,omitempty"`
+	Workspace    string         `json:"workspace,omitempty"`
 	ProjectionID string         `json:"projection_id,omitempty"`
 	Manifest     []string       `json:"manifest,omitempty"`
 	Links        []pgstore.Link `json:"links,omitempty"`
@@ -333,12 +337,17 @@ func (s *Store) AddMemory(ctx context.Context, in AddMemoryInput) (Memory, error
 	}
 
 	labels := normalizeLabels(in.Labels)
-	_, err = s.db.Exec(ctx, `INSERT INTO sm_memory_meta (scope, doc, revision, eid, title, unit_type, importance, labels, origin, thread_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+	ws := NormalizeWorkspacePath(in.Workspace)
+	if ws == "" {
+		ws = s.inferMemoryWorkspace(ctx, in.ThreadID, manifest)
+	}
+	_, err = s.db.Exec(ctx, `INSERT INTO sm_memory_meta (scope, doc, revision, eid, title, unit_type, importance, labels, origin, thread_id, workspace)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 		ON CONFLICT (scope, doc, revision, eid) DO UPDATE SET
 			title=EXCLUDED.title, unit_type=EXCLUDED.unit_type, importance=EXCLUDED.importance,
-			labels=EXCLUDED.labels, origin=EXCLUDED.origin, thread_id=EXCLUDED.thread_id`,
-		s.scope, doc, rev, eid, title, unitType, importance, labels, origin, in.ThreadID)
+			labels=EXCLUDED.labels, origin=EXCLUDED.origin, thread_id=EXCLUDED.thread_id,
+			workspace=CASE WHEN EXCLUDED.workspace <> '' THEN EXCLUDED.workspace ELSE sm_memory_meta.workspace END`,
+		s.scope, doc, rev, eid, title, unitType, importance, labels, origin, in.ThreadID, ws)
 	if err != nil {
 		return Memory{}, fmt.Errorf("save memory meta: %w", err)
 	}
@@ -368,31 +377,49 @@ func (s *Store) GetMemory(ctx context.Context, doc string, rev int, eid string) 
 	m.Doc, m.Revision, m.EID = doc, rev, eid
 	m.ID = pgstore.Anchor{Doc: doc, Revision: rev, EID: eid}.String()
 	var reason *string
+	var headStatus string
 	err := s.db.QueryRow(ctx, `
 		SELECT e.body, e.status,
 			COALESCE(mm.title, ''), COALESCE(mm.unit_type, 'fact'), COALESCE(mm.importance, 0.6),
 			COALESCE(mm.labels, '{}'), COALESCE(mm.origin, 'manual'), COALESCE(mm.thread_id, ''),
+			COALESCE(
+				NULLIF(mm.workspace, ''),
+				(SELECT t.workspace FROM sm_threads t WHERE t.scope=e.scope AND t.thread_id=mm.thread_id AND t.workspace <> '' LIMIT 1),
+				(SELECT t.workspace FROM pm_entry_manifest em
+				 JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
+				 JOIN sm_threads t ON t.scope=p.scope AND t.source_id=p.source_id
+				 WHERE em.scope=e.scope AND em.doc_id=e.doc_id AND em.revision=e.revision AND em.eid=e.eid AND t.workspace <> ''
+				 LIMIT 1),
+				''
+			),
 			COALESCE(mm.created_at, now()),
-			pm_entry_reason($1, e.doc_id, e.revision, e.eid)
+			pm_entry_reason($1, e.doc_id, e.revision, e.eid),
+			COALESCE((SELECT h.status FROM pm_entries h WHERE h.scope=e.scope AND h.doc_id=e.doc_id AND h.eid=e.eid ORDER BY h.revision DESC LIMIT 1), '')
 		FROM pm_entries e
 		LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
 		WHERE e.scope=$1 AND e.doc_id=$2 AND e.revision=$3 AND e.eid=$4`,
 		s.scope, doc, rev, eid).Scan(
 		&m.Body, &m.Status, &m.Title, &m.UnitType, &m.Importance,
-		&m.Labels, &m.Origin, &m.ThreadID, &m.CreatedAt, &reason)
+		&m.Labels, &m.Origin, &m.ThreadID, &m.Workspace, &m.CreatedAt, &reason, &headStatus)
 	if err != nil {
 		return Memory{}, err
 	}
 	if m.Title == "" {
 		m.Title = firstLine(m.Body, 80)
 	}
-	if reason == nil {
+	var headStatusVal string = headStatus
+	if reason == nil && m.Status != "withdrawn" && headStatusVal != "withdrawn" {
 		m.Visible = true
 	} else {
-		// Fail-closed: redact payload body and body-derived title for withdrawn/drifted sources.
+		// Fail-closed: redact payload body and body-derived title for withdrawn docs or drifted M0 sources.
 		m.Visible = false
-		m.WithheldWhy = *reason
+		if reason != nil {
+			m.WithheldWhy = *reason
+		} else {
+			m.WithheldWhy = "withdrawn"
+		}
 		m.Body = ""
+		m.Workspace = ""
 		m.Title = "[withheld: " + m.Doc + "]"
 	}
 	// Keep the manifest for writes; only visible revisions link to sources.
@@ -402,6 +429,7 @@ func (s *Store) GetMemory(ctx context.Context, doc string, rev int, eid string) 
 	if err != nil {
 		return Memory{}, err
 	}
+	defer prows.Close()
 	for prows.Next() {
 		var pid, source string
 		if err := prows.Scan(&pid, &source); err != nil {
@@ -435,12 +463,96 @@ func (s *Store) GetMemory(ctx context.Context, doc string, rev int, eid string) 
 	return m, nil
 }
 
+// ListMemoriesOptions configures Layer-D memory listing and SearchFTS queries.
+type ListMemoriesOptions struct {
+	Query         string `json:"query,omitempty"`
+	UnitType      string `json:"unit_type,omitempty"`
+	Label         string `json:"label,omitempty"`
+	Workspace     string `json:"workspace,omitempty"`
+	AllWorkspaces bool   `json:"all_workspaces,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+}
+
+// NormalizeWorkspacePath cleans a workspace path, expanding leading ~/ when present.
+func NormalizeWorkspacePath(ws string) string {
+	ws = strings.TrimSpace(ws)
+	if ws == "" {
+		return ""
+	}
+	if ws == "~" {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			ws = h
+		}
+	} else if strings.HasPrefix(ws, "~/") {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			ws = filepath.Join(h, strings.TrimPrefix(ws, "~/"))
+		}
+	}
+	cleaned := filepath.Clean(ws)
+	if cleaned == "." {
+		return ""
+	}
+	return cleaned
+}
+
+// MatchesWorkspace reports whether candidate belongs to the same workspace tree as filter.
+func MatchesWorkspace(candidate, filter string) bool {
+	filt := NormalizeWorkspacePath(filter)
+	if filt == "" {
+		return true
+	}
+	cand := NormalizeWorkspacePath(candidate)
+	if cand == "" {
+		return false
+	}
+	if cand == filt {
+		return true
+	}
+	sep := string(filepath.Separator)
+	return strings.HasPrefix(cand, filt+sep) || strings.HasPrefix(filt, cand+sep)
+}
+
+func (s *Store) inferMemoryWorkspace(ctx context.Context, threadID string, manifest []string) string {
+	var ws string
+	if strings.TrimSpace(threadID) != "" {
+		_ = s.db.QueryRow(ctx, `SELECT workspace FROM sm_threads WHERE scope=$1 AND thread_id=$2 AND workspace <> '' LIMIT 1`,
+			s.scope, strings.TrimSpace(threadID)).Scan(&ws)
+		if ws != "" {
+			return NormalizeWorkspacePath(ws)
+		}
+	}
+	if len(manifest) > 0 {
+		_ = s.db.QueryRow(ctx, `
+			SELECT t.workspace
+			FROM pm_projections p
+			JOIN sm_threads t ON t.scope=p.scope AND t.source_id=p.source_id
+			WHERE p.scope=$1 AND p.projection_id = ANY($2) AND t.workspace <> ''
+			LIMIT 1`, s.scope, manifest).Scan(&ws)
+	}
+	return NormalizeWorkspacePath(ws)
+}
+
 // ListMemories returns Visible_T active head Layer-D memories (optionally filtered by SearchFTS query, unitType, and label).
 func (s *Store) ListMemories(ctx context.Context, query, unitType, label string, limit int) ([]Memory, error) {
+	return s.ListMemoriesWithOpts(ctx, ListMemoriesOptions{
+		Query:    query,
+		UnitType: unitType,
+		Label:    label,
+		Limit:    limit,
+	})
+}
+
+// ListMemoriesWithOpts returns Visible_T active head Layer-D memories with optional workspace isolation.
+func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptions) ([]Memory, error) {
+	limit := opts.Limit
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	if strings.TrimSpace(query) != "" {
+	wsFilter := ""
+	if !opts.AllWorkspaces {
+		wsFilter = NormalizeWorkspacePath(opts.Workspace)
+	}
+	if strings.TrimSpace(opts.Query) != "" {
 		out := make([]Memory, 0, limit)
 		batchSize := max(limit*3, 30)
 		if batchSize > 200 {
@@ -448,7 +560,7 @@ func (s *Store) ListMemories(ctx context.Context, query, unitType, label string,
 		}
 		after := ""
 		for len(out) < limit {
-			page, err := s.pg.SearchFTS(ctx, s.scope, query, batchSize, after, pgstore.FilterBeforeLimit)
+			page, err := s.pg.SearchFTS(ctx, s.scope, opts.Query, batchSize, after, pgstore.FilterBeforeLimit)
 			if err != nil {
 				return nil, err
 			}
@@ -457,10 +569,13 @@ func (s *Store) ListMemories(ctx context.Context, query, unitType, label string,
 				if err != nil || !m.Visible {
 					continue
 				}
-				if unitType != "" && m.UnitType != unitType {
+				if opts.UnitType != "" && m.UnitType != opts.UnitType {
 					continue
 				}
-				if label != "" && !containsString(m.Labels, label) {
+				if opts.Label != "" && !containsString(m.Labels, opts.Label) {
+					continue
+				}
+				if wsFilter != "" && !MatchesWorkspace(m.Workspace, wsFilter) {
 					continue
 				}
 				out = append(out, m)
@@ -476,6 +591,10 @@ func (s *Store) ListMemories(ctx context.Context, query, unitType, label string,
 		return out, nil
 	}
 
+	sqlLimit := limit
+	if wsFilter != "" {
+		sqlLimit = 500
+	}
 	// Enforce Visible_T (pm_entry_reason IS NULL) strictly BEFORE LIMIT so withdrawn/drifted memories never leak into normal reads or LLM prompts.
 	rows, err := s.db.Query(ctx, `
 		SELECT d.doc_id, d.head_revision, e.eid
@@ -487,7 +606,7 @@ func (s *Store) ListMemories(ctx context.Context, query, unitType, label string,
 			AND ($2 = '' OR COALESCE(mm.unit_type, 'fact') = $2)
 			AND ($3 = '' OR $3 = ANY(COALESCE(mm.labels, '{}')))
 		ORDER BY COALESCE(mm.created_at, now()) DESC, d.doc_id DESC
-		LIMIT $4`, s.scope, unitType, label, limit)
+		LIMIT $4`, s.scope, opts.UnitType, opts.Label, sqlLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -500,10 +619,18 @@ func (s *Store) ListMemories(ctx context.Context, query, unitType, label string,
 		}
 		anchors = append(anchors, a)
 	}
-	out := make([]Memory, 0, len(anchors))
+	out := make([]Memory, 0, min(limit, len(anchors)))
 	for _, a := range anchors {
-		if m, err := s.GetMemory(ctx, a.Doc, a.Revision, a.EID); err == nil {
-			out = append(out, m)
+		m, err := s.GetMemory(ctx, a.Doc, a.Revision, a.EID)
+		if err != nil {
+			continue
+		}
+		if wsFilter != "" && !MatchesWorkspace(m.Workspace, wsFilter) {
+			continue
+		}
+		out = append(out, m)
+		if len(out) >= limit {
+			break
 		}
 	}
 	return out, nil
@@ -588,6 +715,7 @@ func (s *Store) LinkMemories(ctx context.Context, srcDoc, kind, dstDoc string) (
 		Labels:     src.Labels,
 		Origin:     src.Origin,
 		ThreadID:   src.ThreadID,
+		Workspace:  src.Workspace,
 		Manifest:   src.Projections,
 		Links:      links,
 	})
@@ -670,20 +798,22 @@ func (s *Store) ParseOrResolveAnchor(ctx context.Context, raw string) (pgstore.A
 
 // Thread represents an imported agent session (M0 source + E hypergraph).
 type Thread struct {
-	ThreadID      string         `json:"thread_id"`
-	SourceKind    string         `json:"source_kind"`
-	SourceID      string         `json:"source_id"`
-	SessionID     string         `json:"session_id"`
-	Title         string         `json:"title"`
-	Workspace     string         `json:"workspace"`
-	SourcePath    string         `json:"source_path"`
-	TurnCount     int            `json:"turn_count"`
-	ArtifactCount int            `json:"artifact_count"`
-	Favorite      bool           `json:"favorite"`
-	StartedAt     time.Time      `json:"started_at"`
-	UpdatedAt     time.Time      `json:"updated_at"`
-	ImportedAt    time.Time      `json:"imported_at"`
-	Metadata      map[string]any `json:"metadata,omitempty"`
+	ThreadID         string         `json:"thread_id"`
+	SourceKind       string         `json:"source_kind"`
+	SourceID         string         `json:"source_id"`
+	SessionID        string         `json:"session_id"`
+	Title            string         `json:"title"`
+	Workspace        string         `json:"workspace"`
+	SourcePath       string         `json:"source_path"`
+	TurnCount        int            `json:"turn_count"`
+	ArtifactCount    int            `json:"artifact_count"`
+	SmashCallCount   int            `json:"smash_call_count,omitempty"`
+	LastSmashOutcome string         `json:"last_smash_outcome,omitempty"`
+	Favorite         bool           `json:"favorite"`
+	StartedAt        time.Time      `json:"started_at"`
+	UpdatedAt        time.Time      `json:"updated_at"`
+	ImportedAt       time.Time      `json:"imported_at"`
+	Metadata         map[string]any `json:"metadata,omitempty"`
 }
 
 // UpsertThread stores or updates thread metadata linked to M0 source_id and E session_id.
@@ -795,6 +925,7 @@ func (s *Store) ThreadPage(ctx context.Context, sourceKind, query string, limit,
 		}
 		out[i].Title = FormatSessionDisplayTitle(out[i].Title, out[i].Workspace, out[i].SourceKind, AgentNameFromMetadata(out[i].Metadata), fb)
 	}
+	s.populateThreadSmashCounts(ctx, out)
 	// An offset beyond the last match has no row carrying the window count.
 	if len(out) == 0 && offset > 0 {
 		err = s.db.QueryRow(ctx, "SELECT count(*)"+filter, s.scope, sourceKind, qLike).Scan(&total)
@@ -874,6 +1005,9 @@ func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgsto
 			return Thread{}, nil, ErrThreadWithheld
 		}
 	}
+	single := []Thread{t}
+	s.populateThreadSmashCounts(ctx, single)
+	t = single[0]
 	return t, arts, nil
 }
 

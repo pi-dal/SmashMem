@@ -2025,9 +2025,10 @@ func (m *Manager) isExcludedWorkspace(ws string) bool {
 	if ws == "" || len(m.excludeWorkspaces) == 0 {
 		return false
 	}
-	low := strings.ToLower(ws)
+	normWS := store.NormalizeWorkspacePath(ws)
 	for _, ex := range m.excludeWorkspaces {
-		if ex != "" && strings.Contains(low, strings.ToLower(ex)) {
+		normEx := store.NormalizeWorkspacePath(ex)
+		if normEx != "" && store.MatchesWorkspace(normWS, normEx) {
 			return true
 		}
 	}

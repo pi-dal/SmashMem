@@ -26,6 +26,8 @@ const (
 // gating over is_meta, branch_state, and ExcludeSourceID.
 type M0SearchRequest struct {
 	Query           string `json:"query,omitempty"`
+	Workspace       string `json:"workspace,omitempty"`
+	AllWorkspaces   bool   `json:"all_workspaces,omitempty"`
 	FromSeq         int64  `json:"from_seq,omitempty"`
 	ToSeq           int64  `json:"to_seq,omitempty"`
 	Limit           int    `json:"limit,omitempty"`
@@ -74,28 +76,96 @@ func (s *Store) SearchM0Paged(ctx context.Context, req M0SearchRequest) (M0Searc
 		ExcludeSourceID: strings.TrimSpace(req.ExcludeSourceID),
 	}
 	query := strings.TrimSpace(req.Query)
+	wsFilter := ""
+	if !req.AllWorkspaces {
+		wsFilter = NormalizeWorkspacePath(req.Workspace)
+	}
+	var allowedSources map[string]bool
+	if wsFilter != "" {
+		allowedSources = map[string]bool{}
+		tRows, err := s.db.Query(ctx, `SELECT source_id, workspace FROM sm_threads WHERE scope=$1 AND workspace <> ''`, s.scope)
+		if err != nil {
+			return M0SearchResult{}, err
+		}
+		for tRows.Next() {
+			var srcID, ws string
+			if err := tRows.Scan(&srcID, &ws); err != nil {
+				tRows.Close()
+				return M0SearchResult{}, err
+			}
+			if MatchesWorkspace(ws, wsFilter) {
+				allowedSources[srcID] = true
+			}
+		}
+		tRows.Close()
+		if err := tRows.Err(); err != nil {
+			return M0SearchResult{}, err
+		}
+	}
 
 	var (
-		page pgstore.ProjectionPage
-		err  error
+		matchedHits []pgstore.ProjectionHit
+		nextCursor  string
 	)
-	if query != "" {
-		page, err = s.pg.SearchProjectionsFTSWithOpts(ctx, s.scope, query, limit, req.Cursor, pgstore.FilterBeforeLimit, opts)
-	} else {
-		page, err = s.pg.ScanProjectionsTimelineWithOpts(ctx, s.scope, req.FromSeq, req.ToSeq, limit, req.Cursor, opts)
-	}
-	if err != nil {
-		return M0SearchResult{}, err
+	if wsFilter == "" {
+		var (
+			page pgstore.ProjectionPage
+			err  error
+		)
+		if query != "" {
+			page, err = s.pg.SearchProjectionsFTSWithOpts(ctx, s.scope, query, limit, req.Cursor, pgstore.FilterBeforeLimit, opts)
+		} else {
+			page, err = s.pg.ScanProjectionsTimelineWithOpts(ctx, s.scope, req.FromSeq, req.ToSeq, limit, req.Cursor, opts)
+		}
+		if err != nil {
+			return M0SearchResult{}, err
+		}
+		matchedHits = page.Hits
+		nextCursor = page.Next
+	} else if len(allowedSources) > 0 {
+		batchSize := max(limit*3, 30)
+		if batchSize > 500 {
+			batchSize = 500
+		}
+		cur := req.Cursor
+		for len(matchedHits) < limit {
+			var (
+				page pgstore.ProjectionPage
+				err  error
+			)
+			if query != "" {
+				page, err = s.pg.SearchProjectionsFTSWithOpts(ctx, s.scope, query, batchSize, cur, pgstore.FilterBeforeLimit, opts)
+			} else {
+				page, err = s.pg.ScanProjectionsTimelineWithOpts(ctx, s.scope, req.FromSeq, req.ToSeq, batchSize, cur, opts)
+			}
+			if err != nil {
+				return M0SearchResult{}, err
+			}
+			for _, h := range page.Hits {
+				if !allowedSources[h.SourceID] {
+					continue
+				}
+				matchedHits = append(matchedHits, h)
+				if len(matchedHits) >= limit {
+					break
+				}
+			}
+			nextCursor = page.Next
+			if page.Next == "" || len(page.Hits) == 0 {
+				break
+			}
+			cur = page.Next
+		}
 	}
 
-	hits := make([]pgstore.ProjectionHit, len(page.Hits))
-	authTurns := make([]int, len(page.Hits))
-	turnBatch := make(map[int]int, len(page.Hits))
-	deliveredVerbatim := make([]int, 0, len(page.Hits))
-	deliveredExcerpt := make([]int, 0, len(page.Hits))
+	hits := make([]pgstore.ProjectionHit, len(matchedHits))
+	authTurns := make([]int, len(matchedHits))
+	turnBatch := make(map[int]int, len(matchedHits))
+	deliveredVerbatim := make([]int, 0, len(matchedHits))
+	deliveredExcerpt := make([]int, 0, len(matchedHits))
 
 	var maxSeq int64
-	for i, h := range page.Hits {
+	for i, h := range matchedHits {
 		if h.Seq > maxSeq {
 			maxSeq = h.Seq
 		}
@@ -111,13 +181,13 @@ func (s *Store) SearchM0Paged(ctx context.Context, req M0SearchRequest) (M0Searc
 		turnBatch[seqInt] = 0
 	}
 
-	queryDigest := SHA256Hex([]byte(fmt.Sprintf("%s\x00%d\x00%d\x00%t\x00%t\x00%s",
-		query, req.FromSeq, req.ToSeq, opts.IncludeMeta, opts.IncludeInactive, opts.ExcludeSourceID)))
+	queryDigest := SHA256Hex([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%t\x00%t\x00%s",
+		query, wsFilter, req.FromSeq, req.ToSeq, opts.IncludeMeta, opts.IncludeInactive, opts.ExcludeSourceID)))
 	snapshotRev := fmt.Sprintf("%s@seq:%d", s.scope, maxSeq)
 
 	// When a continuation cursor is present or we resumed past page 0, the full scope total is not
 	// enumerated in this page response; mark ExactTotalKnown false so receipts stay truthful.
-	exactTotalKnown := req.Cursor == "" && page.Next == ""
+	exactTotalKnown := req.Cursor == "" && nextCursor == ""
 	pageOffset := 0
 	if req.Cursor != "" {
 		pageOffset = 1
@@ -135,14 +205,14 @@ func (s *Store) SearchM0Paged(ctx context.Context, req M0SearchRequest) (M0Searc
 		PageLimit:              limit,
 		ExactTotalKnown:        exactTotalKnown,
 	})
-	if page.Next != "" {
-		receipt.NextCursor = page.Next
+	if nextCursor != "" {
+		receipt.NextCursor = nextCursor
 		receipt.Completeness = "paginated"
 	}
 
 	return M0SearchResult{
 		Hits:           hits,
-		NextCursor:     page.Next,
+		NextCursor:     nextCursor,
 		DisclosureMode: mode,
 		Receipt:        receipt,
 	}, nil

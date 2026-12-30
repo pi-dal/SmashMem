@@ -168,6 +168,7 @@ type MemoryMetaRow struct {
 	Origin     string    `json:"origin"`
 	Favorite   bool      `json:"favorite"`
 	ThreadID   string    `json:"thread_id"`
+	Workspace  string    `json:"workspace,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 
@@ -538,10 +539,10 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	}
 
 	// Companion sm_*
-	if rows, err := db.Query(ctx, `SELECT doc, revision, eid, title, unit_type, importance, labels, origin, favorite, thread_id, created_at FROM sm_memory_meta WHERE scope=$1`, scope); err == nil {
+	if rows, err := db.Query(ctx, `SELECT doc, revision, eid, title, unit_type, importance, labels, origin, favorite, thread_id, COALESCE(workspace, ''), created_at FROM sm_memory_meta WHERE scope=$1`, scope); err == nil {
 		for rows.Next() {
 			var r MemoryMetaRow
-			if rows.Scan(&r.Doc, &r.Revision, &r.EID, &r.Title, &r.UnitType, &r.Importance, &r.Labels, &r.Origin, &r.Favorite, &r.ThreadID, &r.CreatedAt) == nil {
+			if rows.Scan(&r.Doc, &r.Revision, &r.EID, &r.Title, &r.UnitType, &r.Importance, &r.Labels, &r.Origin, &r.Favorite, &r.ThreadID, &r.Workspace, &r.CreatedAt) == nil {
 				b.MemoryMeta = append(b.MemoryMeta, r)
 			}
 		}
@@ -773,10 +774,10 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		if lbls == nil {
 			lbls = []string{}
 		}
-		_, _ = tx.Exec(ctx, `INSERT INTO sm_memory_meta (scope, doc, revision, eid, title, unit_type, importance, labels, origin, favorite, thread_id, created_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		_, _ = tx.Exec(ctx, `INSERT INTO sm_memory_meta (scope, doc, revision, eid, title, unit_type, importance, labels, origin, favorite, thread_id, workspace, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 			ON CONFLICT (scope, doc, revision, eid) DO NOTHING`,
-			scope, r.Doc, r.Revision, r.EID, r.Title, r.UnitType, r.Importance, lbls, r.Origin, r.Favorite, r.ThreadID, r.CreatedAt)
+			scope, r.Doc, r.Revision, r.EID, r.Title, r.UnitType, r.Importance, lbls, r.Origin, r.Favorite, r.ThreadID, r.Workspace, r.CreatedAt)
 	}
 	for _, r := range b.Threads {
 		meta := r.Metadata

@@ -74,7 +74,7 @@ Output:
 }
 ```
 
-You can also merge directly into an MCP config file (`smashmem agent install --mcp-file <path>`), register across all Magpie-managed agents (`smashmem agent install --magpie`), or run stdio MCP without a running daemon (`smashmem mcp`).
+You can also merge directly into an MCP config file (`smashmem agent install --mcp-file <path>`), install the native Magpie plugin [`integrations/smashmem`](integrations/smashmem) (`magpie plugin add ./integrations/smashmem` or `smashmem agent install --magpie` for Magpie MCP Hub tools, the `Plugins › SmashMem` live memory-flow stage & settings page, and opt-in gateway recall/capture), or run stdio MCP without a running daemon (`smashmem mcp`).
 
 #### Optional Thin Pi Extension: `pi-smashmem`
 

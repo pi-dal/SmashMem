@@ -46,11 +46,14 @@ CREATE TABLE IF NOT EXISTS sm_memory_meta (
     origin      TEXT NOT NULL DEFAULT 'manual', -- manual | mcp | cli | llm_distill
     favorite    BOOLEAN NOT NULL DEFAULT FALSE,
     thread_id   TEXT NOT NULL DEFAULT '',
+    workspace   TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (scope, doc, revision, eid)
 );
+ALTER TABLE sm_memory_meta ADD COLUMN IF NOT EXISTS workspace TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS sm_memory_meta_labels_idx ON sm_memory_meta USING GIN (labels);
 CREATE INDEX IF NOT EXISTS sm_memory_meta_unit_type_idx ON sm_memory_meta (scope, unit_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS sm_memory_meta_workspace_idx ON sm_memory_meta (scope, workspace);
 
 -- Extension Point 1: Custom Edge Vocabulary beyond SMASH's 5 core link kinds.
 CREATE TABLE IF NOT EXISTS sm_ext_edge_types (
@@ -193,3 +196,25 @@ CREATE TABLE IF NOT EXISTS sm_api_audit (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS sm_api_audit_idx ON sm_api_audit (created_at DESC);
+
+-- Structured Agent Memory Hit Telemetry (for Magpie Dynamic Kanban & Desktop Live Trace Indicator).
+CREATE TABLE IF NOT EXISTS sm_agent_hits (
+    id            BIGSERIAL PRIMARY KEY,
+    scope         TEXT NOT NULL,
+    agent         TEXT NOT NULL DEFAULT 'mcp',
+    transport     TEXT NOT NULL DEFAULT 'mcp',
+    action        TEXT NOT NULL,
+    lane          TEXT NOT NULL DEFAULT 'verified',
+    outcome       TEXT NOT NULL DEFAULT 'hit',
+    workspace     TEXT NOT NULL DEFAULT '',
+    session_id    TEXT NOT NULL DEFAULT '',
+    thread_id     TEXT NOT NULL DEFAULT '',
+    query         TEXT NOT NULL DEFAULT '',
+    matched_docs  TEXT[] NOT NULL DEFAULT '{}',
+    withheld_docs TEXT[] NOT NULL DEFAULT '{}',
+    payload_bytes INT NOT NULL DEFAULT 0,
+    duration_ms   DOUBLE PRECISION NOT NULL DEFAULT 0,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sm_agent_hits_scope_idx ON sm_agent_hits (scope, id DESC);
+CREATE INDEX IF NOT EXISTS sm_agent_hits_thread_idx ON sm_agent_hits (scope, thread_id, id DESC);

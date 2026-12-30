@@ -797,12 +797,13 @@ func (s *Store) CompactSupplements(ctx context.Context, in CompactSupplementsInp
 		}, nil
 	}
 
-	_, err = s.db.Exec(ctx, `INSERT INTO sm_memory_meta (scope, doc, revision, eid, title, unit_type, importance, labels, origin, thread_id)
-		VALUES ($1,$2,$3,'e1',$4,$5,$6,$7,'supplement_compaction',$8)
+	_, err = s.db.Exec(ctx, `INSERT INTO sm_memory_meta (scope, doc, revision, eid, title, unit_type, importance, labels, origin, thread_id, workspace)
+		VALUES ($1,$2,$3,'e1',$4,$5,$6,$7,'supplement_compaction',$8,$9)
 		ON CONFLICT (scope, doc, revision, eid) DO UPDATE SET
 			title=EXCLUDED.title, unit_type=EXCLUDED.unit_type, importance=EXCLUDED.importance,
-			labels=EXCLUDED.labels, origin=EXCLUDED.origin`,
-		s.scope, compactedDoc, pgRes.Revision, compactedTitle, rootMem.UnitType, rootMem.Importance, normalizeLabels(unionLabels), rootMem.ThreadID)
+			labels=EXCLUDED.labels, origin=EXCLUDED.origin,
+			workspace=CASE WHEN EXCLUDED.workspace <> '' THEN EXCLUDED.workspace ELSE sm_memory_meta.workspace END`,
+		s.scope, compactedDoc, pgRes.Revision, compactedTitle, rootMem.UnitType, rootMem.Importance, normalizeLabels(unionLabels), rootMem.ThreadID, rootMem.Workspace)
 	if err != nil {
 		return CompactSupplementsResult{}, err
 	}

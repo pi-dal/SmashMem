@@ -1,0 +1,75 @@
+{
+  "name": "tools-smashmem",
+  "version": "0.1.0",
+  "description": "SmashMem three-layer graph memory (M0/E/D) for Magpie: 4 closure-verified tools, opt-in workspace-scoped gateway recall, and non-duplicate session capture.",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "service.mjs",
+    "smashmem.hooks.mjs",
+    "lib",
+    "page",
+    "ui",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-tools",
+    "magpie-gateway",
+    "magpie-page",
+    "smashmem",
+    "memory",
+    "mcp"
+  ],
+  "license": "MIT",
+  "engines": {
+    "magpie": ">=0.1.2210",
+    "bun": ">=1.4.0"
+  },
+  "scripts": {
+    "test": "node --test ./*.test.mjs"
+  },
+  "magpie": {
+    "name": "SmashMem",
+    "icon": "page/icon.png",
+    "summary": {
+      "en": "Three-layer graph memory (M0/E/D) for Magpie: 4 closure-verified tools (pull-only by default), opt-in workspace-scoped gateway recall, and non-duplicate session capture.",
+      "zh": "接入 Magpie 的三层图记忆（M0/E/D）：默认仅按需暴露 4 个闭合校验精简工具，可选项目级网关召回与去重会话采集。"
+    },
+    "hooks": "./smashmem.hooks.mjs",
+    "options": {
+      "serverUrl": "http://127.0.0.1:14343",
+      "recall": false,
+      "maxMemories": 4,
+      "maxBytes": 2400,
+      "gatewayTimeoutMs": 2500,
+      "requestTimeoutMs": 900,
+      "recallBackoffMs": 30000,
+      "capture": false,
+      "captureTools": true,
+      "skipWatchedAgents": true,
+      "skipAgents": [],
+      "skipKeys": [],
+      "recallRemote": false,
+      "captureRemote": false,
+      "pagePort": 3519
+    },
+    "page": {
+      "title": "SmashMem",
+      "titles": {
+        "zh": "SmashMem",
+        "zh-TW": "SmashMem",
+        "ja": "SmashMem",
+        "de": "SmashMem"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.png",
+      "service": {
+        "port": 3519,
+        "option": "pagePort"
+      }
+    }
+  }
+}

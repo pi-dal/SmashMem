@@ -16,6 +16,8 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"GET", "/docs", "system", "Interactive local API Explorer (zero CDN)"},
 		{"GET", "/api/v1/stats", "system", "Detailed counts across M0, E, D, overlays, threads, and proposals"},
 		{"GET", "/api/v1/audit/requests", "system", "Recent HTTP and MCP request log ring"},
+		{"GET", "/api/v1/activity/hits", "system", "Live Agent Hit Kanban feed and 7/30-day summary across Cl_T hits, M0/E traces, passthroughs, and writes"},
+		{"POST", "/api/v1/activity/hits", "system", "Record a gateway or external agent memory hit/passthrough telemetry event"},
 		{"GET", "/api/v1/config", "system", "View sanitized SmashMem runtime configuration"},
 		{"PUT", "/api/v1/config", "system", "Save full SmashMem configuration to ~/.smashmem/config.json"},
 		{"PUT", "/api/v1/config/llm", "system", "Update Hybrid LLM OpenAI-compatible provider settings"},
@@ -35,7 +37,8 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"POST", "/api/v1/memories/{doc}/compact-supplements", "memories", "Compact an oversized active supplements chain into an O(1) frontier entry preserving union M0 provenance"},
 		{"DELETE", "/api/v1/memories/{doc}", "memories", "Withdraw a Layer-D memory (append-only)"},
 
-		{"GET", "/api/v1/threads", "threads", "List agent sessions by source (pi, codex, claude, agy, atif) and q with limit, offset and filtered total"},
+		{"GET", "/api/v1/threads", "threads", "List agent sessions by source (pi, codex, claude, agy, atif, magpie) and q with limit, offset and filtered total"},
+		{"POST", "/api/v1/threads/capture", "threads", "Idempotently ingest a completed gateway conversation into M0 projections and Layer-E hypergraph"},
 		{"GET", "/api/v1/threads/{id}", "threads", "Inspect thread metadata and ordered Layer-E execution hypergraph artifacts"},
 		{"GET", "/api/v1/threads/{id}/contrasts", "threads", "Extract $0 deterministic Vis(m) contrasts from rewound/inactive session branches"},
 		{"POST", "/api/v1/m0/search", "threads", "Pre-LIMIT gated cursor-paged M0 FTS or timeline scan with excerpt vs verbatim disclosure receipt"},
@@ -73,7 +76,8 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"POST", "/api/v1/llm/magpie/connect", "llm", "One-click connect Hybrid LLM to local Magpie gateway and save ~/.smashmem/config.json"},
 		{"POST", "/api/v1/llm/test", "llm", "Verify live connectivity and latency to the configured LLM endpoint"},
 
-		{"POST", "/mcp", "mcp", "Streamable HTTP MCP JSON-RPC 2.0 endpoint"},
+		{"POST", "/mcp", "mcp", "Streamable HTTP MCP JSON-RPC 2.0 endpoint (4-tool Lite agent profile)"},
+		{"POST", "/mcp/full", "mcp", "Streamable HTTP MCP JSON-RPC 2.0 endpoint (Full debug catalog)"},
 	}
 }
 
@@ -107,7 +111,7 @@ func OpenAPISpec(baseURL string) map[string]any {
 }
 
 func enrichOpenAPIOperation(method, path string, op map[string]any) {
-	sourceEnum := []string{"pi", "codex", "claude", "agy", "atif"}
+	sourceEnum := []string{"pi", "codex", "claude", "agy", "atif", "magpie"}
 	importSourceEnum := []string{"all", "pi", "codex", "claude", "agy", "atif"}
 	jsonBody := func(props map[string]any, req ...string) map[string]any {
 		schema := map[string]any{"type": "object", "properties": props}
@@ -149,18 +153,51 @@ func enrichOpenAPIOperation(method, path string, op map[string]any) {
 		responses["404"] = map[string]any{"description": "Thread not found"}
 	case "POST /api/v1/m0/search":
 		op["requestBody"] = jsonBody(map[string]any{
-			"query":            map[string]any{"type": "string"},
-			"from_seq":         map[string]any{"type": "integer"},
-			"to_seq":           map[string]any{"type": "integer"},
-			"limit":            map[string]any{"type": "integer"},
-			"cursor":           map[string]any{"type": "string"},
-			"include_meta":     map[string]any{"type": "boolean"},
-			"include_inactive": map[string]any{"type": "boolean"},
+			"query":             map[string]any{"type": "string"},
+			"workspace":         map[string]any{"type": "string"},
+			"all_workspaces":    map[string]any{"type": "boolean"},
+			"from_seq":          map[string]any{"type": "integer"},
+			"to_seq":            map[string]any{"type": "integer"},
+			"limit":             map[string]any{"type": "integer"},
+			"cursor":            map[string]any{"type": "string"},
+			"include_meta":      map[string]any{"type": "boolean"},
+			"include_inactive":  map[string]any{"type": "boolean"},
 			"exclude_source_id": map[string]any{"type": "string"},
-			"disclosure_mode":  map[string]any{"type": "string", "enum": []string{"excerpt", "verbatim"}},
-			"excerpt_bytes":    map[string]any{"type": "integer"},
+			"disclosure_mode":   map[string]any{"type": "string", "enum": []string{"excerpt", "verbatim"}},
+			"excerpt_bytes":     map[string]any{"type": "integer"},
 		})
 		responses["400"] = map[string]any{"description": "Invalid cursor or search parameters"}
+	case "POST /api/v1/threads/capture":
+		op["requestBody"] = jsonBody(map[string]any{
+			"thread_id":   map[string]any{"type": "string"},
+			"source_kind": map[string]any{"type": "string"},
+			"title":       map[string]any{"type": "string"},
+			"workspace":   map[string]any{"type": "string"},
+			"messages":    map[string]any{"type": "array"},
+		}, "thread_id", "messages")
+	case "GET /api/v1/activity/hits":
+		op["parameters"] = []map[string]any{
+			{"name": "days", "in": "query", "schema": map[string]any{"type": "integer"}},
+			{"name": "limit", "in": "query", "schema": map[string]any{"type": "integer"}},
+			{"name": "agent", "in": "query", "schema": map[string]any{"type": "string"}},
+			{"name": "workspace", "in": "query", "schema": map[string]any{"type": "string"}},
+			{"name": "lane", "in": "query", "schema": map[string]any{"type": "string"}},
+			{"name": "thread_id", "in": "query", "schema": map[string]any{"type": "string"}},
+			{"name": "q", "in": "query", "schema": map[string]any{"type": "string"}},
+		}
+	case "POST /api/v1/activity/hits":
+		op["requestBody"] = jsonBody(map[string]any{
+			"agent":         map[string]any{"type": "string"},
+			"transport":     map[string]any{"type": "string"},
+			"action":        map[string]any{"type": "string"},
+			"outcome":       map[string]any{"type": "string"},
+			"workspace":     map[string]any{"type": "string"},
+			"query":         map[string]any{"type": "string"},
+			"matched_docs":  map[string]any{"type": "array"},
+			"withheld_docs": map[string]any{"type": "array"},
+			"payload_bytes": map[string]any{"type": "integer"},
+			"duration_ms":   map[string]any{"type": "number"},
+		})
 	case "POST /api/v1/graph/closure-sql":
 		op["requestBody"] = jsonBody(map[string]any{
 			"sql": map[string]any{"type": "string", "description": "Read-only SELECT query over v_active_d and v_visible_m0"},

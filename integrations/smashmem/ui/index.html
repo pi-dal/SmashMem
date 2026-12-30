@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SmashMem</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="workbench">
+    <header class="page-head">
+      <div class="brand-row">
+        <img class="brand-mark" src="icon.png" width="30" height="30" alt="SmashMem">
+        <div class="brand-copy">
+          <div class="title-line">
+            <h1 id="t-title">SmashMem</h1>
+            <span id="daemon-pill" class="daemon-pill">Connecting…</span>
+          </div>
+          <p id="t-subtitle" class="lede">Three-layer graph memory (M0 / E / D) behind Magpie. Live pull-tool &amp; closure recall flow.</p>
+        </div>
+      </div>
+
+      <div class="segs" role="tablist" aria-label="View">
+        <button id="tab-activity" type="button" role="tab" aria-selected="true" class="seg-btn">Memory Flow</button>
+        <button id="tab-settings" type="button" role="tab" aria-selected="false" class="seg-btn">Settings</button>
+      </div>
+    </header>
+
+    <section id="view-activity" class="activity-stack" aria-labelledby="h-summary">
+      <div id="offline-banner" class="offline-banner" hidden>
+        <div class="offline-copy">
+          <strong id="t-offline-title">SmashMem daemon unreachable</strong>
+          <span id="t-offline-desc">Start SmashMem Desktop or run smashmem serve on http://127.0.0.1:14343, or update the address in Settings.</span>
+        </div>
+        <button id="btn-go-settings" type="button" class="btn-secondary">Open Settings</button>
+      </div>
+
+      <section class="msk-card" aria-labelledby="h-summary">
+        <div class="msk-head">
+          <div class="msk-title">
+            <h2 id="h-summary">Agent memory flow</h2>
+            <p id="p-summary" class="hint">Live requests streaming from coding agents through the workspace-isolated SmashMem gate into verified Layer-D closures, M0/E provenance, or zero-token passthroughs.</p>
+          </div>
+          <div class="segs" role="group" aria-label="Time window">
+            <button id="win-7" type="button" aria-pressed="true" class="seg-btn">7 days</button>
+            <button id="win-30" type="button" aria-pressed="false" class="seg-btn">30 days</button>
+          </div>
+        </div>
+
+        <div class="msk-band">
+          <div class="msk-nums">
+            <div class="msk-count-row">
+              <span id="m-positive" class="msk-num">0</span>
+              <span id="l-positive-unit" class="msk-unit">verified hits &amp; traces</span>
+            </div>
+            <div id="stat-inline" class="msk-stats"></div>
+            <div id="days-strip" class="msk-days" role="img" aria-label="Daily activity"></div>
+          </div>
+
+          <div class="msk-fl">
+            <div id="flow-stage" class="mo-flow">
+              <div id="flow-agents" class="mo-col agent" role="group" aria-label="Agents"></div>
+              <div id="flow-mid" class="mo-mid" aria-hidden="true">
+                <svg id="flow-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+                <div class="msk-hub" title="SmashMem Gate (D · E · M0)">
+                  <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 17 C6.2 16.1 9.6 16.8 12 19 C14.4 16.8 17.8 16.1 21 17"></path>
+                    <path d="M12.2 18 C13.9 14.3 16.7 11.4 20.1 10"></path>
+                    <path d="M12.1 17.8 C13.0 13.0 15.0 8.6 17.8 6.1"></path>
+                    <path d="M11.7 18 C9.9 14.4 7.5 11.8 4.4 10.4 C5.4 7.0 7.9 4.7 11.1 3.8 C11.9 6.8 11.9 11.5 11.7 18 Z" fill="currentColor" stroke="none"></path>
+                  </svg>
+                </div>
+              </div>
+              <div id="flow-stages" class="mo-col provider" role="group" aria-label="Memory outcomes"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="flow-checked" class="msk-checked"></div>
+      </section>
+
+      <section class="msk-list" aria-label="Agent memory calls">
+        <div class="msk-bar">
+          <div class="segs" role="group" aria-label="Layout">
+            <button id="mode-stream" type="button" aria-pressed="true" class="seg-btn">By call</button>
+            <button id="mode-stages" type="button" aria-pressed="false" class="seg-btn">Stage pipeline</button>
+          </div>
+          <span class="msk-live" id="live-badge">
+            <i class="msk-live-dot" aria-hidden="true"></i>
+            <span id="t-live">Live</span>
+          </span>
+          <span class="grow"></span>
+          <input id="f-search" type="search" class="search-input" autocomplete="off" spellcheck="false" placeholder="Filter by memory ID, query, or workspace">
+          <button id="btn-refresh" type="button" class="btn-secondary">Refresh</button>
+        </div>
+
+        <div id="facets-bar" class="msk-facets" role="group" aria-label="Outcome filters"></div>
+
+        <div id="call-groups" class="msk-groups"></div>
+        <div id="stage-pipeline" class="stage-pipeline" hidden></div>
+      </section>
+    </section>
+
+    <form id="settings-form" class="settings-stack" hidden novalidate>
+      <section class="panel" aria-labelledby="h-connection">
+        <div class="panel-head">
+          <h2 id="h-connection">Local service connection</h2>
+          <p id="p-connection" class="hint">Points to your running SmashMem Desktop or <code>smashmem serve</code> daemon. Tools register in Magpie’s MCP Hub as <code>smashmem_recall</code>, <code>smashmem_raw</code>, <code>smashmem_trace</code>, and <code>smashmem_remember</code>.</p>
+        </div>
+
+        <div class="field-grid">
+          <div class="field">
+            <label for="f-server-url" id="l-server-url">Server URL</label>
+            <input id="f-server-url" name="serverUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:14343">
+          </div>
+          <div class="field">
+            <label for="f-auth" id="l-auth">Authorization token (optional)</label>
+            <input id="f-auth" name="authorization" type="password" autocomplete="off" spellcheck="false" placeholder="Leave empty for local loopback">
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="h-recall">
+        <div class="toggle-head">
+          <div>
+            <h2 id="h-recall">Gateway request recall</h2>
+            <p id="p-recall" class="hint">Off by default so routine turns receive zero extra tokens. When enabled, queries only verified <code>Cl_T</code> closures scoped to the request’s <code>cwd</code> workspace and leaves unmatched turns untouched.</p>
+          </div>
+          <label class="switch" aria-labelledby="h-recall">
+            <input id="f-recall" name="recall" type="checkbox">
+            <span class="track"></span>
+          </label>
+        </div>
+
+        <div id="recall-controls" class="field-grid three-col">
+          <div class="field">
+            <label for="f-max-memories" id="l-max-memories">Max memories</label>
+            <input id="f-max-memories" name="maxMemories" type="number" min="1" max="15" step="1" class="num">
+          </div>
+          <div class="field">
+            <label for="f-max-bytes" id="l-max-bytes">Byte ceiling</label>
+            <input id="f-max-bytes" name="maxBytes" type="number" min="400" max="16384" step="100" class="num">
+          </div>
+          <div class="field">
+            <label for="f-timeout" id="l-timeout">Lookup deadline (ms)</label>
+            <input id="f-timeout" name="requestTimeoutMs" type="number" min="100" max="15000" step="50" class="num">
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="h-capture">
+        <div class="toggle-head">
+          <div>
+            <h2 id="h-capture">Non-duplicate session capture</h2>
+            <p id="p-capture" class="hint">Exports settled replies from unmonitored Magpie clients into SmashMem M0 + E. Prompts matching API keys or credentials are skipped whole.</p>
+          </div>
+          <label class="switch" aria-labelledby="h-capture">
+            <input id="f-capture" name="capture" type="checkbox">
+            <span class="track"></span>
+          </label>
+        </div>
+
+        <div id="capture-controls" class="sub-stack">
+          <label class="check-row">
+            <input id="f-skip-watched" name="skipWatchedAgents" type="checkbox">
+            <span id="l-skip-watched">Skip Claude Code, Codex, Pi, and Antigravity (already watched losslessly on disk by SmashMem)</span>
+          </label>
+          <label class="check-row">
+            <input id="f-capture-tools" name="captureTools" type="checkbox">
+            <span id="l-capture-tools">Include tool calls and tool outputs in captured Layer-E hyperedges</span>
+          </label>
+          <div class="field">
+            <label for="f-skip-agents" id="l-skip-agents">Excluded agents (comma-separated)</label>
+            <input id="f-skip-agents" name="skipAgents" type="text" autocomplete="off" spellcheck="false" placeholder="translator, commit-helper">
+          </div>
+        </div>
+      </section>
+
+      <footer class="action-bar">
+        <div class="action-group">
+          <button id="btn-save" type="submit" class="btn-primary">Save settings</button>
+          <button id="btn-reset" type="button" class="btn-secondary">Reset defaults</button>
+        </div>
+        <p id="status-msg" class="status-msg" role="status" aria-live="polite"></p>
+      </footer>
+    </form>
+  </main>
+  <div id="day-tip" class="msk-ctip" hidden></div>
+</body>
+</html>

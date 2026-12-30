@@ -93,6 +93,13 @@ func (a *application) threadRow(c *ui.Context, p deskColors, t store.Thread) {
 					components.Icon(c, lucide.MessageCircle()).Size(13, 13).TextColor(p.Tertiary)
 					ui.Text(c, strconv.Itoa(t.TurnCount)).FontSize(12).TextColor(p.Tertiary)
 				})
+				if t.SmashCallCount > 0 {
+					tagKind := "ok"
+					if t.LastSmashOutcome == "withheld" || t.LastSmashOutcome == "blocked" {
+						tagKind = "warn"
+					}
+					softTag(c, p, tagKind, smashCallLabel(t.SmashCallCount))
+				}
 			})
 			preview, _ := t.Metadata["summary"].(string)
 			if strings.TrimSpace(preview) == "" {

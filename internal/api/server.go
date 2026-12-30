@@ -57,7 +57,7 @@ func (s *Server) SetSyncer(svc *syncer.Service) {
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-SmashMem-Agent, X-SmashMem-Transport, X-SmashMem-Session, X-SmashMem-Thread, X-SmashMem-Profile")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -66,8 +66,8 @@ func (s *Server) Handler() http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: 200}
 		s.mux.ServeHTTP(rec, r)
-		// Avoid self-auditing the audit polling endpoint itself.
-		if r.URL.Path != "/api/v1/audit/requests" && r.URL.Path != "/health" {
+		// Avoid self-auditing the audit/activity polling endpoints themselves.
+		if r.URL.Path != "/api/v1/audit/requests" && r.URL.Path != "/api/v1/activity/hits" && r.URL.Path != "/health" {
 			s.store.RecordAudit(context.Background(), store.APIAuditEntry{
 				Transport:  "http",
 				Method:     r.Method,
@@ -122,6 +122,8 @@ func (s *Server) routes() {
 		}
 		writeJSON(w, 200, map[string]any{"requests": items})
 	})
+	s.mux.HandleFunc("GET /api/v1/activity/hits", s.handleListAgentHits)
+	s.mux.HandleFunc("POST /api/v1/activity/hits", s.handleRecordAgentHit)
 	s.mux.HandleFunc("GET /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
 		safe := s.cfg
 		if safe.LLM.APIKey != "" {
@@ -155,6 +157,7 @@ func (s *Server) routes() {
 
 	// Threads & Session Importers (M0 + E)
 	s.mux.HandleFunc("GET /api/v1/threads", s.handleListThreads)
+	s.mux.HandleFunc("POST /api/v1/threads/capture", s.handleCaptureThread)
 	s.mux.HandleFunc("GET /api/v1/threads/{id}", s.handleGetThread)
 	s.mux.HandleFunc("GET /api/v1/threads/{id}/contrasts", s.handleThreadContrasts)
 	s.mux.HandleFunc("POST /api/v1/m0/search", s.handleSearchM0Paged)
@@ -228,8 +231,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/llm/magpie/connect", s.handleMagpieConnect)
 	s.mux.HandleFunc("POST /api/v1/llm/test", s.handleLLMTest)
 
-	// Streamable HTTP MCP
+	// Streamable HTTP MCP (Lite 4-tool default at /mcp; Full debug catalog at /mcp/full)
 	s.mux.HandleFunc("POST /mcp", s.mcp.HandleHTTP)
+	s.mux.HandleFunc("POST /mcp/full", s.mcp.HandleHTTP)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -244,9 +248,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"version":          "0.1.0",
 		"api_url":          s.cfg.APIBaseURL(),
 		"docs_url":         s.cfg.APIBaseURL() + "/docs",
-		"openapi_url":      s.cfg.APIBaseURL() + "/openapi.json",
-		"mcp_http_url":     s.cfg.APIBaseURL() + "/mcp",
-		"postgres_version": s.pgVersion,
+		"openapi_url":       s.cfg.APIBaseURL() + "/openapi.json",
+		"mcp_http_url":      s.cfg.APIBaseURL() + "/mcp",
+		"mcp_full_http_url": s.cfg.APIBaseURL() + "/mcp/full",
+		"postgres_version":  s.pgVersion,
 		"watching":         s.importers.IsWatching(),
 		"llm":              s.llm.Status(),
 		"sync":             s.syncer.Status(),
@@ -401,7 +406,15 @@ func (s *Server) handleSyncImportBundle(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	mems, err := s.store.ListMemories(r.Context(), q.Get("q"), q.Get("unit_type"), q.Get("label"), queryInt(r, "limit", 50))
+	allWS := strings.EqualFold(q.Get("all_workspaces"), "true") || q.Get("all_workspaces") == "1"
+	mems, err := s.store.ListMemoriesWithOpts(r.Context(), store.ListMemoriesOptions{
+		Query:         q.Get("q"),
+		UnitType:      q.Get("unit_type"),
+		Label:         q.Get("label"),
+		Workspace:     q.Get("workspace"),
+		AllWorkspaces: allWS,
+		Limit:         queryInt(r, "limit", 50),
+	})
 	if err != nil {
 		writeErr(w, 500, err)
 		return
@@ -527,6 +540,47 @@ func (s *Server) handleListThreads(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"threads": items, "total": total, "offset": offset})
 }
 
+func (s *Server) handleCaptureThread(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	var req importers.CaptureRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	res, err := s.importers.CaptureConversation(r.Context(), req)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if res.Imported && !res.Skipped {
+		agent := strings.TrimSpace(r.Header.Get("X-SmashMem-Agent"))
+		if agent == "" {
+			if a, ok := req.Metadata["agent"].(string); ok && a != "" {
+				agent = a
+			} else {
+				agent = req.SourceKind
+			}
+		}
+		payloadBytes := res.ByteSize
+		if payloadBytes <= 0 {
+			payloadBytes = res.Turns * 160
+		}
+		_, _ = s.store.RecordAgentHit(r.Context(), store.AgentHitInput{
+			Agent:        agent,
+			Transport:    "gateway",
+			Action:       "capture",
+			Outcome:      "captured",
+			Workspace:    req.Workspace,
+			ThreadID:     res.ThreadID,
+			Query:        req.Title,
+			MatchedDocs:  []string{res.ThreadID},
+			PayloadBytes: payloadBytes,
+			DurationMs:   float64(time.Since(start).Microseconds()) / 1000.0,
+		})
+	}
+	writeJSON(w, 200, res)
+}
+
 func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	t, arts, steps, err := s.store.ThreadDetail(r.Context(), id)
@@ -534,7 +588,49 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"thread": t, "artifacts": arts, "steps": steps})
+	hits, _ := s.store.ListThreadAgentHits(r.Context(), t, 40)
+	if len(hits) > t.SmashCallCount {
+		t.SmashCallCount = len(hits)
+		if t.LastSmashOutcome == "" {
+			t.LastSmashOutcome = hits[0].Outcome
+		}
+	}
+	writeJSON(w, 200, map[string]any{"thread": t, "artifacts": arts, "steps": steps, "smash_hits": hits})
+}
+
+func (s *Server) handleListAgentHits(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	feed, err := s.store.ListAgentHits(r.Context(), store.AgentHitQuery{
+		Days:      queryInt(r, "days", 7),
+		Limit:     queryInt(r, "limit", 60),
+		Agent:     q.Get("agent"),
+		Workspace: q.Get("workspace"),
+		Lane:      q.Get("lane"),
+		ThreadID:  q.Get("thread_id"),
+		Query:     q.Get("q"),
+	})
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, feed)
+}
+
+func (s *Server) handleRecordAgentHit(w http.ResponseWriter, r *http.Request) {
+	var in store.AgentHitInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if in.Agent == "" {
+		in.Agent = r.Header.Get("X-SmashMem-Agent")
+	}
+	hit, err := s.store.RecordAgentHit(r.Context(), in)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, hit)
 }
 
 func (s *Server) handleThreadContrasts(w http.ResponseWriter, r *http.Request) {
