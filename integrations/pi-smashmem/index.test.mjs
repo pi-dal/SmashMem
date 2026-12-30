@@ -14,8 +14,8 @@ function startMockServer(handler) {
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const body = raw ? JSON.parse(raw) : null;
-    requests.push({ method: req.method, url: req.url, body });
-    const out = await handler(req.url, body);
+    requests.push({ method: req.method, url: req.url, headers: req.headers, body });
+    const out = await handler(req.url, body, req.headers);
     res.statusCode = out.status ?? 200;
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify(out.body ?? {}));
@@ -100,7 +100,10 @@ test("post-compaction pins verified Layer-D constraints once and syncs pi import
     // Wait briefly for fire-and-forget import to complete.
     await new Promise((r) => setTimeout(r, 30));
     assert.ok(srv.requests.some((r) => r.url === "/api/v1/import" && r.body?.source === "pi"));
-    assert.equal(srv.requests.filter((r) => r.url === "/mcp").length, 1);
+    const mcpReqs = srv.requests.filter((r) => r.url === "/mcp");
+    assert.equal(mcpReqs.length, 1);
+    assert.equal(mcpReqs[0].headers["x-smashmem-agent"], "pi");
+    assert.equal(mcpReqs[0].headers["x-smashmem-transport"], "pi-ext");
   } finally {
     await srv.close();
   }

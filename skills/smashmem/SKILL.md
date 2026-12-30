@@ -13,7 +13,9 @@ SmashMem captures and distills local coding-agent sessions (`pi`, `codex`, `clau
 2. **Isolate by `workspace`**: Always pass the current project root as `workspace` (e.g. `"/abs/path/to/repo"`) to prevent cross-project noise. Set `all_workspaces: true` only when searching across repositories.
 3. **Never Dump Chatter**: Background watchers already ingest and distill sessions automatically. Call `smash_remember` **only** when the user explicitly states a durable decision, convention, correction, or withdrawal.
 
-## 4 Lite MCP Tools (`http://127.0.0.1:14343/mcp` or `smashmem mcp`)
+## 4 Lite MCP Tools (`http://127.0.0.1:14343/mcp`, `smashmem mcp`, or Magpie `mcp__magpie`)
+
+> In **Magpie / Pi `codemode`**, these 4 tools are already mounted under `mcp__magpie` as `smashmem__recall`, `smashmem__raw`, `smashmem__trace`, and `smashmem__remember`.
 
 - **`smash_recall`** — Search or list verified Layer-D memories (`query`, `workspace`, `unit_type`, `limit`). Automatically verifies SMASH dependency closure `Cl_T`: inlines required dependencies when healthy, and withholds broken closures fail-closed.
 - **`smash_raw`** — Search raw Layer-M0 session transcripts (`query`, `workspace`, `verbatim`, `cursor`). Defaults to 320-byte `excerpt` mode to save context; pass `verbatim: true` only for the specific projection you need in full.

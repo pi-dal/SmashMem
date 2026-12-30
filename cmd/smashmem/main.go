@@ -31,7 +31,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/tui"
 )
 
-var version = "0.1.14"
+var version = "0.1.15"
 
 const usageText = `SmashMem CLI — Three-Layer Graph Memory System (M0 / E / D) built on SMASH.
 
@@ -885,6 +885,16 @@ func callAPI(opts cliOpts, method, path string, body any) (any, error) {
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("X-SmashMem-Transport", "cli")
+	if callerAgent, callerSess := currentCallerIdentity(); callerAgent != "" {
+		req.Header.Set("X-SmashMem-Agent", callerAgent)
+		if callerSess != "" {
+			req.Header.Set("X-SmashMem-Session", callerSess)
+		}
+	}
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		req.Header.Set("X-SmashMem-Workspace", wd)
 	}
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := api.ClientForJob(client, path).Do(req)

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"encoding/json"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -192,33 +194,348 @@ func uniqueCleanIDs(in []string) []string {
 }
 
 // IsSmashMemToolCall reports whether a Layer-E tool_call step invoked SmashMem
-// (via Lite/Full MCP tools, Magpie smashmem_* tools, or the smashmem CLI).
+// (via Lite/Full MCP tools, Magpie smashmem_* / codemode tools, or the smashmem CLI).
 func IsSmashMemToolCall(toolName, body string) bool {
+	_, _, ok := ParseSmashMemToolCall(toolName, body)
+	return ok
+}
+
+// ParseSmashMemToolCall inspects a Layer-E tool_call name and body, returning the
+// canonical SmashMem action ("smash_recall", "smash_raw", "smash_trace", "smash_remember", ...)
+// and compact query summary when the step represents a real SmashMem memory/trace/guard call.
+// Pure help probes ("smashmem --help") and daemon admin commands ("smashmem status") return ok=false.
+func ParseSmashMemToolCall(toolName, body string) (action, query string, ok bool) {
 	lowName := strings.ToLower(strings.TrimSpace(toolName))
 	if lowName == "" {
 		lowName = strings.ToLower(strings.TrimSpace(extractToolNameFromBody(body)))
 	}
-	for _, prefix := range []string{
-		"smash_recall", "smash_raw", "smash_trace", "smash_remember",
-		"smashmem_", "mcp__smashmem__", "mcp_smashmem_", "smashmem.",
-	} {
-		if strings.HasPrefix(lowName, prefix) || strings.Contains(lowName, "__"+prefix) {
-			return true
+	payload := parseToolCallJSONPayload(body)
+
+	if act, matched := matchSmashMCPToolName(lowName); matched {
+		q := firstPayloadString(payload, "query", "target", "title", "doc", "body")
+		if q == "" {
+			q = act
 		}
+		return act, sanitizeHitQuery(q), true
 	}
-	switch lowName {
-	case "bash", "run_command", "shell", "exec_command":
-		lowBody := strings.ToLower(body)
-		for _, marker := range []string{
-			"smashmem memories", "smashmem m0-search", "smashmem closure",
-			"smashmem backtrace", "smashmem guard", "smashmem threads",
+
+	if lowName == "run_code" || strings.HasSuffix(lowName, "__run_code") || lowName == "codemode" {
+		code := firstPayloadString(payload, "code", "script")
+		if code == "" {
+			code = body
+		}
+		lowCode := strings.ToLower(code)
+		for _, cand := range []struct {
+			needle string
+			act    string
+		}{
+			{"smashmem__recall", "smash_recall"},
+			{"smashmem.recall", "smash_recall"},
+			{"smash_recall", "smash_recall"},
+			{"smashmem__raw", "smash_raw"},
+			{"smashmem.raw", "smash_raw"},
+			{"smash_raw", "smash_raw"},
+			{"smashmem__trace", "smash_trace"},
+			{"smashmem.trace", "smash_trace"},
+			{"smash_trace", "smash_trace"},
+			{"smashmem__remember", "smash_remember"},
+			{"smashmem.remember", "smash_remember"},
+			{"smash_remember", "smash_remember"},
 		} {
-			if strings.Contains(lowBody, marker) {
-				return true
+			if strings.Contains(lowCode, cand.needle) {
+				return cand.act, sanitizeHitQuery(cand.needle + " (codemode)"), true
 			}
 		}
 	}
-	return false
+
+	switch lowName {
+	case "bash", "run_command", "shell", "exec_command":
+		cmdStr := firstPayloadString(payload, "command", "cmd", "CommandLine")
+		if cmdStr == "" {
+			cmdStr = body
+		}
+		if !strings.Contains(strings.ToLower(cmdStr), "smashmem") {
+			return "", "", false
+		}
+		for _, seg := range splitShellSegments(cmdStr) {
+			if act, q, matched := parseSmashCLISegment(seg); matched {
+				return act, sanitizeHitQuery(q), true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func matchSmashMCPToolName(lowName string) (string, bool) {
+	if lowName == "" {
+		return "", false
+	}
+	isSmash := false
+	for _, prefix := range []string{
+		"smash_recall", "smash_raw", "smash_trace", "smash_remember",
+		"smashmem_", "smashmem__", "mcp__smashmem__", "mcp_smashmem_", "smashmem.",
+	} {
+		if strings.HasPrefix(lowName, prefix) || strings.Contains(lowName, "__"+prefix) {
+			isSmash = true
+			break
+		}
+	}
+	if !isSmash {
+		return "", false
+	}
+	switch {
+	case strings.HasSuffix(lowName, "recall"):
+		return "smash_recall", true
+	case strings.HasSuffix(lowName, "raw"):
+		return "smash_raw", true
+	case strings.HasSuffix(lowName, "trace"):
+		return "smash_trace", true
+	case strings.HasSuffix(lowName, "remember"):
+		return "smash_remember", true
+	default:
+		if idx := strings.LastIndex(lowName, "__"); idx >= 0 && idx+2 < len(lowName) {
+			return lowName[idx+2:], true
+		}
+		return lowName, true
+	}
+}
+
+func parseToolCallJSONPayload(body string) map[string]any {
+	idx := strings.IndexByte(body, '{')
+	if idx < 0 {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(strings.TrimSpace(body[idx:])), &m) == nil {
+		return m
+	}
+	return nil
+}
+
+func firstPayloadString(m map[string]any, keys ...string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func splitShellSegments(cmd string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote byte
+	escaped := false
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			out = append(out, s)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' && quote != '\'' {
+			cur.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == ';' || ch == '\n' {
+			flush()
+			continue
+		}
+		if ch == '|' {
+			if i+1 < len(cmd) && cmd[i+1] == '|' {
+				i++
+			}
+			flush()
+			continue
+		}
+		if ch == '&' && i+1 < len(cmd) && cmd[i+1] == '&' {
+			i++
+			flush()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	flush()
+	return out
+}
+
+func shellWords(seg string) []string {
+	var words []string
+	var cur strings.Builder
+	hasToken := false
+	var quote byte
+	escaped := false
+	for i := 0; i < len(seg); i++ {
+		ch := seg[i]
+		if escaped {
+			cur.WriteByte(ch)
+			hasToken = true
+			escaped = false
+			continue
+		}
+		if ch == '\\' && quote != '\'' {
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			} else {
+				cur.WriteByte(ch)
+				hasToken = true
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			hasToken = true
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\r' {
+			if hasToken {
+				words = append(words, cur.String())
+				cur.Reset()
+				hasToken = false
+			}
+			continue
+		}
+		cur.WriteByte(ch)
+		hasToken = true
+	}
+	if hasToken {
+		words = append(words, cur.String())
+	}
+	return words
+}
+
+func parseSmashCLISegment(seg string) (action, query string, ok bool) {
+	words := shellWords(seg)
+	if len(words) == 0 {
+		return "", "", false
+	}
+	start := -1
+	for i, w := range words {
+		// Skip env assignments like PI_SESSION_ID=... before binary name.
+		if start < 0 && strings.Contains(w, "=") && !strings.HasPrefix(w, "-") {
+			continue
+		}
+		base := strings.ToLower(filepath.Base(w))
+		if base == "smashmem" {
+			start = i + 1
+			break
+		}
+	}
+	if start < 0 || start >= len(words) {
+		return "", "", false
+	}
+	tokens := words[start:]
+	// Strip shell redirection suffixes like 2>&1, 2>/dev/null and check for --help/-h.
+	clean := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		low := strings.ToLower(tok)
+		if low == "-h" || low == "--help" || low == "help" {
+			return "", "", false
+		}
+		if strings.HasPrefix(low, "2>") || strings.HasPrefix(low, "1>") || strings.HasPrefix(low, ">") {
+			continue
+		}
+		clean = append(clean, tok)
+	}
+	// Strip global flags (--json, -j, --api-url <u|=>).
+	for len(clean) > 0 && strings.HasPrefix(clean[0], "-") {
+		f := strings.ToLower(clean[0])
+		switch {
+		case f == "--json" || f == "-j":
+			clean = clean[1:]
+		case f == "--api-url" && len(clean) >= 2:
+			clean = clean[2:]
+		case strings.HasPrefix(f, "--api-url="):
+			clean = clean[1:]
+		default:
+			return "", "", false
+		}
+	}
+	if len(clean) == 0 {
+		return "", "", false
+	}
+
+	sub := strings.ToLower(clean[0])
+	rest := clean[1:]
+	summary := strings.Join(clean, " ")
+
+	switch sub {
+	case "memories", "m":
+		op := "list"
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			op = strings.ToLower(rest[0])
+		}
+		switch op {
+		case "add":
+			return "smash_remember", summary, true
+		case "link":
+			return "memory_link", summary, true
+		case "withdraw":
+			return "memory_withdraw", summary, true
+		case "history":
+			return "smash_trace", summary, true
+		case "list", "search", "show":
+			return "smash_recall", summary, true
+		default:
+			return "", "", false
+		}
+	case "m0-search":
+		return "smash_raw", summary, true
+	case "threads", "t":
+		op := "list"
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			op = strings.ToLower(rest[0])
+		}
+		if op == "list" || op == "show" {
+			return "smash_raw", summary, true
+		}
+		return "", "", false
+	case "working-memory", "wm":
+		op := "show"
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			op = strings.ToLower(rest[0])
+		}
+		switch op {
+		case "show":
+			return "smash_recall", summary, true
+		case "set", "refresh":
+			return "smash_remember", summary, true
+		default:
+			return "", "", false
+		}
+	case "sql", "backtrace", "closure", "graph", "g":
+		return "smash_trace", summary, true
+	case "guard":
+		return "guard_check", summary, true
+	default:
+		return "", "", false
+	}
 }
 
 // RecordAgentHit persists a structured agent hit event, auto-correlating it with
@@ -289,11 +606,14 @@ func (s *Store) correlateActiveThread(ctx context.Context, agent, ws, sessID str
 			FROM sm_threads t
 			JOIN pm_sources src ON src.scope=t.scope AND src.source_id=t.source_id
 			WHERE t.scope=$1 AND NOT src.withdrawn
-			  AND (t.session_id=$2 OR t.thread_id=$2)
-			LIMIT 1`, s.scope, sessID).Scan(&tid)
+			  AND (t.session_id=$2 OR t.thread_id=$2 OR ($3 <> '' AND t.thread_id = ($3 || ':' || $2)))
+			LIMIT 1`, s.scope, sessID, agent).Scan(&tid)
 		if err == nil && tid != "" {
 			return tid
 		}
+		// Explicit session ID has not been imported into sm_threads yet; preserve session_id
+		// so syncThreadAgentHits links it deterministically on import rather than attaching to an older workspace thread.
+		return ""
 	}
 	if ws == "" {
 		return ""
@@ -496,6 +816,7 @@ func (s *Store) ListThreadAgentHits(ctx context.Context, t Thread, limit int) ([
 	if time.Since(t.UpdatedAt) < 2*time.Hour {
 		windowEnd = time.Now().UTC().Add(time.Minute)
 	}
+	rawSessKey := strings.TrimPrefix(t.ThreadID, t.SourceKind+":")
 	rows, err := s.db.Query(ctx, `
 		SELECT id, agent, transport, action, lane, outcome,
 		       workspace, session_id, thread_id, query,
@@ -506,11 +827,12 @@ func (s *Store) ListThreadAgentHits(ctx context.Context, t Thread, limit int) ([
 		  AND (
 		      thread_id = $2
 		      OR ($3 <> '' AND session_id = $3)
+		      OR ($9 <> '' AND session_id = $9)
 		      OR (thread_id = '' AND $4 <> '' AND workspace = $4 AND agent = $5 AND created_at BETWEEN $6 AND $7)
 		  )
 		ORDER BY created_at DESC, id DESC
 		LIMIT $8`,
-		s.scope, t.ThreadID, t.SessionID, ws, NormalizeAgentID(t.SourceKind), windowStart, windowEnd, limit)
+		s.scope, t.ThreadID, t.SessionID, ws, NormalizeAgentID(t.SourceKind), windowStart, windowEnd, limit, rawSessKey)
 	if err != nil {
 		return nil, err
 	}
@@ -598,4 +920,179 @@ func (s *Store) populateThreadSmashCounts(ctx context.Context, threads []Thread)
 			}
 		}
 	}
+}
+
+// syncThreadAgentHits links any live pre-import AgentHits matching t to t.ThreadID,
+// and when a thread still has 0 recorded sm_agent_hits rows, backfills real SmashMem
+// tool_call artifacts from Layer E (pm_hg_artifacts) idempotently.
+func (s *Store) syncThreadAgentHits(ctx context.Context, t Thread) {
+	if strings.TrimSpace(t.ThreadID) == "" {
+		return
+	}
+	agent := NormalizeAgentID(t.SourceKind)
+	ws := NormalizeWorkspacePath(t.Workspace)
+	rawSessKey := strings.TrimSpace(strings.TrimPrefix(t.ThreadID, t.SourceKind+":"))
+
+	windowStart := nonZeroTime(t.StartedAt).Add(-2 * time.Minute)
+	windowEnd := nonZeroTime(t.UpdatedAt).Add(2 * time.Minute)
+	if windowEnd.Before(windowStart) {
+		windowEnd = windowStart.Add(4 * time.Minute)
+	}
+
+	// 1. Link live CLI/MCP hits that arrived during the turn before session import ran.
+	_, _ = s.db.Exec(ctx, `
+		UPDATE sm_agent_hits
+		SET thread_id = $2
+		WHERE scope = $1
+		  AND thread_id = ''
+		  AND NOT (transport = 'gateway' AND outcome = 'empty')
+		  AND (
+		      ($3 <> '' AND session_id = $3)
+		      OR ($4 <> '' AND session_id = $4)
+		      OR ($5 <> '' AND agent = $6 AND workspace = $5 AND created_at BETWEEN $7 AND $8)
+		  )`,
+		s.scope, t.ThreadID, strings.TrimSpace(t.SessionID), rawSessKey, ws, agent, windowStart, windowEnd)
+
+	if strings.TrimSpace(t.SessionID) == "" {
+		return
+	}
+
+	// 2. If live telemetry already recorded hits for this thread, skip transcript backfill so nothing is double-counted.
+	var existing int
+	if err := s.db.QueryRow(ctx, `
+		SELECT COUNT(*) FROM sm_agent_hits
+		WHERE scope = $1 AND thread_id = $2
+		  AND NOT (transport = 'gateway' AND outcome = 'empty')`,
+		s.scope, t.ThreadID).Scan(&existing); err != nil || existing > 0 {
+		return
+	}
+
+	rows, err := s.db.Query(ctx, `
+		SELECT step_idx, kind, body
+		FROM pm_hg_artifacts
+		WHERE scope = $1 AND session_id = $2
+		  AND kind IN ('tool_call', 'tool_return')
+		ORDER BY step_idx ASC, artifact_id ASC`,
+		s.scope, t.SessionID)
+	if err != nil {
+		return
+	}
+	type rawStep struct {
+		step int
+		kind string
+		body string
+	}
+	var steps []rawStep
+	for rows.Next() {
+		var rs rawStep
+		if rows.Scan(&rs.step, &rs.kind, &rs.body) == nil {
+			steps = append(steps, rs)
+		}
+	}
+	rows.Close()
+	if len(steps) == 0 {
+		return
+	}
+
+	type parsedHit struct {
+		transport string
+		action    string
+		query     string
+		bytes     int
+	}
+	var hits []parsedHit
+	for i, st := range steps {
+		if st.kind != "tool_call" {
+			continue
+		}
+		lowTool := strings.ToLower(strings.TrimSpace(extractToolNameFromBody(st.body)))
+		// Only backfill shell/CLI invocations (MCP calls are recorded live by smashmemd /mcp).
+		if lowTool != "bash" && lowTool != "run_command" && lowTool != "shell" && lowTool != "exec_command" {
+			continue
+		}
+		act, q, ok := ParseSmashMemToolCall(lowTool, st.body)
+		if !ok {
+			continue
+		}
+		retBytes := len(st.body)
+		for j := i + 1; j < len(steps) && j <= i+3; j++ {
+			if steps[j].kind == "tool_return" {
+				retBytes = len(steps[j].body)
+				break
+			}
+		}
+		hits = append(hits, parsedHit{transport: "cli", action: act, query: q, bytes: retBytes})
+	}
+	if len(hits) == 0 {
+		return
+	}
+
+	baseTS := nonZeroTime(t.UpdatedAt)
+	startTS := nonZeroTime(t.StartedAt)
+	if !startTS.Before(baseTS) {
+		startTS = baseTS.Add(-time.Duration(len(hits)) * time.Second)
+	}
+	span := baseTS.Sub(startTS)
+	for i, h := range hits {
+		ts := baseTS
+		if len(hits) > 1 {
+			ts = startTS.Add(time.Duration(int64(span) * int64(i+1) / int64(len(hits))))
+		}
+		lane := classifyAgentHitLane(h.action, "hit")
+		_, _ = s.db.Exec(ctx, `
+			INSERT INTO sm_agent_hits (
+				scope, agent, transport, action, lane, outcome,
+				workspace, session_id, thread_id, query,
+				matched_docs, withheld_docs, payload_bytes, duration_ms, created_at
+			) VALUES ($1,$2,$3,$4,$5,'hit',$6,$7,$8,$9,'{}','{}',$10,0,$11)`,
+			s.scope, agent, h.transport, h.action, lane,
+			ws, t.SessionID, t.ThreadID, sanitizeHitQuery(h.query),
+			max(0, h.bytes), ts)
+	}
+}
+
+// BackfillTranscriptAgentHits scans threads updated within the last days window that
+// contain SmashMem Layer-E tool_call steps and have 0 recorded sm_agent_hits rows,
+// backfilling them idempotently so pre-upgrade or offline CLI calls appear in Memory Flow.
+func (s *Store) BackfillTranscriptAgentHits(ctx context.Context, days int) (int, error) {
+	if days <= 0 {
+		days = 30
+	}
+	since := time.Now().UTC().AddDate(0, 0, -days)
+	rows, err := s.db.Query(ctx, `
+		SELECT t.thread_id, t.source_kind, t.session_id, t.workspace, t.started_at, t.updated_at
+		FROM sm_threads t
+		JOIN pm_sources src ON src.scope = t.scope AND src.source_id = t.source_id
+		WHERE t.scope = $1
+		  AND NOT src.withdrawn
+		  AND t.updated_at >= $2
+		  AND t.session_id <> ''
+		  AND NOT EXISTS (
+		      SELECT 1 FROM sm_agent_hits h
+		      WHERE h.scope = t.scope AND h.thread_id = t.thread_id
+		        AND NOT (h.transport = 'gateway' AND h.outcome = 'empty')
+		  )
+		  AND EXISTS (
+		      SELECT 1 FROM pm_hg_artifacts a
+		      WHERE a.scope = t.scope AND a.session_id = t.session_id
+		        AND a.kind = 'tool_call'
+		        AND (a.body ILIKE '%smashmem%' OR a.body ILIKE '%smash_%')
+		  )
+		ORDER BY t.updated_at DESC
+		LIMIT 200`, s.scope, since)
+	if err != nil {
+		return 0, err
+	}
+	var candidates []Thread
+	for rows.Next() {
+		var t Thread
+		if rows.Scan(&t.ThreadID, &t.SourceKind, &t.SessionID, &t.Workspace, &t.StartedAt, &t.UpdatedAt) == nil {
+			candidates = append(candidates, t)
+		}
+	}
+	rows.Close()
+	for _, t := range candidates {
+		s.syncThreadAgentHits(ctx, t)
+	}
+	return len(candidates), nil
 }

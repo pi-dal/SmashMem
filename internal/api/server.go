@@ -57,7 +57,7 @@ func (s *Server) SetSyncer(svc *syncer.Service) {
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-SmashMem-Agent, X-SmashMem-Transport, X-SmashMem-Session, X-SmashMem-Thread, X-SmashMem-Profile")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-SmashMem-Agent, X-SmashMem-Transport, X-SmashMem-Session, X-SmashMem-Thread, X-SmashMem-Workspace, X-SmashMem-Profile")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -89,10 +89,46 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
+// maybeRecordRESTHit records an AgentHit for CLI, extension (e.g. pi-smashmem), or
+// external HTTP callers that attach X-SmashMem-Transport or X-SmashMem-Agent.
+// Unattributed SmashMem Desktop UI and Magpie status polling requests are ignored.
+func (s *Server) maybeRecordRESTHit(r *http.Request, start time.Time, in store.AgentHitInput) {
+	tr := strings.TrimSpace(r.Header.Get("X-SmashMem-Transport"))
+	ag := strings.TrimSpace(r.Header.Get("X-SmashMem-Agent"))
+	if tr == "" && ag == "" {
+		return
+	}
+	if in.Agent == "" {
+		if ag != "" {
+			in.Agent = ag
+		} else {
+			in.Agent = tr
+		}
+	}
+	if in.Transport == "" {
+		if tr != "" {
+			in.Transport = tr
+		} else {
+			in.Transport = "http"
+		}
+	}
+	if in.Workspace == "" {
+		in.Workspace = strings.TrimSpace(r.Header.Get("X-SmashMem-Workspace"))
+	}
+	if in.SessionID == "" {
+		in.SessionID = strings.TrimSpace(r.Header.Get("X-SmashMem-Session"))
+	}
+	if in.ThreadID == "" {
+		in.ThreadID = strings.TrimSpace(r.Header.Get("X-SmashMem-Thread"))
+	}
+	in.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
+	_, _ = s.store.RecordAgentHit(r.Context(), in)
+}
+
 func (s *Server) routes() {
 	// System & Inspectable API
 	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"status": "ok", "service": "smashmemd", "version": "0.1.14"})
+		writeJSON(w, 200, map[string]any{"status": "ok", "service": "smashmemd", "version": "0.1.15"})
 	})
 	s.mux.HandleFunc("GET /status", s.handleStatus)
 	s.mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
@@ -245,7 +281,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"status":           "ok",
 		"service":          "smashmemd",
-		"version":          "0.1.14",
+		"version":          "0.1.15",
 		"api_url":          s.cfg.APIBaseURL(),
 		"docs_url":         s.cfg.APIBaseURL() + "/docs",
 		"openapi_url":       s.cfg.APIBaseURL() + "/openapi.json",
@@ -405,6 +441,7 @@ func (s *Server) handleSyncImportBundle(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	q := r.URL.Query()
 	allWS := strings.EqualFold(q.Get("all_workspaces"), "true") || q.Get("all_workspaces") == "1"
 	mems, err := s.store.ListMemoriesWithOpts(r.Context(), store.ListMemoriesOptions{
@@ -419,10 +456,35 @@ func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
+	outcome := "empty"
+	docs := make([]string, 0, min(len(mems), 16))
+	payloadBytes := 0
+	if len(mems) > 0 {
+		outcome = "hit"
+		for _, m := range mems {
+			payloadBytes += len(m.Title) + len(m.Body) + 32
+			if len(docs) < 16 {
+				docs = append(docs, m.Doc)
+			}
+		}
+	}
+	qSummary := strings.TrimSpace(q.Get("q"))
+	if qSummary == "" {
+		qSummary = "memories list"
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_recall",
+		Outcome:      outcome,
+		Workspace:    q.Get("workspace"),
+		Query:        qSummary,
+		MatchedDocs:  docs,
+		PayloadBytes: payloadBytes,
+	})
 	writeJSON(w, 200, map[string]any{"memories": mems, "total": len(mems)})
 }
 
 func (s *Server) handleAddMemory(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var in store.AddMemoryInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeErr(w, 400, err)
@@ -433,30 +495,69 @@ func (s *Server) handleAddMemory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	qSummary := strings.TrimSpace(m.Title)
+	if qSummary == "" {
+		qSummary = m.Body
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_remember",
+		Outcome:      "saved",
+		Workspace:    m.Workspace,
+		Query:        qSummary,
+		MatchedDocs:  []string{m.Doc},
+		PayloadBytes: len(m.Title) + len(m.Body),
+	})
 	writeJSON(w, 201, m)
 }
 
 func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	doc := r.PathValue("doc")
 	m, err := s.store.GetMemory(r.Context(), doc, 0, "e1")
 	if err != nil {
+		s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+			Action:  "smash_recall",
+			Outcome: "empty",
+			Query:   doc,
+		})
 		writeErr(w, 404, err)
 		return
 	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_recall",
+		Outcome:      "hit",
+		Workspace:    m.Workspace,
+		Query:        doc,
+		MatchedDocs:  []string{m.Doc},
+		PayloadBytes: len(m.Title) + len(m.Body),
+	})
 	writeJSON(w, 200, m)
 }
 
 func (s *Server) handleMemoryHistory(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	doc := r.PathValue("doc")
 	hist, err := s.store.MemoryHistory(r.Context(), doc)
 	if err != nil {
 		writeErr(w, 500, err)
 		return
 	}
+	outcome := "empty"
+	if len(hist) > 0 {
+		outcome = "hit"
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_trace",
+		Outcome:      outcome,
+		Query:        "history " + doc,
+		MatchedDocs:  []string{doc},
+		PayloadBytes: len(hist) * 96,
+	})
 	writeJSON(w, 200, map[string]any{"doc": doc, "revisions": hist})
 }
 
 func (s *Server) handleLinkMemory(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	doc := r.PathValue("doc")
 	var in struct {
 		Kind   string `json:"kind"`
@@ -475,20 +576,36 @@ func (s *Server) handleLinkMemory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "memory_link",
+		Outcome:      "linked",
+		Workspace:    m.Workspace,
+		Query:        doc + " " + in.Kind + " " + in.DstDoc,
+		MatchedDocs:  []string{doc, in.DstDoc},
+		PayloadBytes: len(m.Body),
+	})
 	writeJSON(w, 200, m)
 }
 
 func (s *Server) handleWithdrawMemory(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	doc := r.PathValue("doc")
 	rev, err := s.store.WithdrawMemory(r.Context(), doc)
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:      "memory_withdraw",
+		Outcome:     "withdrawn",
+		Query:       "withdraw " + doc,
+		MatchedDocs: []string{doc},
+	})
 	writeJSON(w, 200, map[string]any{"doc": doc, "withdrawn_revision": rev})
 }
 
 func (s *Server) handleSelectInlineContext(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var in store.InlineContextRequest
 	_ = decodeJSON(r, &in)
 	res, err := s.store.SelectInlineContext(r.Context(), in)
@@ -496,6 +613,21 @@ func (s *Server) handleSelectInlineContext(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 400, err)
 		return
 	}
+	outcome := "empty"
+	docs := make([]string, 0, len(res.AdmittedMemories))
+	if len(res.AdmittedMemories) > 0 {
+		outcome = "hit"
+		for _, m := range res.AdmittedMemories {
+			docs = append(docs, m.Doc)
+		}
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_recall",
+		Outcome:      outcome,
+		Query:        in.Query,
+		MatchedDocs:  docs,
+		PayloadBytes: res.UsedBytes,
+	})
 	writeJSON(w, 200, res)
 }
 
@@ -530,6 +662,7 @@ func (s *Server) handleCompactSupplements(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleListThreads(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	q := r.URL.Query()
 	offset := queryInt(r, "offset", 0)
 	items, total, err := s.store.ThreadPage(r.Context(), q.Get("source"), q.Get("q"), queryInt(r, "limit", 50), offset)
@@ -537,6 +670,31 @@ func (s *Server) handleListThreads(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
+	outcome := "empty"
+	docs := make([]string, 0, min(len(items), 16))
+	if len(items) > 0 {
+		outcome = "hit"
+		for _, it := range items {
+			if len(docs) < 16 {
+				docs = append(docs, it.ThreadID)
+			}
+		}
+	}
+	qSummary := strings.TrimSpace(q.Get("q"))
+	if qSummary == "" {
+		if src := strings.TrimSpace(q.Get("source")); src != "" {
+			qSummary = "threads list (" + src + ")"
+		} else {
+			qSummary = "threads list"
+		}
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_raw",
+		Outcome:      outcome,
+		Query:        qSummary,
+		MatchedDocs:  docs,
+		PayloadBytes: len(items) * 128,
+	})
 	writeJSON(w, 200, map[string]any{"threads": items, "total": total, "offset": offset})
 }
 
@@ -582,6 +740,7 @@ func (s *Server) handleCaptureThread(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	id := r.PathValue("id")
 	t, arts, steps, err := s.store.ThreadDetail(r.Context(), id)
 	if err != nil {
@@ -595,6 +754,14 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 			t.LastSmashOutcome = hits[0].Outcome
 		}
 	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_raw",
+		Outcome:      "hit",
+		Workspace:    t.Workspace,
+		Query:        "threads show " + id,
+		MatchedDocs:  []string{t.ThreadID},
+		PayloadBytes: len(arts) * 120,
+	})
 	writeJSON(w, 200, map[string]any{"thread": t, "artifacts": arts, "steps": steps, "smash_hits": hits})
 }
 
@@ -634,6 +801,7 @@ func (s *Server) handleRecordAgentHit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleThreadContrasts(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	id := r.PathValue("id")
 	items, err := s.store.ThreadRewoundContrasts(r.Context(), id)
 	if err != nil {
@@ -647,10 +815,22 @@ func (s *Server) handleThreadContrasts(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []store.RewoundContrastItem{}
 	}
+	outcome := "empty"
+	if len(items) > 0 {
+		outcome = "hit"
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_trace",
+		Outcome:      outcome,
+		Query:        "contrasts " + id,
+		MatchedDocs:  []string{id},
+		PayloadBytes: len(items) * 160,
+	})
 	writeJSON(w, 200, map[string]any{"thread_id": id, "contrasts": items})
 }
 
 func (s *Server) handleSearchM0Paged(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var req store.M0SearchRequest
 	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(w, 400, err)
@@ -661,6 +841,30 @@ func (s *Server) handleSearchM0Paged(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	outcome := "empty"
+	docs := make([]string, 0, min(len(res.Hits), 16))
+	payloadBytes := 0
+	if len(res.Hits) > 0 {
+		outcome = "hit"
+		for _, h := range res.Hits {
+			payloadBytes += len(h.Body)
+			if len(docs) < 16 {
+				docs = append(docs, h.ProjectionID)
+			}
+		}
+	}
+	qSummary := strings.TrimSpace(req.Query)
+	if qSummary == "" {
+		qSummary = "m0-search"
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_raw",
+		Outcome:      outcome,
+		Workspace:    req.Workspace,
+		Query:        qSummary,
+		MatchedDocs:  docs,
+		PayloadBytes: payloadBytes,
+	})
 	writeJSON(w, 200, res)
 }
 
@@ -756,6 +960,7 @@ func (s *Server) handleReActGraph(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClosure(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var in struct {
 		Docs []string `json:"docs"`
 	}
@@ -765,13 +970,45 @@ func (s *Server) handleClosure(w http.ResponseWriter, r *http.Request) {
 	}
 	del, err := s.store.ReadDelivery(r.Context(), in.Docs)
 	if err != nil {
+		s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+			Action:  "smash_trace",
+			Outcome: "error",
+			Query:   "closure " + strings.Join(in.Docs, ","),
+		})
 		writeErr(w, 400, err)
 		return
 	}
+	outcome := "hit"
+	var withheld []string
+	if len(del.Withheld) > 0 {
+		outcome = "withheld"
+		for _, seed := range del.Withheld {
+			for _, wh := range seed.Withheld {
+				withheld = append(withheld, wh.Doc)
+			}
+		}
+	} else if len(del.Closure.Nodes) == 0 {
+		outcome = "empty"
+	}
+	var matched []string
+	payloadBytes := 0
+	for _, n := range del.Closure.Nodes {
+		matched = append(matched, n.Anchor.Doc)
+		payloadBytes += len(n.Body)
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_trace",
+		Outcome:      outcome,
+		Query:        "closure " + strings.Join(in.Docs, ","),
+		MatchedDocs:  matched,
+		WithheldDocs: withheld,
+		PayloadBytes: payloadBytes,
+	})
 	writeJSON(w, 200, del)
 }
 
 func (s *Server) handleClosureSQL(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var req store.ClosureSQLRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, 400, err)
@@ -783,6 +1020,11 @@ func (s *Server) handleClosureSQL(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.store.QueryClosureSQL(r.Context(), req.SQL)
 	if err != nil {
+		s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+			Action:  "smash_trace",
+			Outcome: "error",
+			Query:   "sql " + req.SQL,
+		})
 		if errors.Is(err, pgstore.ErrUnsafeClosureSQL) {
 			writeErr(w, 400, err)
 			return
@@ -790,10 +1032,21 @@ func (s *Server) handleClosureSQL(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
+	outcome := "empty"
+	if res.RowCount > 0 {
+		outcome = "hit"
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_trace",
+		Outcome:      outcome,
+		Query:        "sql " + req.SQL,
+		PayloadBytes: res.RowCount * 64,
+	})
 	writeJSON(w, 200, res)
 }
 
 func (s *Server) handleBacktraceSession(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var req store.BacktraceRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, 400, err)
@@ -809,9 +1062,19 @@ func (s *Server) handleBacktraceSession(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		var we *pgstore.WithheldError
 		if errors.As(err, &we) {
+			s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+				Action:  "smash_trace",
+				Outcome: "withheld",
+				Query:   "backtrace " + req.SessionID,
+			})
 			writeErr(w, 409, we)
 			return
 		}
+		s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+			Action:  "smash_trace",
+			Outcome: "error",
+			Query:   "backtrace " + req.SessionID,
+		})
 		if errors.Is(err, pgstore.ErrDelegationCycle) || errors.Is(err, pgstore.ErrCheckpointIntegrity) {
 			writeErr(w, 409, err)
 			return
@@ -823,6 +1086,13 @@ func (s *Server) handleBacktraceSession(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, err)
 		return
 	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_trace",
+		Outcome:      "hit",
+		Query:        "backtrace " + req.SessionID + " " + req.OutputArtifactID,
+		MatchedDocs:  []string{req.SessionID},
+		PayloadBytes: res.UsedBytes,
+	})
 	writeJSON(w, 200, res)
 }
 
@@ -883,6 +1153,7 @@ func (s *Server) handleAddExtLink(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRunAnalyzer(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	name := r.PathValue("name")
 	var req store.AnalysisRequest
 	_ = decodeJSON(r, &req)
@@ -891,10 +1162,17 @@ func (s *Server) handleRunAnalyzer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:      "smash_trace",
+		Outcome:     "hit",
+		Query:       strings.TrimSpace("analyzer " + name + " " + req.NodeID),
+		MatchedDocs: []string{req.NodeID},
+	})
 	writeJSON(w, 200, res)
 }
 
 func (s *Server) handleGuardCheck(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var req store.GuardCheckRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, 400, err)
@@ -905,19 +1183,46 @@ func (s *Server) handleGuardCheck(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	outcome := "allowed"
+	if !res.Allowed {
+		outcome = "blocked"
+	}
+	qSummary := "guard check"
+	if len(req.Calls) > 0 && req.Calls[0].Tool != "" {
+		qSummary = "guard check " + req.Calls[0].Tool
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "guard_check",
+		Outcome:      outcome,
+		Query:        qSummary,
+		WithheldDocs: res.Withheld,
+		PayloadBytes: res.Checked * 24,
+	})
 	writeJSON(w, 200, res)
 }
 
 func (s *Server) handleGetWM(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	wm, err := s.store.GetWorkingMemory(r.Context(), r.URL.Query().Get("day"))
 	if err != nil {
 		writeErr(w, 500, err)
 		return
 	}
+	outcome := "empty"
+	if strings.TrimSpace(wm.Content) != "" {
+		outcome = "hit"
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_recall",
+		Outcome:      outcome,
+		Query:        "working-memory show",
+		PayloadBytes: len(wm.Content),
+	})
 	writeJSON(w, 200, wm)
 }
 
 func (s *Server) handlePutWM(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var in struct {
 		DayKey  string `json:"day_key"`
 		Content string `json:"content"`
@@ -931,10 +1236,17 @@ func (s *Server) handlePutWM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_remember",
+		Outcome:      "saved",
+		Query:        "working-memory set",
+		PayloadBytes: len(wm.Content),
+	})
 	writeJSON(w, 200, wm)
 }
 
 func (s *Server) handleRefreshWM(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var in struct {
 		DayKey string `json:"day_key"`
 	}
@@ -944,6 +1256,12 @@ func (s *Server) handleRefreshWM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_remember",
+		Outcome:      "saved",
+		Query:        "working-memory refresh",
+		PayloadBytes: len(wm.Content),
+	})
 	writeJSON(w, 200, wm)
 }
 

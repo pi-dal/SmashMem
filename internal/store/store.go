@@ -80,7 +80,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.db.Exec(ctx, smSchemaSQL); err != nil {
 		return fmt.Errorf("migrate sm_* schema: %w", err)
 	}
-	return s.seedBuiltinExtensions(ctx)
+	if err := s.seedBuiltinExtensions(ctx); err != nil {
+		return err
+	}
+	_, _ = s.BackfillTranscriptAgentHits(ctx, 30)
+	return nil
 }
 
 const pmUpgrade46SQL = `
@@ -832,7 +836,11 @@ func (s *Store) UpsertThread(ctx context.Context, t Thread) error {
 			updated_at=EXCLUDED.updated_at, imported_at=now(), metadata=EXCLUDED.metadata`,
 		s.scope, t.ThreadID, t.SourceKind, t.SourceID, t.SessionID, t.Title, t.Workspace, t.SourcePath,
 		t.TurnCount, t.ArtifactCount, t.Favorite, nonZeroTime(t.StartedAt), nonZeroTime(t.UpdatedAt), metaBytes)
-	return err
+	if err != nil {
+		return err
+	}
+	s.syncThreadAgentHits(ctx, t)
+	return nil
 }
 
 // ListThreads lists imported threads filtered optionally by source_kind or keyword.

@@ -115,14 +115,24 @@ export function createSmashMemHandlers(rawConfig = {}, deps = {}) {
     backoffUntil = now() + cfg.backoffMs;
   }
 
-  async function postJSON(path, body, timeoutMs) {
+  async function postJSON(path, body, timeoutMs, extraHeaders = {}) {
     if (isBackedOff() || typeof fetchImpl !== "function") return null;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
+    const headers = {
+      "Content-Type": "application/json",
+      "X-SmashMem-Agent": "pi",
+      "X-SmashMem-Transport": "pi-ext",
+      ...extraHeaders,
+    };
+    const sid = typeof process.env.PI_SESSION_ID === "string" ? process.env.PI_SESSION_ID.trim() : "";
+    if (sid && !headers["X-SmashMem-Session"]) {
+      headers["X-SmashMem-Session"] = sid;
+    }
     try {
       const resp = await fetchImpl(`${cfg.apiUrl}${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(body),
         signal: ac.signal,
       });
@@ -166,6 +176,7 @@ export function createSmashMemHandlers(rawConfig = {}, deps = {}) {
         params: { name: "smash_recall", arguments: args },
       },
       cfg.recallTimeoutMs,
+      cwd ? { "X-SmashMem-Workspace": cwd } : {},
     );
     const text = rpc?.result?.content?.[0]?.text;
     if (typeof text !== "string") return "";

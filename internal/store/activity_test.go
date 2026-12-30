@@ -188,6 +188,138 @@ func TestAgentHitTelemetryAndThreadCorrelation(t *testing.T) {
 	}
 }
 
+func TestParseSmashMemToolCallAndTranscriptBackfill(t *testing.T) {
+	cases := []struct {
+		tool   string
+		body   string
+		wantOK bool
+		action string
+	}{
+		{"bash", `{"command":"smashmem --json threads list --limit 80"}`, true, "smash_raw"},
+		{"bash", `{"command":"smashmem status 2>&1; smashmem working-memory show"}`, true, "smash_recall"},
+		{"bash", `{"command":"smashmem sql \"select column_name from v_active_d\""}`, true, "smash_trace"},
+		{"bash", `{"command":"smashmem memories search --limit 8 \"v1.2.2 release\""}`, true, "smash_recall"},
+		{"bash", `{"command":"smashmem memories add --type decision \"use pg16\""}`, true, "smash_remember"},
+		{"run_code", `{"code":"return await mcp.magpie.smashmem__recall({ query: 'closure' })"}`, true, "smash_recall"},
+		{"bash", `{"command":"smashmem --help; smashmem memories --help"}`, false, ""},
+		{"bash", `{"command":"smashmem status"}`, false, ""},
+	}
+	for _, tc := range cases {
+		act, _, ok := store.ParseSmashMemToolCall(tc.tool, tc.body)
+		if ok != tc.wantOK || (tc.wantOK && act != tc.action) {
+			t.Fatalf("ParseSmashMemToolCall(%q, %q) = (%q, %v), want (%q, %v)", tc.tool, tc.body, act, ok, tc.action, tc.wantOK)
+		}
+	}
+
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "backfill-pi-test")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	// Case A: Offline/pre-upgrade Pi session containing bash smashmem calls (plus a --help call that must be ignored).
+	raw := []byte("[user] check recent work\n[tool_call] smashmem --help\n[tool_call] smashmem --json threads list --limit 80\n[tool_return] {\"threads\":[]}\n[tool_call] smashmem memories search --limit 8 \"v1.2.2\"\n[tool_return] {\"memories\":[]}\n")
+	_ = s.PG().PutSource(ctx, s.Scope(), "src-pi-hist", raw)
+	for i, id := range []string{"p1", "p2", "p3", "p4", "p5", "p6"} {
+		_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: id, Source: "src-pi-hist", Start: i * 10, End: (i + 1) * 10, Body: "span"})
+	}
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-hist", pgstore.HGArtifact{ID: "a1", Kind: pgstore.HGMessage, Step: 1, Body: "现在用 smash 看下我们最近干了啥", ProjectionID: "p1"})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-hist", pgstore.HGArtifact{ID: "a2", Kind: pgstore.HGToolCall, Step: 2, Body: `bash {"command":"smashmem --help; smashmem memories --help"}`, ProjectionID: "p2"})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-hist", pgstore.HGArtifact{ID: "a3", Kind: pgstore.HGToolCall, Step: 3, Body: `bash {"command":"smashmem --json threads list --limit 80"}`, ProjectionID: "p3"})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-hist", pgstore.HGArtifact{ID: "a4", Kind: pgstore.HGToolReturn, Step: 4, Body: `{"threads":[{"thread_id":"t1"}]}`, ProjectionID: "p4"})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-hist", pgstore.HGArtifact{ID: "a5", Kind: pgstore.HGToolCall, Step: 5, Body: `bash {"command":"smashmem memories search --limit 8 \"v1.2.2\""}`, ProjectionID: "p5"})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-hist", pgstore.HGArtifact{ID: "a6", Kind: pgstore.HGToolReturn, Step: 6, Body: `{"memories":[{"doc":"mem-1"}]}`, ProjectionID: "p6"})
+
+	now := time.Now().UTC()
+	piThread := store.Thread{
+		ThreadID:      "pi:01a2c770-88c3-7560-ba7d-8f3b839c1129",
+		SourceKind:    "pi",
+		SourceID:      "src-pi-hist",
+		SessionID:     "sess-pi-hist",
+		Title:         "现在用 smash 看下我们最近干了啥",
+		Workspace:     "/Users/pi-dal",
+		TurnCount:     6,
+		ArtifactCount: 6,
+		StartedAt:     now.Add(-2 * time.Minute),
+		UpdatedAt:     now.Add(-1 * time.Minute),
+	}
+	if err := s.UpsertThread(ctx, piThread); err != nil {
+		t.Fatalf("UpsertThread hist: %v", err)
+	}
+	// Calling UpsertThread and BackfillTranscriptAgentHits again must remain idempotent (still 2 hits, not 4).
+	if err := s.UpsertThread(ctx, piThread); err != nil {
+		t.Fatalf("UpsertThread hist 2: %v", err)
+	}
+	if _, err := s.BackfillTranscriptAgentHits(ctx, 7); err != nil {
+		t.Fatalf("BackfillTranscriptAgentHits: %v", err)
+	}
+
+	feed, err := s.ListAgentHits(ctx, store.AgentHitQuery{Days: 7, Agent: "pi", Limit: 20})
+	if err != nil {
+		t.Fatalf("ListAgentHits pi: %v", err)
+	}
+	if feed.Summary.Total != 2 {
+		t.Fatalf("expected 2 backfilled Pi hits (excluding --help), got %d: %+v", feed.Summary.Total, feed.Hits)
+	}
+
+	// Case B: Live CLI hit arrives BEFORE session import with PI_SESSION_ID; subsequent UpsertThread links thread_id without duplicating!
+	liveHit, err := s.RecordAgentHit(ctx, store.AgentHitInput{
+		Agent:        "pi",
+		Transport:    "cli",
+		Action:       "smash_recall",
+		Outcome:      "hit",
+		Workspace:    "/Users/pi-dal/Developer/SmashMem",
+		SessionID:    "live-uuid-999",
+		Query:        "closure gate",
+		MatchedDocs:  []string{"mem-9"},
+		PayloadBytes: 250,
+	})
+	if err != nil {
+		t.Fatalf("RecordAgentHit live: %v", err)
+	}
+	if liveHit.ThreadID != "" {
+		t.Fatalf("expected empty thread_id before session import, got %q", liveHit.ThreadID)
+	}
+
+	_ = s.PG().PutSource(ctx, s.Scope(), "src-pi-live", []byte("[tool_call] smashmem memories search closure\n"))
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "pl-1", Source: "src-pi-live", Start: 0, End: 20, Body: "span"})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-live", pgstore.HGArtifact{ID: "al-1", Kind: pgstore.HGToolCall, Step: 1, Body: `bash {"command":"smashmem memories search closure"}`, ProjectionID: "pl-1"})
+	if err := s.UpsertThread(ctx, store.Thread{
+		ThreadID:      "pi:live-uuid-999",
+		SourceKind:    "pi",
+		SourceID:      "src-pi-live",
+		SessionID:     "sess-pi-live",
+		Title:         "Live Pi turn",
+		Workspace:     "/Users/pi-dal/Developer/SmashMem",
+		TurnCount:     1,
+		ArtifactCount: 1,
+		StartedAt:     now.Add(-30 * time.Second),
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("UpsertThread live: %v", err)
+	}
+
+	liveThreadFeed, err := s.ListAgentHits(ctx, store.AgentHitQuery{Days: 7, ThreadID: "pi:live-uuid-999", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListAgentHits live thread: %v", err)
+	}
+	if len(liveThreadFeed.Hits) != 1 {
+		t.Fatalf("expected 1 linked live hit without backfill duplicate, got %d: %+v", len(liveThreadFeed.Hits), liveThreadFeed.Hits)
+	}
+}
+
 func TestAgentHitSanitizationEmptyWorkspaceAndWildcardFilter(t *testing.T) {
 	srvPG, err := pgtest.Start()
 	if err != nil {
