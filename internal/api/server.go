@@ -92,7 +92,7 @@ func (r *statusRecorder) WriteHeader(code int) {
 func (s *Server) routes() {
 	// System & Inspectable API
 	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"status": "ok", "service": "smashmemd", "version": "0.1.0"})
+		writeJSON(w, 200, map[string]any{"status": "ok", "service": "smashmemd", "version": "0.1.14"})
 	})
 	s.mux.HandleFunc("GET /status", s.handleStatus)
 	s.mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
@@ -245,7 +245,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"status":           "ok",
 		"service":          "smashmemd",
-		"version":          "0.1.0",
+		"version":          "0.1.14",
 		"api_url":          s.cfg.APIBaseURL(),
 		"docs_url":         s.cfg.APIBaseURL() + "/docs",
 		"openapi_url":       s.cfg.APIBaseURL() + "/openapi.json",
