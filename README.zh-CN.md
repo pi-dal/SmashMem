@@ -76,6 +76,16 @@ smashmem agent mcp-config
 
 也可以直接把配置合并进现有 MCP JSON 文件（`smashmem agent install --mcp-file <path>`）、一键注册到 Magpie 纳管的全部 Agent（`smashmem agent install --magpie`），或在未启动常驻守护进程时直接以 stdio 模式运行（`smashmem mcp`）。
 
+#### Pi 可选极薄插件：`pi-smashmem`
+
+如果你使用 [Pi](https://github.com/earendil-works/pi)（例如同时使用 `pi-vcc` 做本地压缩与回查），可以额外安装独立的零依赖 fail-open 扩展 [`pi-smashmem`](integrations/pi-smashmem)（[npm](https://www.npmjs.com/package/pi-smashmem)）：
+
+```bash
+pi install npm:pi-smashmem
+```
+
+它不接管 `session_before_compact`（完全保留 `pi-vcc` 或 Pi 原生压缩），只在 Pi 独占的三个节点补位：压缩后单次钉入当前 workspace 经闭包校验的 Layer-D 约束（`≤ 2000 B`）、压缩/回合结束时异步触发增量同步、以及对写类本地工具（`write`/`edit`/写操作 `bash`）执行确定性 `WriteGuard` 校验；守护进程离线时自动 fail-open、零侵入。
+
 ## 安装
 
 ### 环境要求
@@ -124,7 +134,7 @@ smashmem version
 | `agy` | Google Antigravity（只读 SQLite + Protobuf） | `~/.gemini/antigravity-cli` |
 | `atif` | Harbor ATIF-v1.8（JSON / Tree-JSONL） | `~/.smashmem/atif`（或 `$SMASHMEM_ATIF_DIR`） |
 | `claude` | Claude Code（JSONL） | `~/.claude/projects/*/*.jsonl` |
-| `codex` | OpenAI Codex（JSONL 与 `.jsonl.zst`） | `~/.codex/sessions/**/*.jsonl[.zst]` |
+| `codex` | OpenAI Codex（JSONL 与 `.jsonl.zst`，含归档会话与压缩检查点） | `~/.codex/sessions/**/*.jsonl[.zst]` 及同级 `archived_sessions` |
 | `pi` | Pi Coding Agent（JSONL） | `~/.pi/agent/sessions/**/*.jsonl` |
 
 ### CLI 命令速览

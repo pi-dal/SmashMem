@@ -76,6 +76,16 @@ Output:
 
 You can also merge directly into an MCP config file (`smashmem agent install --mcp-file <path>`), register across all Magpie-managed agents (`smashmem agent install --magpie`), or run stdio MCP without a running daemon (`smashmem mcp`).
 
+#### Optional Thin Pi Extension: `pi-smashmem`
+
+If you use [Pi](https://github.com/earendil-works/pi) (including alongside `pi-vcc` for local JSONL compaction), you can install the standalone zero-dependency, fail-open extension [`pi-smashmem`](integrations/pi-smashmem) ([npm](https://www.npmjs.com/package/pi-smashmem)):
+
+```bash
+pi install npm:pi-smashmem
+```
+
+It never overrides `session_before_compact` (`pi-vcc` / Pi native compaction stays in charge) and adds only three Pi-exclusive hooks: one-shot post-compaction re-pinning of closure-verified Layer-D workspace constraints (`≤ 2000 B`), debounced non-blocking session import sync on `session_compact` / `agent_settled`, and deterministic `WriteGuard` checks on local write tools (`write` / `edit` / mutating `bash`). When `smashmemd` is offline, it fails open with zero impact on Pi.
+
 ## Install
 
 ### Prerequisites
@@ -124,7 +134,7 @@ Building from source requires Go `1.27.5` and a sibling checkout of the SMASH ke
 | `agy` | Google Antigravity (read-only SQLite + Protobuf) | `~/.gemini/antigravity-cli` |
 | `atif` | Harbor ATIF-v1.8 (JSON / Tree-JSONL) | `~/.smashmem/atif` (or `$SMASHMEM_ATIF_DIR`) |
 | `claude` | Claude Code (JSONL) | `~/.claude/projects/*/*.jsonl` |
-| `codex` | OpenAI Codex (JSONL & `.jsonl.zst`) | `~/.codex/sessions/**/*.jsonl[.zst]` |
+| `codex` | OpenAI Codex (JSONL & `.jsonl.zst`, incl. archived sessions & compaction checkpoints) | `~/.codex/sessions/**/*.jsonl[.zst]` & sibling `archived_sessions` |
 | `pi` | Pi Coding Agent (JSONL) | `~/.pi/agent/sessions/**/*.jsonl` |
 
 ### CLI Commands
