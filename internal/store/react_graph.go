@@ -17,6 +17,10 @@ import (
 // (hyperedge = h_m: Vis(m) -> Out(m)), and compaction checkpoints (checkpoint).
 type ReActNode struct {
 	ID              string   `json:"id"`
+	ThreadID        string   `json:"thread_id,omitempty"`
+	SessionTitle    string   `json:"session_title,omitempty"`
+	Workspace       string   `json:"workspace,omitempty"`
+	SourceKind      string   `json:"source_kind,omitempty"`
 	ArtifactID      string   `json:"artifact_id,omitempty"`
 	Kind            string   `json:"kind"` // query | hyperedge | tool_call | turn_result | message | checkpoint
 	Step            int      `json:"step"`
@@ -46,16 +50,19 @@ type ReActNode struct {
 //   - generated_output: H_m -> Out(m) (parallel sibling fan-out)
 //   - function:        Tool Call -> Turn Result (F_E)
 //   - consumes_checkpoint / history_anchor: compaction checkpoint links
+//   - continues:       cross-session bridge inside the same workspace
 type ReActEdge struct {
-	ID     string `json:"id"`
-	Source string `json:"source"`
-	Target string `json:"target"`
-	Kind   string `json:"kind"` // submitted_input | context_input | generated_output | function | consumes_checkpoint | history_anchor
-	Label  string `json:"label,omitempty"`
-	Dashed bool   `json:"dashed,omitempty"`
+	ID       string `json:"id"`
+	ThreadID string `json:"thread_id,omitempty"`
+	Source   string `json:"source"`
+	Target   string `json:"target"`
+	Kind     string `json:"kind"` // submitted_input | context_input | generated_output | function | consumes_checkpoint | history_anchor | continues
+	Label    string `json:"label,omitempty"`
+	Dashed   bool   `json:"dashed,omitempty"`
 }
 
 type ReActStats struct {
+	Sessions    int `json:"sessions,omitempty"`
 	Artifacts   int `json:"artifacts"`
 	Retained    int `json:"retained"`
 	Pruned      int `json:"pruned"`
@@ -67,11 +74,14 @@ type ReActStats struct {
 	Delegations int `json:"delegations,omitempty"`
 }
 
-// ReActGraph is a fail-closed, windowed SMASH Session Graph (ReAct execution
-// hypergraph) or its filtered Memory Graph projection for one visible session.
+// ReActGraph is a fail-closed SMASH Session Graph (ReAct execution hypergraph)
+// or its filtered Memory Graph projection. When Merged is true, all recent
+// visible sessions appear together on one unified canvas without pagination.
 type ReActGraph struct {
 	Mode          string      `json:"mode"` // "session" | "memory"
+	Merged        bool        `json:"merged,omitempty"`
 	Thread        Thread      `json:"thread"`
+	Sessions      []Thread    `json:"sessions,omitempty"`
 	TotalSteps    int         `json:"total_steps"`
 	WindowStart   int         `json:"window_start"`
 	WindowEnd     int         `json:"window_end"`
@@ -200,6 +210,7 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 			recentRows.Close()
 			return out, err
 		}
+		th.Title = CleanInlineSkillTitle(th.Title)
 		if strings.TrimSpace(th.Title) == "" || isRawUUIDTitle(th.Title) {
 			th.Title = fmt.Sprintf("%s · %s", workspaceClusterName(th.Workspace, th.SourceKind), th.SourceKind)
 		}
@@ -229,6 +240,7 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 			}
 			return out, err
 		}
+		out.Thread.Title = CleanInlineSkillTitle(out.Thread.Title)
 		if strings.TrimSpace(out.Thread.Title) == "" || isRawUUIDTitle(out.Thread.Title) {
 			out.Thread.Title = fmt.Sprintf("%s · %s", workspaceClusterName(out.Thread.Workspace, out.Thread.SourceKind), out.Thread.SourceKind)
 		}
@@ -518,7 +530,9 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 				retainReason[ra.id] = "pruned_read_only"
 			}
 		default:
-			if isNoiseBoilerplateMessage(ra.body) {
+			if IsPureInlineSkill(ra.body, ra.projBody) {
+				retainReason[ra.id] = "pruned_read_only"
+			} else if isNoiseBoilerplateMessage(ra.body) {
 				retainReason[ra.id] = "pruned_boilerplate"
 			} else if !isOutputArt[ra.id] || isUserRawProjection(ra.projBody) {
 				retainedArt[ra.id] = true
@@ -550,6 +564,7 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		kind := "message"
 		title := "Message"
 		toolName := ""
+		subKindLabel := ra.kind
 		switch ra.kind {
 		case "tool_call":
 			kind = "tool_call"
@@ -562,7 +577,12 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 			kind = "checkpoint"
 			title = "Summary"
 		default:
-			if !isOutputArt[ra.id] || isUserRawProjection(ra.projBody) {
+			if IsPureInlineSkill(ra.body, ra.projBody) {
+				kind = "tool_call"
+				toolName = "skill"
+				title = "skill"
+				subKindLabel = "inline_skill"
+			} else if !isOutputArt[ra.id] || isUserRawProjection(ra.projBody) {
 				kind = "query"
 				title = "Query"
 			} else {
@@ -592,7 +612,7 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 			Kind:            kind,
 			Step:            ra.step,
 			Title:           title,
-			Subtitle:        fmt.Sprintf("step %d · %s", ra.step, ra.kind),
+			Subtitle:        fmt.Sprintf("step %d · %s", ra.step, subKindLabel),
 			Body:            strings.TrimSpace(ra.body),
 			ToolName:        toolName,
 			ProjectionID:    ra.projID,
@@ -766,6 +786,153 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		}
 	}
 	out.Stats.Hyperedges = len(hyperedges)
+	out.Stats.Sessions = 1
+	for i := range out.Nodes {
+		out.Nodes[i].ThreadID = out.Thread.ThreadID
+		out.Nodes[i].SessionTitle = out.Thread.Title
+		out.Nodes[i].Workspace = out.Thread.Workspace
+		out.Nodes[i].SourceKind = out.Thread.SourceKind
+	}
+	for i := range out.Edges {
+		out.Edges[i].ThreadID = out.Thread.ThreadID
+	}
+
+	return out, nil
+}
+
+// BuildMergedReActGraph merges recent visible sessions into one unified ReAct
+// execution hypergraph without pagination. Every node and edge retains its
+// owning ThreadID so clicking any node or session can focus that session while
+// softly dimming all other sessions in place.
+func (s *Store) BuildMergedReActGraph(ctx context.Context, mode string, maxSessions, perSessionLimit int) (ReActGraph, error) {
+	if mode != "memory" {
+		mode = "session"
+	}
+	if maxSessions <= 0 {
+		maxSessions = 10
+	}
+	if maxSessions > 24 {
+		maxSessions = 24
+	}
+	if perSessionLimit <= 0 {
+		perSessionLimit = 10
+	}
+	if perSessionLimit > 24 {
+		perSessionLimit = 24
+	}
+
+	out := ReActGraph{
+		Mode:   mode,
+		Merged: true,
+	}
+
+	rows, err := s.db.Query(ctx, `
+		SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
+		       t.turn_count, t.artifact_count, t.started_at, t.updated_at
+		FROM sm_threads t
+		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
+		WHERE t.scope=$1 AND NOT s.withdrawn AND t.artifact_count > 0
+		ORDER BY t.updated_at DESC, t.thread_id DESC
+		LIMIT $2`, s.scope, maxSessions)
+	if err != nil {
+		return out, err
+	}
+	var threads []Thread
+	for rows.Next() {
+		var th Thread
+		if err := rows.Scan(&th.ThreadID, &th.SourceKind, &th.SourceID, &th.SessionID,
+			&th.Title, &th.Workspace, &th.TurnCount, &th.ArtifactCount, &th.StartedAt, &th.UpdatedAt); err != nil {
+			rows.Close()
+			return out, err
+		}
+		th.Title = CleanInlineSkillTitle(th.Title)
+		if strings.TrimSpace(th.Title) == "" || isRawUUIDTitle(th.Title) {
+			th.Title = fmt.Sprintf("%s · %s", workspaceClusterName(th.Workspace, th.SourceKind), th.SourceKind)
+		}
+		threads = append(threads, th)
+	}
+	rows.Close()
+	if len(threads) == 0 {
+		return out, nil
+	}
+	out.RecentThreads = threads
+	out.Thread = threads[0]
+
+	edgeSeq := 0
+	type sessAnchor struct {
+		firstNodeID string
+		lastNodeID  string
+		workspace   string
+	}
+	prevByWorkspace := map[string]sessAnchor{}
+
+	for si, th := range threads {
+		sub, err := s.BuildReActGraph(ctx, th.ThreadID, mode, 0, perSessionLimit)
+		if err != nil || len(sub.Nodes) == 0 {
+			continue
+		}
+		prefix := fmt.Sprintf("S%d:", si)
+		idMap := make(map[string]string, len(sub.Nodes))
+		firstID, lastID := "", ""
+		for _, nd := range sub.Nodes {
+			newID := prefix + nd.ID
+			idMap[nd.ID] = newID
+			nd.ID = newID
+			nd.ThreadID = th.ThreadID
+			nd.SessionTitle = th.Title
+			nd.Workspace = th.Workspace
+			nd.SourceKind = th.SourceKind
+			if nd.Kind != "hyperedge" {
+				if firstID == "" {
+					firstID = newID
+				}
+				lastID = newID
+			}
+			out.Nodes = append(out.Nodes, nd)
+		}
+		for _, e := range sub.Edges {
+			src, ok1 := idMap[e.Source]
+			dst, ok2 := idMap[e.Target]
+			if !ok1 || !ok2 {
+				continue
+			}
+			edgeSeq++
+			e.ID = fmt.Sprintf("me-%d", edgeSeq)
+			e.ThreadID = th.ThreadID
+			e.Source = src
+			e.Target = dst
+			out.Edges = append(out.Edges, e)
+		}
+		out.Sessions = append(out.Sessions, th)
+		out.Stats.Sessions++
+		out.Stats.Artifacts += sub.Stats.Artifacts
+		out.Stats.Retained += sub.Stats.Retained
+		out.Stats.Pruned += sub.Stats.Pruned
+		out.Stats.Hyperedges += sub.Stats.Hyperedges
+		out.Stats.FnEdges += sub.Stats.FnEdges
+		out.Stats.Checkpoints += sub.Stats.Checkpoints
+		out.Stats.DiaryPinned += sub.Stats.DiaryPinned
+		out.Stats.Inactive += sub.Stats.Inactive
+		out.Stats.Delegations += sub.Stats.Delegations
+		out.TotalSteps += sub.TotalSteps
+
+		// Connect consecutive sessions sharing the same workspace with a subtle
+		// cross-session bridge so project constellations stay cohesive.
+		wsKey := workspaceClusterName(th.Workspace, th.SourceKind)
+		if prev, ok := prevByWorkspace[wsKey]; ok && prev.firstNodeID != "" && lastID != "" {
+			edgeSeq++
+			out.Edges = append(out.Edges, ReActEdge{
+				ID:     fmt.Sprintf("me-%d", edgeSeq),
+				Source: lastID,
+				Target: prev.firstNodeID,
+				Kind:   "continues",
+				Dashed: true,
+			})
+		}
+		if firstID != "" && lastID != "" {
+			prevByWorkspace[wsKey] = sessAnchor{firstNodeID: firstID, lastNodeID: lastID, workspace: wsKey}
+		}
+	}
 
 	return out, nil
 }

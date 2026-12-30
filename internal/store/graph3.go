@@ -262,7 +262,17 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				eAliases["E:"+aid] = id
 			}
 			ids = append(ids, pid)
-			nodes = append(nodes, GraphNode{ID: id, RawID: aid, Layer: "E", SubKind: kind, Label: firstLine(body, 46), Subtitle: fmt.Sprintf("step %d · %s", step, kind), Status: "visible",
+			subKind := kind
+			label := firstLine(body, 46)
+			if skills, rem := ParseInlineSkills(body, ""); len(skills) > 0 {
+				if rem == "" {
+					subKind = string(pgstore.HGToolCall)
+					label = firstLine("skill "+FormatInlineSkillSummary(skills), 46)
+				} else {
+					label = firstLine(rem, 46)
+				}
+			}
+			nodes = append(nodes, GraphNode{ID: id, RawID: aid, Layer: "E", SubKind: subKind, Label: label, Subtitle: fmt.Sprintf("step %d · %s", step, subKind), Status: "visible",
 				Properties: map[string]any{"session_id": sess, "artifact_id": aid, "step": step, "projection_id": pid, "source_id": source, "thread_id": thread, "byte_start": start, "byte_end": end, "digest": digest}})
 		}
 		if err := rows.Err(); err != nil {

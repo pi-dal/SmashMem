@@ -152,6 +152,7 @@ type application struct {
 	detailCameraKey                        string
 	graphDetailed                          bool
 	reactSelectedID                        string
+	reactFocusedThread                     string
 	reactInspectorTab                      string
 	reactShowPruned                        bool
 	reactFailed                            bool

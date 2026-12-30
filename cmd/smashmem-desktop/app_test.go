@@ -1507,3 +1507,202 @@ func TestSMASH46DesktopFeatures(t *testing.T) {
 		checkSurface(t, tt, fmt.Sprintf("s46-closure-sql-err-dark=%v", dark), dark)
 	}
 }
+
+func TestInlineSkillsRenderAsToolStrips(t *testing.T) {
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "desktop-inline-skills")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	step1Body := "Redesign the session graph with /sunbeam"
+	step2Body := "<inline_skills>\nThe following inline skill contents are already loaded. Do not load them again unless the user asks to inspect the source file.\n\n<skill name=\"sunbeam\" location=\"/Users/dev/.agents/skills/sunbeam/SKILL.md\">\nReferences are relative to /Users/dev/.agents/skills/sunbeam.\n\n# Sunbeam\n\nINLINE_SKILL_BODY_MARKER_SUNBEAM\nWarm ink on a light ground, one yellow.\n</skill>\n</inline_skills>"
+	step3Body := "<skill name=\"impeccable\" location=\"/Users/dev/.agents/skills/impeccable/SKILL.md\">\n# Impeccable\n\nINLINE_SKILL_BODY_MARKER_IMPECCABLE\nVerify both themes at 1040x680.\n</skill>\n\nAlso check light and dark contrast."
+	step4Body := "<skill>\n<name>codex-review</name>\n<path>/Users/dev/.codex/skills/codex-review/SKILL.md</path>\nINLINE_SKILL_BODY_MARKER_CODEX\n</skill>"
+	step5Body := "Updated graph layout and verified both themes."
+
+	line1 := `{"type":"message","id":"u1","message":{"role":"user","content":"Redesign the session graph with /sunbeam"}}` + "\n"
+	line2 := `{"type":"custom_message","id":"m2","customType":"inline-skill","display":true,"content":"<inline_skills>sunbeam</inline_skills>"}` + "\n"
+	line3 := "[user step=3] " + strings.ReplaceAll(step3Body, "\n", " ") + "\n"
+	line4 := "[user step=4] " + strings.ReplaceAll(step4Body, "\n", " ") + "\n"
+	line5 := "[assistant step=5] " + step5Body + "\n"
+	raw := []byte(line1 + line2 + line3 + line4 + line5)
+	if err := s.PG().PutSource(ctx, s.Scope(), "src-inline-demo", raw); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := []string{line1, line2, line3, line4, line5}
+	bodies := []string{step1Body, step2Body, step3Body, step4Body, step5Body}
+	isMetas := []bool{false, true, false, true, false}
+	off := 0
+	for i := range lines {
+		next := off + len(lines[i])
+		pid := fmt.Sprintf("proj-inline-%d", i+1)
+		aid := fmt.Sprintf("art-inline-%d", i+1)
+		if err := s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{
+			ID: pid, Source: "src-inline-demo", Start: off, End: next, Body: lines[i], IsMeta: isMetas[i],
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PG().PutArtifact(ctx, s.Scope(), "sess-inline-demo", pgstore.HGArtifact{
+			ID: aid, Kind: pgstore.HGMessage, Step: i + 1, Body: bodies[i], ProjectionID: pid,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		off = next
+	}
+	if err := s.PG().AppendHyperedge(ctx, s.Scope(), "sess-inline-demo", pgstore.Hyperedge{
+		ID: "he-inline-1", Step: 5, Vis: []string{"art-inline-1", "art-inline-3"}, Out: []string{"art-inline-5"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertThread(ctx, store.Thread{
+		ThreadID: "pi:inline-demo", SourceKind: "pi", SourceID: "src-inline-demo", SessionID: "sess-inline-demo",
+		Title: `<skill name="impeccable" location="/Users/dev/.agents/skills/impeccable…`,
+		Workspace: "/projects/SmashMem", TurnCount: 5, ArtifactCount: 5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.HomeDir = t.TempDir()
+	imp := importers.NewManager(s, cfg.Sources)
+	llmSvc := llm.New(s, cfg.LLM)
+	httpSrv := api.New(cfg, s, imp, llmSvc, "16.15")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	a := newApplication(ts.URL)
+	tt := ui.NewTester(a.view, 1180, 740)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.SetDark(false)
+	a.refreshAll()
+	waitCondition(t, tt, func() bool { return a.online })
+
+	captureDir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+
+	// Open Threads directory and verify legacy `<skill name="impeccable"...` title is cleaned.
+	a.selectPage(pageThreads)
+	waitCondition(t, tt, func() bool { return len(a.threads) == 1 })
+	savePNG(t, captureDir, "inline-skills-threads-list.png", tt)
+	if tt.HasText(`<skill name="impeccable"`) {
+		t.Errorf("raw <skill XML leaked into thread directory title: %v", tt.Texts())
+	}
+
+	// Open the conversation.
+	th := a.threads[0]
+	a.navigate(location{page: pageThreads, thread: &th})
+	waitCondition(t, tt, func() bool { return a.threadVerified && len(a.threadSteps) == 5 })
+	tt.SetDark(false)
+	tt.Frame()
+	savePNG(t, captureDir, "inline-skills-conversation-light.png", tt)
+	tt.SetDark(true)
+	tt.Frame()
+	savePNG(t, captureDir, "inline-skills-conversation-dark.png", tt)
+	tt.SetDark(false)
+	tt.Frame()
+
+	// 1. Inline skills must NOT render as plain messages or leak collapsed skill bodies / XML tags.
+	if tt.HasText("<inline_skills>") || tt.HasText("INLINE_SKILL_BODY_MARKER_SUNBEAM") || tt.HasText("INLINE_SKILL_BODY_MARKER_IMPECCABLE") || tt.HasText("INLINE_SKILL_BODY_MARKER_CODEX") {
+		t.Fatalf("inline skill raw XML or body rendered directly as message while collapsed: %v", tt.Texts())
+	}
+	// Counts: 3 actual messages (step 1 user, step 3 trailing user prompt, step 5 assistant) and 3 inline skills counted as tools.
+	if !tt.HasText("3 msgs") || !tt.HasText("3 tools") || !tt.HasText("Tools (3)") {
+		t.Fatalf("expected 3 msgs and 3 tools badges, got texts=%v", tt.Texts())
+	}
+	// User's actual prompt from combined step 3 must still render as a message!
+	if !tt.HasText("Also check light and dark contrast.") {
+		t.Fatalf("combined step lost user prompt text: %v", tt.Texts())
+	}
+	// Tool-like strips must show skill label and skill names.
+	for _, want := range []string{"skill", "sunbeam", "impeccable", "codex-review"} {
+		found := false
+		for _, txt := range tt.Texts() {
+			if strings.Contains(txt, want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing %q in collapsed inline skill tool strips: %v", want, tt.Texts())
+		}
+	}
+
+	// 2. Clicking an inline skill tool strip expands its content, and clicking again collapses it.
+	var sunbeamRow string
+	for _, txt := range tt.Texts() {
+		if strings.HasPrefix(txt, "sunbeam · ") {
+			sunbeamRow = txt
+			break
+		}
+	}
+	if sunbeamRow == "" {
+		t.Fatalf("could not find sunbeam skill summary row in %v", tt.Texts())
+	}
+	if err := tt.Click(sunbeamRow); err != nil {
+		t.Fatalf("click sunbeam strip: %v", err)
+	}
+	tt.Frame()
+	savePNG(t, captureDir, "inline-skills-expanded-light.png", tt)
+	foundExpanded := false
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "INLINE_SKILL_BODY_MARKER_SUNBEAM") {
+			foundExpanded = true
+			break
+		}
+	}
+	if !foundExpanded {
+		t.Fatalf("expanding sunbeam inline skill strip did not reveal skill content: %v", tt.Texts())
+	}
+
+	// 3. Toggling Tools hides inline skill strips while preserving real conversation messages.
+	if err := tt.Click("Tools (3)"); err != nil {
+		t.Fatalf("click Tools toggle: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Tools hidden") {
+		t.Fatalf("expected Tools hidden button label: %v", tt.Texts())
+	}
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "INLINE_SKILL_BODY_MARKER_SUNBEAM") || strings.Contains(txt, "codex-review") {
+			t.Fatalf("inline skill remained visible when Tools hidden: %q", txt)
+		}
+	}
+	if !tt.HasText("Redesign the session graph with /sunbeam") || !tt.HasText("Also check light and dark contrast.") || !tt.HasText("Updated graph layout and verified both themes.") {
+		t.Fatalf("hiding tools hid real user/assistant messages: %v", tt.Texts())
+	}
+
+	// 4. Session ReAct Graph classifies pure inline skill nodes as tool_call ("skill"), not "Message".
+	a.openReActSession("session", "pi:inline-demo", 0)
+	waitCondition(t, tt, func() bool { return !a.graphLoading && len(a.reactGraph.Nodes) >= 5 })
+	a.graphDetailed = true
+	tt.Frame()
+	savePNG(t, captureDir, "inline-skills-react-graph-light.png", tt)
+	for _, nd := range a.reactGraph.Nodes {
+		if nd.ArtifactID == "art-inline-2" || nd.ArtifactID == "art-inline-4" {
+			if nd.Kind != "tool_call" || nd.ToolName != "skill" {
+				t.Fatalf("expected inline skill node %s to be Kind=tool_call ToolName=skill, got Kind=%q ToolName=%q Title=%q", nd.ArtifactID, nd.Kind, nd.ToolName, nd.Title)
+			}
+		}
+	}
+	for _, dark := range []bool{false, true} {
+		tt.SetDark(dark)
+		for _, sz := range [][2]int{{1040, 680}, {1280, 760}} {
+			tt.SetSize(sz[0], sz[1])
+			tt.Frame()
+			checkSurface(t, tt, fmt.Sprintf("inline-skills-react-dark=%v-%dx%d", dark, sz[0], sz[1]), dark)
+		}
+	}
+}

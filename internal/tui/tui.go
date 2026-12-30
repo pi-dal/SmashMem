@@ -901,12 +901,32 @@ func (m Model) viewThreads(h int) string {
 
 		for _, st := range m.threadSteps {
 			isTool := st.Role == "tool_call" || st.Role == "tool_return"
-			if isTool && !m.showTools {
-				continue
-			}
 			anchor := fmt.Sprintf("#%d", st.Step)
 			if st.ByteEnd > st.ByteStart {
 				anchor = fmt.Sprintf("#%d %d..%dB", st.Step, st.ByteStart, st.ByteEnd)
+			}
+			if len(st.InlineSkills) > 0 {
+				if m.showTools {
+					for _, sk := range st.InlineSkills {
+						summary := sk.Name
+						if sk.Location != "" {
+							summary += " · " + store.ShortenHomePath(sk.Location)
+						}
+						if !m.expandTools {
+							lines = append(lines, toolHdr.Render("  ⚙ skill")+" "+stMuted.Render(clip(summary, max(10, innerW-19)))+" "+stDim.Render(anchor))
+						} else {
+							lines = append(lines, toolHdr.Render("  ⚙ skill · "+summary)+"  "+stDim.Render(anchor))
+							for _, wl := range wrapText(sk.Content, innerW-4) {
+								lines = append(lines, "    "+stMuted.Render(wl))
+							}
+						}
+					}
+				}
+				if isTool || strings.TrimSpace(st.Body) == "" {
+					continue
+				}
+			} else if isTool && !m.showTools {
+				continue
 			}
 			switch st.Role {
 			case "user":

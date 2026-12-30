@@ -13,6 +13,7 @@ import (
 
 type reactSimNode struct {
 	data        store.ReActNode
+	sessionIdx  int
 	x, y, z     float64
 	angle       float64
 	orbitR      float64
@@ -33,21 +34,32 @@ type reactSimEdge struct {
 	dstIdx int
 }
 
+type reactSessionOrbit struct {
+	threadID    string
+	title       string
+	fittedTitle string
+	titleWidth  float32
+	workspace   string
+	color       ui.Color
+	cx, cy, cz  float64
+	arcStart    float64
+	arcSpan     float64
+	innerRingR  float64
+	outerRingR  float64
+	members     []int
+}
+
 type reactCanvasState struct {
 	initialized bool
 	topoKey     string
 	is3D        bool
 	dark        bool
 
-	nodes     []reactSimNode
-	edges     []reactSimEdge
-	screenPts []projectedPoint
-
-	// Orbital arc guide parameters (grows smoothly from a crescent arc into a circle).
-	arcStart   float64
-	arcSpan    float64
-	innerRingR float64
-	outerRingR float64
+	nodes         []reactSimNode
+	edges         []reactSimEdge
+	orbits        []reactSessionOrbit
+	screenPts     []projectedPoint
+	focusedThread string
 
 	panX, panY           float64
 	zoom, targetZoom     float64
@@ -108,19 +120,22 @@ func (s *reactCanvasState) sync(
 	memoryMode bool,
 	showPruned bool,
 	selectedID string,
+	focusedThread string,
 	is3D bool,
 	dark bool,
 ) {
 	s.init()
 	s.reduceMotion = c.Preferences().ReduceMotion || c.Instant()
 	s.dark = dark
+	focusChanged := s.focusedThread != focusedThread
+	s.focusedThread = focusedThread
 	modeChanged := s.is3D != is3D
 	s.is3D = is3D
 
 	hidePruned := memoryMode && !showPruned
-	key := fmt.Sprintf("%s:%d:%d:%v:%d", rg.Thread.ThreadID, rg.WindowStart, len(rg.Nodes), hidePruned, len(rg.Edges))
+	key := fmt.Sprintf("%v:%s:%d:%d:%v:%d", rg.Merged, rg.Thread.ThreadID, len(rg.Sessions), len(rg.Nodes), hidePruned, len(rg.Edges))
 	if key != s.topoKey {
-		s.rebuild(rg, hidePruned)
+		s.rebuild(p, rg, hidePruned)
 		s.topoKey = key
 		s.ready = false
 		s.userInteracted = false
@@ -136,8 +151,24 @@ func (s *reactCanvasState) sync(
 		if s.width > 0 && s.height > 0 {
 			s.fitCamera(s.reduceMotion)
 		}
+	} else if focusChanged && len(s.orbits) > 1 && s.width > 0 && s.height > 0 {
+		if focusedThread != "" {
+			s.fitOrbit(focusedThread, s.reduceMotion)
+		} else {
+			s.fitCamera(s.reduceMotion)
+		}
 	}
 
+	// Refresh orbit colors & titles for active appearance.
+	for oi := range s.orbits {
+		ob := &s.orbits[oi]
+		ob.color = clusterTintColor(p, oi)
+		if ob.fittedTitle == "" && ob.title != "" {
+			ob.fittedTitle, ob.titleWidth = fitGraphLabel(c, ob.title, 156, 12, 500)
+		}
+	}
+
+	multi := len(s.orbits) > 1
 	for i := range s.nodes {
 		nd := &s.nodes[i]
 		nd.muted = memoryMode && !nd.data.Retained
@@ -149,20 +180,24 @@ func (s *reactCanvasState) sync(
 				nd.color = p.Danger
 			}
 		}
+		scale := 1.0
+		if multi {
+			scale = 0.78
+		}
 		switch nd.data.Kind {
 		case "hyperedge":
-			nd.radius = 6.0
+			nd.radius = 6.0 * scale
 		case "query", "message":
-			nd.radius = 11.5
+			nd.radius = 11.5 * scale
 		case "checkpoint":
-			nd.radius = 10.5
+			nd.radius = 10.5 * scale
 		default:
-			nd.radius = 9.5
+			nd.radius = 9.5 * scale
 		}
 
 		lbl := reactShortCanvasLabel(nd.data)
 		if nd.measuredFor != lbl {
-			nd.shortLabel, nd.labelWidth = fitGraphLabel(c, lbl, 146, 12, 500)
+			nd.shortLabel, nd.labelWidth = fitGraphLabel(c, lbl, 140, 12, 500)
 			nd.measuredFor = lbl
 		}
 	}
@@ -207,23 +242,42 @@ func reactShortCanvasLabel(n store.ReActNode) string {
 	}
 }
 
-// rebuild arranges the ReAct execution hypergraph along a growing circular arc
-// that naturally closes into a full circle as turns accumulate:
-//   - LLM hyperedge junctions ○ sit on the inner concentric orbit.
-//   - Business nodes sit on the outer orbit, with parallel siblings fanning
-//     radially onto concentric tracks and paired Function results continuing
-//     smoothly clockwise along the same track.
-//   - Every Vis(m) -> ○ hyperedge sweeps cleanly as an interior chord curve
-//     through the hollow center of the arc/circle.
-func (s *reactCanvasState) rebuild(rg store.ReActGraph, hidePruned bool) {
+// rebuild lays out either a single growing orbital arc/circle OR a merged
+// multi-session orbital constellation where every session forms its own
+// circular ReAct mini-orbit with interior chord hyperedges.
+func (s *reactCanvasState) rebuild(p deskColors, rg store.ReActGraph, hidePruned bool) {
 	index := map[string]int{}
 	nodes := make([]reactSimNode, 0, len(rg.Nodes))
+	orbitByThread := map[string]int{}
+	var orbits []reactSessionOrbit
+
 	for _, nd := range rg.Nodes {
 		if hidePruned && !nd.Retained {
 			continue
 		}
-		index[nd.ID] = len(nodes)
-		nodes = append(nodes, reactSimNode{data: nd})
+		tid := nd.ThreadID
+		if tid == "" {
+			tid = rg.Thread.ThreadID
+		}
+		oi, exists := orbitByThread[tid]
+		if !exists {
+			oi = len(orbits)
+			orbitByThread[tid] = oi
+			title := nd.SessionTitle
+			if title == "" {
+				title = rg.Thread.Title
+			}
+			orbits = append(orbits, reactSessionOrbit{
+				threadID:  tid,
+				title:     title,
+				workspace: nd.Workspace,
+				color:     clusterTintColor(p, oi),
+			})
+		}
+		ni := len(nodes)
+		index[nd.ID] = ni
+		nodes = append(nodes, reactSimNode{data: nd, sessionIdx: oi})
+		orbits[oi].members = append(orbits[oi].members, ni)
 	}
 
 	edges := make([]reactSimEdge, 0, len(rg.Edges))
@@ -243,103 +297,149 @@ func (s *reactCanvasState) rebuild(rg store.ReActGraph, hidePruned bool) {
 		}
 	}
 
-	// 1. Chronological topological ranks along the ReAct DAG.
-	rank := make([]int, len(nodes))
-	for pass := 0; pass < len(nodes)+2; pass++ {
-		changed := false
-		for _, e := range edges {
-			if rank[e.dstIdx] < rank[e.srcIdx]+1 {
-				rank[e.dstIdx] = rank[e.srcIdx] + 1
-				changed = true
-			}
+	multi := len(orbits) > 1
+	// Position each session's orbital center:
+	// - Single session: centered at (0, 0, 0).
+	// - Multiple sessions: arranged evenly around a grand constellation ring
+	//   so all sessions coexist harmoniously without overlap.
+	if multi {
+		count := len(orbits)
+		grandR := clampF(165+float64(count)*26, 210, 420)
+		if count == 2 {
+			grandR = 178
 		}
-		if !changed {
-			break
+		for oi := range orbits {
+			ang := -math.Pi/2 + float64(oi)/float64(count)*2*math.Pi
+			orbits[oi].cx = math.Cos(ang) * grandR
+			orbits[oi].cy = math.Sin(ang) * grandR
+			tier := 0.0
+			if count > 1 {
+				frac := float64(oi)/float64(count-1)*2.0 - 1.0
+				if oi%2 == 1 {
+					frac = -frac * 0.7
+				}
+				tier = frac * 78.0
+			}
+			orbits[oi].cz = tier
 		}
 	}
-	maxRank := 0
-	for i := range nodes {
-		nodes[i].rank = rank[i]
-		if rank[i] > maxRank {
-			maxRank = rank[i]
+
+	// Lay out each session's internal ReAct nodes along its own growing circular arc.
+	for oi := range orbits {
+		ob := &orbits[oi]
+		memberSet := make(map[int]bool, len(ob.members))
+		for _, idx := range ob.members {
+			memberSet[idx] = true
 		}
-	}
 
-	byRank := make([][]int, maxRank+1)
-	for i, nd := range nodes {
-		byRank[nd.rank] = append(byRank[nd.rank], i)
-	}
-	for r := range byRank {
-		sort.Slice(byRank[r], func(a, b int) bool {
-			na, nb := nodes[byRank[r][a]].data, nodes[byRank[r][b]].data
-			if na.Step != nb.Step {
-				return na.Step < nb.Step
+		// Local longest-path rank within this session.
+		for pass := 0; pass < len(ob.members)+2; pass++ {
+			changed := false
+			for _, e := range edges {
+				if e.data.Kind == "continues" || !memberSet[e.srcIdx] || !memberSet[e.dstIdx] {
+					continue
+				}
+				if nodes[e.dstIdx].rank < nodes[e.srcIdx].rank+1 {
+					nodes[e.dstIdx].rank = nodes[e.srcIdx].rank + 1
+					changed = true
+				}
 			}
-			return na.ID < nb.ID
-		})
-	}
-
-	// 2. Arc grows progressively from a graceful crescent (~165°) on short
-	//    sessions toward an almost-complete open circle (~320°) as steps grow.
-	span := clampF(1.75+float64(maxRank)*0.40, 2.35, 5.58)
-	start := -math.Pi/2 - span/2
-	innerR := clampF(92+float64(maxRank)*7.5, 108, 172)
-	outerR := innerR + 58
-
-	s.arcStart = start
-	s.arcSpan = span
-	s.innerRingR = innerR
-	s.outerRingR = outerR
-
-	radialTrack := make([]float64, len(nodes))
-	for r := 0; r <= maxRank; r++ {
-		row := byRank[r]
-		if len(row) == 0 {
-			continue
+			if !changed {
+				break
+			}
 		}
-		frac := 0.5
-		if maxRank > 0 {
-			frac = float64(r) / float64(maxRank)
-		}
-		theta := start + frac*span
 
-		// Assign concentric radial tracks for parallel siblings; paired Function
-		// Turn Results inherit their Tool Call's radial track so Function edges
-		// hug the circular orbit cleanly without crossing.
-		for j, idx := range row {
-			nd := &nodes[idx]
-			ang := theta
-			rad := outerR
-			switch {
-			case nd.data.Kind == "hyperedge":
-				rad = innerR
-			case fnParent[idx] >= 0:
-				rad = radialTrack[fnParent[idx]]
-			case len(row) > 1:
-				offset := (float64(j) - float64(len(row)-1)/2) * 38.0
-				rad = outerR + offset
-				// Tiny angular stagger keeps labels from colliding radially.
-				ang += (float64(j) - float64(len(row)-1)/2) * 0.06
+		maxRank := 0
+		for _, idx := range ob.members {
+			if nodes[idx].rank > maxRank {
+				maxRank = nodes[idx].rank
 			}
-			radialTrack[idx] = rad
-			nd.angle = ang
-			nd.orbitR = rad
-			nd.x = math.Cos(ang) * rad
-			nd.y = math.Sin(ang) * rad
-			// In 3D mode, the growing circle rises smoothly into an orbital helix.
-			roleLift := 0.0
-			switch nd.data.Kind {
-			case "hyperedge":
-				roleLift = -14
-			case "checkpoint":
-				roleLift = 22
+		}
+		byRank := make([][]int, maxRank+1)
+		for _, idx := range ob.members {
+			byRank[nodes[idx].rank] = append(byRank[nodes[idx].rank], idx)
+		}
+		for r := range byRank {
+			sort.Slice(byRank[r], func(a, b int) bool {
+				na, nb := nodes[byRank[r][a]].data, nodes[byRank[r][b]].data
+				if na.Step != nb.Step {
+					return na.Step < nb.Step
+				}
+				return na.ID < nb.ID
+			})
+		}
+
+		var span, innerR, outerR, trackGap float64
+		if multi {
+			span = clampF(2.1+float64(maxRank)*0.42, 2.5, 5.45)
+			innerR = clampF(46+float64(maxRank)*3.8, 52, 76)
+			outerR = innerR + 34
+			trackGap = 24.0
+		} else {
+			span = clampF(1.75+float64(maxRank)*0.40, 2.35, 5.58)
+			innerR = clampF(92+float64(maxRank)*7.5, 108, 172)
+			outerR = innerR + 58
+			trackGap = 38.0
+		}
+		start := -math.Pi/2 - span/2
+		ob.arcStart = start
+		ob.arcSpan = span
+		ob.innerRingR = innerR
+		ob.outerRingR = outerR
+
+		radialTrack := make(map[int]float64, len(ob.members))
+		for r := 0; r <= maxRank; r++ {
+			row := byRank[r]
+			if len(row) == 0 {
+				continue
 			}
-			nd.z = (frac-0.5)*110.0 + roleLift
+			frac := 0.5
+			if maxRank > 0 {
+				frac = float64(r) / float64(maxRank)
+			}
+			theta := start + frac*span
+			for j, idx := range row {
+				nd := &nodes[idx]
+				ang := theta
+				rad := outerR
+				switch {
+				case nd.data.Kind == "hyperedge":
+					rad = innerR
+				case fnParent[idx] >= 0 && memberSet[fnParent[idx]]:
+					rad = radialTrack[fnParent[idx]]
+				case len(row) > 1:
+					offset := (float64(j) - float64(len(row)-1)/2) * trackGap
+					rad = outerR + offset
+					ang += (float64(j) - float64(len(row)-1)/2) * 0.06
+				}
+				radialTrack[idx] = rad
+				nd.angle = ang
+				nd.orbitR = rad
+				nd.x = ob.cx + math.Cos(ang)*rad
+				nd.y = ob.cy + math.Sin(ang)*rad
+				if multi {
+					roleLift := 0.0
+					if nd.data.Kind == "hyperedge" {
+						roleLift = -8
+					}
+					nd.z = ob.cz + (frac-0.5)*36.0 + roleLift
+				} else {
+					roleLift := 0.0
+					switch nd.data.Kind {
+					case "hyperedge":
+						roleLift = -14
+					case "checkpoint":
+						roleLift = 22
+					}
+					nd.z = (frac-0.5)*110.0 + roleLift
+				}
+			}
 		}
 	}
 
 	s.nodes = nodes
 	s.edges = edges
+	s.orbits = orbits
 	s.screenPts = make([]projectedPoint, len(nodes))
 }
 
@@ -380,20 +480,61 @@ func (s *reactCanvasState) fitCamera(immediate bool) {
 	for _, nd := range s.nodes {
 		include(nd.x, nd.y, nd.z)
 	}
-	// Include center so crescent arcs stay gracefully framed around their orbit center.
-	include(0, 0, 0)
+	if len(s.orbits) == 1 {
+		include(0, 0, 0)
+	}
 
 	s.zoom, s.panX, s.panY = savedZ, savedPX, savedPY
 	s.yaw, s.pitch = savedYaw, savedPitch
 
-	availW := math.Max(120, s.width-184)
-	availH := math.Max(120, s.height-164)
+	padX := 184.0
+	padY := 164.0
+	if len(s.orbits) > 1 {
+		padX = 110.0
+		padY = 132.0
+	}
+	availW := math.Max(120, s.width-padX)
+	availH := math.Max(120, s.height-padY)
 	spanW := math.Max(100, maxX-minX)
 	spanH := math.Max(100, maxY-minY)
-	zoom := clampF(math.Min(availW/spanW, availH/spanH), 0.3, 1.28)
+	zoom := clampF(math.Min(availW/spanW, availH/spanH), 0.22, 1.28)
 	s.targetZoom = zoom
 	s.targetPanX = -(minX + maxX) / 2 * zoom
-	s.targetPanY = -(minY+maxY)/2*zoom - 14
+	s.targetPanY = -(minY+maxY)/2*zoom - 12
+	if immediate || s.reduceMotion {
+		s.zoom, s.panX, s.panY = s.targetZoom, s.targetPanX, s.targetPanY
+	}
+}
+
+// fitOrbit smoothly glides and zooms onto one focused session orbit while
+// keeping generous surrounding margin so blurred sibling sessions remain visible.
+func (s *reactCanvasState) fitOrbit(threadID string, immediate bool) {
+	if s.width <= 0 || s.height <= 0 {
+		return
+	}
+	var target *reactSessionOrbit
+	for i := range s.orbits {
+		if s.orbits[i].threadID == threadID {
+			target = &s.orbits[i]
+			break
+		}
+	}
+	if target == nil {
+		return
+	}
+	savedZ, savedPX, savedPY := s.zoom, s.panX, s.panY
+	s.zoom, s.panX, s.panY = 1, 0, 0
+	center := s.projectPoint(target.cx, target.cy, target.cz)
+	cx, cy := center.sx-s.width/2, center.sy-s.height/2
+	s.zoom, s.panX, s.panY = savedZ, savedPX, savedPY
+
+	span := (target.outerRingR + 58) * 2
+	availW := math.Max(160, s.width*0.62)
+	availH := math.Max(160, s.height*0.62)
+	zoom := clampF(math.Min(availW/span, availH/span), 0.75, 1.55)
+	s.targetZoom = zoom
+	s.targetPanX = -cx * zoom
+	s.targetPanY = -cy*zoom - 8
 	if immediate || s.reduceMotion {
 		s.zoom, s.panX, s.panY = s.targetZoom, s.targetPanX, s.targetPanY
 	}
@@ -457,8 +598,8 @@ func (s *reactCanvasState) screenRadius(i int) float64 {
 		persp := s.screenPts[i].scale / math.Max(0.25, s.zoom)
 		r *= clampF(persp, 0.65, 1.4)
 	}
-	r *= clampF(s.zoom, 0.68, 1.25)
-	return math.Max(4.5, r)
+	r *= clampF(s.zoom, 0.58, 1.25)
+	return math.Max(3.5, r)
 }
 
 func (s *reactCanvasState) hitTest(x, y float64) int {
@@ -469,7 +610,7 @@ func (s *reactCanvasState) hitTest(x, y float64) int {
 			break
 		}
 		pt := s.screenPts[i]
-		r := math.Max(13.0, s.screenRadius(i)+5)
+		r := math.Max(11.0, s.screenRadius(i)+5)
 		d := math.Hypot(x-pt.sx, y-pt.sy)
 		if d <= r && d < bestDist {
 			best, bestDist = i, d
@@ -511,7 +652,7 @@ func (s *reactCanvasState) zoomAt(x, y, factor float64, animated bool) {
 	if animated {
 		fromZoom, fromPX, fromPY = s.targetZoom, s.targetPanX, s.targetPanY
 	}
-	nextZoom := clampF(fromZoom*factor, 0.2, 4.0)
+	nextZoom := clampF(fromZoom*factor, 0.18, 4.5)
 	ratio := nextZoom / fromZoom
 	dx := x - (s.width/2 + fromPX)
 	dy := y - (s.height/2 + fromPY)
@@ -523,7 +664,7 @@ func (s *reactCanvasState) zoomAt(x, y, factor float64, animated bool) {
 	}
 }
 
-func (s *reactCanvasState) handleInput(ev ui.InputEvent, onSelect func(string)) bool {
+func (s *reactCanvasState) handleInput(ev ui.InputEvent, onSelect func(nodeID, threadID string)) bool {
 	x, y := float64(ev.X), float64(ev.Y)
 	switch ev.Kind {
 	case ui.InputPointerDown:
@@ -582,11 +723,12 @@ func (s *reactCanvasState) handleInput(ev ui.InputEvent, onSelect func(string)) 
 		if !dragged && ev.Button == 0 {
 			hit := s.hitTest(x, y)
 			if hit >= 0 && onSelect != nil {
-				onSelect(s.nodes[hit].data.ID)
+				nd := s.nodes[hit].data
+				onSelect(nd.ID, nd.ThreadID)
 			} else if hit < 0 && s.pressClicks >= 2 {
 				s.Fit()
 			} else if hit < 0 && onSelect != nil {
-				onSelect("")
+				onSelect("", "")
 			}
 		}
 		s.hovered = s.hitTest(x, y)
@@ -606,6 +748,12 @@ func (s *reactCanvasState) draw(pt *ui.Painter, r ui.Rect, p deskColors) {
 	if len(s.nodes) == 0 || !s.ready {
 		return
 	}
+	if len(s.screenPts) != len(s.nodes) {
+		s.screenPts = make([]projectedPoint, len(s.nodes))
+	}
+	for i, nd := range s.nodes {
+		s.screenPts[i] = s.projectPoint(nd.x, nd.y, nd.z)
+	}
 	pt.Clip(r, 0, func() {
 		s.paint(pt, r, p)
 	})
@@ -614,132 +762,203 @@ func (s *reactCanvasState) draw(pt *ui.Painter, r ui.Rect, p deskColors) {
 func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 	ox, oy := float64(r.X), float64(r.Y)
 	canvasBg := p.Canvas.Mix(p.Sidebar, 0.55)
-	centerPt := s.projectPoint(0, 0, 0)
-	centerX, centerY := centerPt.sx+ox, centerPt.sy+oy
+	multi := len(s.orbits) > 1
 
-	// 0. Subtle orbital guide arc (2D) or perspective ground ring + grid (3D).
-	if s.is3D {
-		minZ := math.Inf(1)
-		for _, nd := range s.nodes {
-			minZ = min(minZ, nd.z)
-		}
-		groundZ := minZ - 32.0
-		extent := s.outerRingR + 48
-		gridCol := p.Border.Alpha(0.35)
-		for i := -4; i <= 4; i++ {
-			t := float64(i) / 4.0
-			a := s.projectPoint(t*extent, -extent, groundZ)
-			b := s.projectPoint(t*extent, extent, groundZ)
-			drawSegment(pt, a.sx+ox, a.sy+oy, b.sx+ox, b.sy+oy, 0.75, gridCol)
-			c := s.projectPoint(-extent, t*extent, groundZ)
-			d := s.projectPoint(extent, t*extent, groundZ)
-			drawSegment(pt, c.sx+ox, c.sy+oy, d.sx+ox, d.sy+oy, 0.75, gridCol)
-		}
-		// Projected helical guide trace along the inner LLM orbit.
-		guide := new(ui.Path)
-		const segs = 48
-		for i := 0; i <= segs; i++ {
-			f := float64(i) / float64(segs)
-			ang := s.arcStart + f*s.arcSpan
-			z := (f-0.5)*110.0 - 14
-			gp := s.projectPoint(math.Cos(ang)*s.innerRingR, math.Sin(ang)*s.innerRingR, z)
-			if i == 0 {
-				guide.MoveTo(float32(gp.sx+ox), float32(gp.sy+oy))
-			} else {
-				guide.LineTo(float32(gp.sx+ox), float32(gp.sy+oy))
-			}
-		}
-		pt.StrokePath(guide, 1.0, p.BorderStrong.Alpha(0.35))
-	} else {
-		// Delicate hairline circular guide tracing the growing inner & outer orbit.
-		for _, spec := range []struct {
-			rad   float64
-			alpha float32
-		}{
-			{s.innerRingR, 0.34},
-			{s.outerRingR, 0.20},
-		} {
-			guide := new(ui.Path)
-			const segs = 56
-			for i := 0; i <= segs; i++ {
-				f := float64(i) / float64(segs)
-				ang := s.arcStart + f*s.arcSpan
-				gp := s.projectPoint(math.Cos(ang)*spec.rad, math.Sin(ang)*spec.rad, 0)
-				if i == 0 {
-					guide.MoveTo(float32(gp.sx+ox), float32(gp.sy+oy))
-				} else {
-					guide.LineTo(float32(gp.sx+ox), float32(gp.sy+oy))
-				}
-			}
-			pt.StrokePath(guide, 1.0, p.Border.Alpha(spec.alpha))
-		}
-	}
-
-	// Determine active spotlight node (selected or hovered).
-	focusIdx := -1
+	// Determine active session spotlight (blur all other sessions!) and node spotlight.
+	focusNode := -1
+	activeThread := s.focusedThread
 	for i, nd := range s.nodes {
 		if nd.selected {
-			focusIdx = i
+			focusNode = i
+			if activeThread == "" {
+				activeThread = nd.data.ThreadID
+			}
 			break
 		}
 	}
-	if focusIdx < 0 && s.hovered >= 0 {
-		focusIdx = s.hovered
+	if focusNode < 0 && s.hovered >= 0 {
+		focusNode = s.hovered
+		if activeThread == "" && multi {
+			activeThread = s.nodes[s.hovered].data.ThreadID
+		}
 	}
+	hasSessionFocus := multi && activeThread != ""
 	touchedNode := map[int]bool{}
-	if focusIdx >= 0 {
-		touchedNode[focusIdx] = true
+	if focusNode >= 0 {
+		touchedNode[focusNode] = true
 		for _, e := range s.edges {
-			if e.srcIdx == focusIdx || e.dstIdx == focusIdx {
+			if e.srcIdx == focusNode || e.dstIdx == focusNode {
 				touchedNode[e.srcIdx] = true
 				touchedNode[e.dstIdx] = true
 			}
 		}
 	}
 
-	// 1. Paint orbital chord hyperedges:
-	//    - Vis(m) -> ○ LLM_m sweeps cleanly through the open center (Holten chord bundling!)
-	//    - ○ LLM_m -> Out(m) fans smoothly outward toward the rim
-	//    - Function edges curve concentrically along the outer rim
+	// 0. Reference geometry:
+	//    - 3D perspective ground grid
+	//    - Soft orbital arc rings & session halos (non-focused sessions blur softly away!)
+	if s.is3D {
+		minX, minY, minZ := math.Inf(1), math.Inf(1), math.Inf(1)
+		maxX, maxY := math.Inf(-1), math.Inf(-1)
+		for _, nd := range s.nodes {
+			minX, maxX = min(minX, nd.x), max(maxX, nd.x)
+			minY, maxY = min(minY, nd.y), max(maxY, nd.y)
+			minZ = min(minZ, nd.z)
+		}
+		extent := math.Max(180, math.Max(maxX-minX, maxY-minY)*0.58+56)
+		midX, midY := (minX+maxX)/2, (minY+maxY)/2
+		groundZ := minZ - 34.0
+		gridCol := p.Border.Alpha(0.32)
+		for i := -4; i <= 4; i++ {
+			t := float64(i) / 4.0
+			a := s.projectPoint(midX+t*extent, midY-extent, groundZ)
+			b := s.projectPoint(midX+t*extent, midY+extent, groundZ)
+			drawSegment(pt, a.sx+ox, a.sy+oy, b.sx+ox, b.sy+oy, 0.75, gridCol)
+			c := s.projectPoint(midX-extent, midY+t*extent, groundZ)
+			d := s.projectPoint(midX+extent, midY+t*extent, groundZ)
+			drawSegment(pt, c.sx+ox, c.sy+oy, d.sx+ox, d.sy+oy, 0.75, gridCol)
+		}
+	}
+
+	orbitTitleBoxes := make([]ui.Rect, 0, len(s.orbits))
+	for oi := range s.orbits {
+		ob := &s.orbits[oi]
+		otherBlurred := hasSessionFocus && ob.threadID != activeThread
+		isFocusedOrbit := hasSessionFocus && ob.threadID == activeThread
+
+		if multi {
+			// Soft enclosing session halo circle + delicate inner LLM orbit ring.
+			haloR := ob.outerRingR + 24
+			halo := new(ui.Path)
+			topY := math.Inf(1)
+			topX := 0.0
+			const segs = 36
+			for i := 0; i <= segs; i++ {
+				ang := float64(i) / float64(segs) * 2 * math.Pi
+				gp := s.projectPoint(ob.cx+math.Cos(ang)*haloR, ob.cy+math.Sin(ang)*haloR, ob.cz)
+				px, py := gp.sx+ox, gp.sy+oy
+				if py < topY {
+					topY = py
+					topX = px
+				}
+				if i == 0 {
+					halo.MoveTo(float32(px), float32(py))
+				} else {
+					halo.LineTo(float32(px), float32(py))
+				}
+			}
+			halo.Close()
+
+			fillA := float32(0.045)
+			strokeA := float32(0.20)
+			if s.dark {
+				fillA = 0.07
+				strokeA = 0.25
+			}
+			if isFocusedOrbit {
+				fillA += 0.045
+				strokeA += 0.22
+			} else if otherBlurred {
+				fillA = 0.012
+				strokeA = 0.055
+			}
+			pt.FillPath(halo, ob.color.Alpha(fillA))
+			pt.StrokePath(halo, 1, ob.color.Alpha(strokeA))
+
+			// Session title cleanly above its orbital halo (hidden/faded on blurred other sessions).
+			if ob.fittedTitle != "" && !otherBlurred {
+				lx := float32(topX) - ob.titleWidth/2
+				ly := float32(topY) - 22
+				minLX := float32(ox + 12)
+				maxLX := float32(ox+float64(r.W)-12) - ob.titleWidth
+				if maxLX >= minLX {
+					lx = max(minLX, min(maxLX, lx))
+				}
+				col := ob.color.Mix(p.Muted, 0.30)
+				if isFocusedOrbit {
+					col = p.Ink
+				}
+				pt.RichText(lx, ly, 0, ui.Span{Text: ob.fittedTitle, Size: 12, Weight: 500, Color: col})
+				orbitTitleBoxes = append(orbitTitleBoxes, ui.Rect{X: lx - 6, Y: ly - 4, W: ob.titleWidth + 12, H: 20})
+			}
+		}
+
+		// Delicate inner & outer orbital arc traces.
+		arcAlpha := float32(0.32)
+		if otherBlurred {
+			arcAlpha = 0.05
+		}
+		guide := new(ui.Path)
+		const segs = 48
+		for i := 0; i <= segs; i++ {
+			f := float64(i) / float64(segs)
+			ang := ob.arcStart + f*ob.arcSpan
+			z := ob.cz
+			if !multi && s.is3D {
+				z = (f-0.5)*110.0 - 14
+			}
+			gp := s.projectPoint(ob.cx+math.Cos(ang)*ob.innerRingR, ob.cy+math.Sin(ang)*ob.innerRingR, z)
+			if i == 0 {
+				guide.MoveTo(float32(gp.sx+ox), float32(gp.sy+oy))
+			} else {
+				guide.LineTo(float32(gp.sx+ox), float32(gp.sy+oy))
+			}
+		}
+		pt.StrokePath(guide, 1.0, p.Border.Alpha(arcAlpha))
+	}
+
+	// 1. Paint orbital chord hyperedges & Function rim arcs & workspace bridges.
 	for _, e := range s.edges {
 		src, dst := s.nodes[e.srcIdx], s.nodes[e.dstIdx]
 		spA, spB := s.screenPts[e.srcIdx], s.screenPts[e.dstIdx]
 		x0, y0 := spA.sx+ox, spA.sy+oy
 		x1, y1 := spB.sx+ox, spB.sy+oy
 
+		ob := &s.orbits[src.sessionIdx]
+		cPt := s.projectPoint(ob.cx, ob.cy, ob.cz)
+		centerX, centerY := cPt.sx+ox, cPt.sy+oy
+
 		isMuted := src.muted || dst.muted
-		touchesFocus := focusIdx >= 0 && (e.srcIdx == focusIdx || e.dstIdx == focusIdx)
+		otherSessionBlurred := hasSessionFocus && (src.data.ThreadID != activeThread || dst.data.ThreadID != activeThread)
+		touchesFocusNode := focusNode >= 0 && (e.srcIdx == focusNode || e.dstIdx == focusNode)
 
 		var col ui.Color
 		var width float32
 		switch e.data.Kind {
+		case "continues":
+			col = p.BorderStrong.Alpha(0.28)
+			width = 1.0
 		case "context_input":
 			col = p.LayerE.Alpha(0.22)
-			width = 1.05
+			width = 1.0
 		case "submitted_input":
 			col = p.Ink.Alpha(0.32)
-			width = 1.25
+			width = 1.2
 		case "generated_output":
 			col = p.LayerE.Alpha(0.62)
-			width = 1.5
+			width = 1.45
 		case "function":
 			col = p.Warn.Alpha(0.80)
-			width = 1.7
+			width = 1.65
 		case "consumes_checkpoint":
 			col = p.Ink.Alpha(0.75)
-			width = 1.5
+			width = 1.45
 		case "history_anchor":
 			col = p.Muted.Alpha(0.55)
-			width = 1.2
+			width = 1.15
 		default:
 			col = p.Muted.Alpha(0.35)
-			width = 1.2
+			width = 1.15
 		}
 
-		if isMuted {
+		if otherSessionBlurred {
+			// Softly blur/fade every other session when one session is focused!
+			col = col.Alpha(0.05)
+			width = 0.85
+		} else if isMuted {
 			col = col.Alpha(0.14)
-		} else if focusIdx >= 0 {
-			if touchesFocus {
+		} else if focusNode >= 0 {
+			if touchesFocusNode {
 				switch e.data.Kind {
 				case "context_input", "submitted_input", "generated_output":
 					col = p.LayerE.Alpha(0.92)
@@ -748,7 +967,10 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 				default:
 					col = p.Ink.Alpha(0.92)
 				}
-				width = max(width+0.55, 1.95)
+				width = max(width+0.5, 1.9)
+			} else if hasSessionFocus {
+				// Inside the focused session, non-selected edges stay calmly readable.
+				col = col.Alpha(0.38)
 			} else {
 				col = col.Alpha(0.09)
 			}
@@ -762,30 +984,29 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 
 		switch e.data.Kind {
 		case "function":
-			// Concentric outer rim arc from Tool Call -> Turn Result.
 			midAng := (src.angle + dst.angle) / 2
 			midR := (src.orbitR + dst.orbitR) / 2
-			ctrlPt := s.projectPoint(math.Cos(midAng)*midR*1.04, math.Sin(midAng)*midR*1.04, (src.z+dst.z)/2)
+			ctrlPt := s.projectPoint(ob.cx+math.Cos(midAng)*midR*1.04, ob.cy+math.Sin(midAng)*midR*1.04, (src.z+dst.z)/2)
 			cx, cy := ctrlPt.sx+ox, ctrlPt.sy+oy
 			path.QuadTo(float32(cx), float32(cy), float32(x1), float32(y1))
 			pt.StrokePath(path, width, col)
 
-			// Crisp tangent chevron at the Turn Result end.
-			tx, ty := x1-cx, y1-cy
-			d := math.Hypot(tx, ty)
-			if d > 1 {
-				ux, uy := tx/d, ty/d
-				radB := s.screenRadius(e.dstIdx) + 4
-				tipX, tipY := x1-ux*radB, y1-uy*radB
-				arrow := new(ui.Path)
-				arrow.MoveTo(float32(tipX-ux*6-uy*3.5), float32(tipY-uy*6+ux*3.5))
-				arrow.LineTo(float32(tipX), float32(tipY))
-				arrow.LineTo(float32(tipX-ux*6+uy*3.5), float32(tipY-uy*6-ux*3.5))
-				pt.StrokePath(arrow, width, col)
+			if !otherSessionBlurred {
+				tx, ty := x1-cx, y1-cy
+				d := math.Hypot(tx, ty)
+				if d > 1 {
+					ux, uy := tx/d, ty/d
+					radB := s.screenRadius(e.dstIdx) + 3.5
+					tipX, tipY := x1-ux*radB, y1-uy*radB
+					arrow := new(ui.Path)
+					arrow.MoveTo(float32(tipX-ux*5.5-uy*3), float32(tipY-uy*5.5+ux*3))
+					arrow.LineTo(float32(tipX), float32(tipY))
+					arrow.LineTo(float32(tipX-ux*5.5+uy*3), float32(tipY-uy*5.5-ux*3))
+					pt.StrokePath(arrow, width, col)
+				}
 			}
 
 		case "context_input", "submitted_input":
-			// Interior chord bundled smoothly toward the center of the circle.
 			pull := 0.30
 			if e.data.Kind == "context_input" {
 				pull = 0.52
@@ -797,18 +1018,15 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			pt.StrokePath(path, width, col)
 
 		case "generated_output":
-			// Smooth outward radial curve from inner ○ LLM_m to outer Out(m) siblings.
 			midAng := (src.angle + dst.angle) / 2
 			midR := (src.orbitR + dst.orbitR) / 2
-			ctrlPt := s.projectPoint(math.Cos(midAng)*midR*0.95, math.Sin(midAng)*midR*0.95, (src.z+dst.z)/2)
+			ctrlPt := s.projectPoint(ob.cx+math.Cos(midAng)*midR*0.95, ob.cy+math.Sin(midAng)*midR*0.95, (src.z+dst.z)/2)
 			path.QuadTo(float32(ctrlPt.sx+ox), float32(ctrlPt.sy+oy), float32(x1), float32(y1))
 			pt.StrokePath(path, width, col)
 
 		default:
 			mx, my := (x0+x1)/2, (y0+y1)/2
-			cx := mx + (centerX-mx)*0.25
-			cy := my + (centerY-my)*0.25
-			path.QuadTo(float32(cx), float32(cy), float32(x1), float32(y1))
+			path.QuadTo(float32(mx), float32(my), float32(x1), float32(y1))
 			pt.StrokePath(path, width, col)
 		}
 	}
@@ -828,12 +1046,15 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		sp := s.screenPts[i]
 		cx, cy := sp.sx+ox, sp.sy+oy
 		rad := s.screenRadius(i)
-		dimmed := nd.muted || (focusIdx >= 0 && !touchedNode[i])
+		otherBlurred := hasSessionFocus && nd.data.ThreadID != activeThread
+		dimmed := nd.muted || otherBlurred || (!hasSessionFocus && focusNode >= 0 && !touchedNode[i])
 
 		if nd.data.Kind == "hyperedge" {
 			ringCol := p.LayerE
 			if nd.selected {
 				ringCol = p.Ink
+			} else if otherBlurred {
+				ringCol = p.Border.Alpha(0.28)
 			} else if dimmed {
 				ringCol = p.BorderStrong.Alpha(0.45)
 			}
@@ -843,9 +1064,9 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 				gapR := rad + 2.6
 				pt.Fill(ui.Rect{X: float32(cx - gapR), Y: float32(cy - gapR), W: float32(2 * gapR), H: float32(2 * gapR)}, canvasBg, float32(gapR))
 			}
-			outer := rad + 1.8
+			outer := rad + 1.6
 			pt.Fill(ui.Rect{X: float32(cx - outer), Y: float32(cy - outer), W: float32(2 * outer), H: float32(2 * outer)}, ringCol, float32(outer))
-			inner := max(2.2, rad-0.8)
+			inner := max(2.0, rad-0.8)
 			pt.Fill(ui.Rect{X: float32(cx - inner), Y: float32(cy - inner), W: float32(2 * inner), H: float32(2 * inner)}, canvasBg, float32(inner))
 			continue
 		}
@@ -853,13 +1074,15 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		fill := nd.color
 		if nd.selected {
 			fill = p.Ink
+		} else if otherBlurred {
+			fill = fill.Mix(canvasBg, 0.80)
 		} else if dimmed {
 			fill = fill.Mix(canvasBg, 0.65)
 		}
 		if len(nd.data.DiaryDocs) > 0 && !nd.selected && !dimmed {
-			haloR := rad + 4.0
+			haloR := rad + 3.6
 			pt.Fill(ui.Rect{X: float32(cx - haloR), Y: float32(cy - haloR), W: float32(2 * haloR), H: float32(2 * haloR)}, p.Ink.Alpha(0.24), float32(haloR))
-			gapR := rad + 2.4
+			gapR := rad + 2.2
 			pt.Fill(ui.Rect{X: float32(cx - gapR), Y: float32(cy - gapR), W: float32(2 * gapR), H: float32(2 * gapR)}, canvasBg, float32(gapR))
 		}
 		soften := float32(0)
@@ -869,11 +1092,17 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		drawSunbeamNode(pt, cx, cy, rad, fill, p.Ink, canvasBg, nd.selected, nd.hovered, soften)
 	}
 
-	// 3. Radially offset, collision-free labels:
-	//    - Outer business nodes place their label gently OUTSIDE the circle along
-	//      their radial outward vector (so interior chords stay 100% unobstructed!).
-	//    - Inner ○ LLM junctions place their quiet label slightly inward.
-	placed := make([]ui.Rect, 0, len(s.nodes))
+	// 3. Collision-free node thumbnail labels:
+	//    - In merged overview (no session focused): keep the canvas calm by showing
+	//      session titles above each halo + hovered node label (node thumbnails
+	//      snap into full view the instant you focus/click a session!).
+	//    - In single-session OR focused-session view: show crisp thumbnails on
+	//      every node of the focused session, while hiding blurred other-session labels!
+	if multi && !hasSessionFocus && s.hovered < 0 {
+		return
+	}
+
+	placed := append([]ui.Rect(nil), orbitTitleBoxes...)
 	labelOrder := make([]int, len(s.nodes))
 	for i := range labelOrder {
 		labelOrder[i] = i
@@ -906,12 +1135,18 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		if nd.shortLabel == "" {
 			continue
 		}
+		if multi && nd.data.ThreadID != activeThread && !nd.hovered {
+			continue
+		}
+		ob := &s.orbits[nd.sessionIdx]
+		cPt := s.projectPoint(ob.cx, ob.cy, ob.cz)
+		centerX, centerY := cPt.sx+ox, cPt.sy+oy
+
 		sp := s.screenPts[i]
 		cx, cy := sp.sx+ox, sp.sy+oy
 		rad := s.screenRadius(i)
-		dimmed := nd.muted || (focusIdx >= 0 && !touchedNode[i])
+		dimmed := nd.muted || (!hasSessionFocus && focusNode >= 0 && !touchedNode[i])
 
-		// Radial direction from orbit center to node.
 		dx, dy := cx-centerX, cy-centerY
 		d := math.Hypot(dx, dy)
 		ux, uy := 0.0, 1.0
@@ -920,11 +1155,9 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		}
 		var lx, ly float32
 		if nd.data.Kind == "hyperedge" {
-			// Tucked cleanly inward toward the hollow center, well clear of the ○ ring.
-			lx = float32(cx-ux*(rad+20)) - nd.labelWidth/2
-			ly = float32(cy-uy*(rad+20)) - 6
+			lx = float32(cx-ux*(rad+18)) - nd.labelWidth/2
+			ly = float32(cy-uy*(rad+18)) - 6
 		} else if math.Abs(ux) > 0.72 && math.Abs(uy) < 0.25 {
-			// Pure left or right flank of the circle: align outside the rim.
 			if ux > 0 {
 				lx = float32(cx + rad + 8)
 			} else {
@@ -932,7 +1165,6 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			}
 			ly = float32(cy - 6.5)
 		} else {
-			// Upper or lower arc: centered neatly above or below the node.
 			lx = float32(cx) - nd.labelWidth/2
 			if uy < 0 {
 				ly = float32(cy - rad - 18)
@@ -940,7 +1172,6 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 				ly = float32(cy + rad + 7)
 			}
 		}
-		// Keep every thumbnail label comfortably inside the canvas frame.
 		minLX := float32(ox + 12)
 		maxLX := float32(ox+float64(r.W)-12) - nd.labelWidth
 		if maxLX >= minLX {

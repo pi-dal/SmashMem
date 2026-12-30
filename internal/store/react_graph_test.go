@@ -113,3 +113,62 @@ func TestBuildReActGraphCompleteHyperedgesAndMemoryFilter(t *testing.T) {
 		t.Fatalf("expected ErrSessionUnavailable after withdrawal, got %v", err)
 	}
 }
+
+func TestBuildMergedReActGraphCombinesVisibleSessions(t *testing.T) {
+	srv, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srv.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srv.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "merged-react-test")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	now := time.Now()
+	for i, spec := range []struct {
+		tid, src, sess, title, ws string
+	}{
+		{"pi:s1", "src-s1", "sess-1", "Redesign orbital ReAct graph", "/Users/dev/SmashMem"},
+		{"pi:s2", "src-s2", "sess-2", "Add boot loading stage", "/Users/dev/SmashMem"},
+		{"codex:s3", "src-s3", "sess-3", "Verify Lean4 closure proofs", "/Users/dev/SMASH"},
+	} {
+		_ = s.PG().PutSource(ctx, s.Scope(), spec.src, []byte("raw "+spec.title))
+		_ = s.PG().PutArtifact(ctx, s.Scope(), spec.sess, pgstore.HGArtifact{ID: "q1", Kind: pgstore.HGMessage, Step: 1, Body: spec.title})
+		_ = s.PG().PutArtifact(ctx, s.Scope(), spec.sess, pgstore.HGArtifact{ID: "m1", Kind: pgstore.HGMessage, Step: 2, Body: "Done " + spec.title})
+		_ = s.PG().AppendHyperedge(ctx, s.Scope(), spec.sess, pgstore.Hyperedge{ID: "he1", Step: 2, Vis: []string{"q1"}, Out: []string{"m1"}})
+		_ = s.UpsertThread(ctx, store.Thread{
+			ThreadID: spec.tid, SourceKind: "pi", SourceID: spec.src, SessionID: spec.sess,
+			Title: spec.title, Workspace: spec.ws, TurnCount: 2, ArtifactCount: 2,
+			UpdatedAt: now.Add(-time.Duration(i) * time.Minute),
+		})
+	}
+
+	merged, err := s.BuildMergedReActGraph(ctx, "session", 10, 10)
+	if err != nil {
+		t.Fatalf("BuildMergedReActGraph: %v", err)
+	}
+	if !merged.Merged || merged.Stats.Sessions != 3 || len(merged.Sessions) != 3 {
+		t.Fatalf("expected 3 merged sessions, got merged=%v stats=%+v", merged.Merged, merged.Stats)
+	}
+	if len(merged.Nodes) != 9 {
+		t.Fatalf("expected 9 merged nodes (3 sessions x 3 nodes), got %d", len(merged.Nodes))
+	}
+	continuesCount := 0
+	for _, e := range merged.Edges {
+		if e.Kind == "continues" {
+			continuesCount++
+		}
+	}
+	if continuesCount != 1 {
+		t.Fatalf("expected 1 workspace continues bridge between s1 and s2, got %d", continuesCount)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/pi-dal/smashmem/internal/store"
 )
 
 // renderMarkdown renders headings, bullets, blockquotes, fenced code blocks, bold, italic, and inline code
@@ -145,6 +146,9 @@ func parseInlineSpans(s string, p deskColors, size float32, baseColor ui.Color) 
 
 // formatToolSummary converts raw JSON tool arguments (e.g. `bash {"cmd":"go test ./..."}`) into a clean human 1-line summary.
 func formatToolSummary(toolName, body string) string {
+	if skills, _ := store.ParseInlineSkills(body, ""); len(skills) > 0 {
+		return firstSingleLine(store.FormatInlineSkillSummary(skills), 96)
+	}
 	rest := strings.TrimSpace(body)
 	if toolName != "" && strings.HasPrefix(rest, toolName) {
 		rest = strings.TrimSpace(strings.TrimPrefix(rest, toolName))

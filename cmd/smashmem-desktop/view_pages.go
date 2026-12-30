@@ -43,6 +43,13 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 			t := a.selectedThread
 			msgCount, toolCount := 0, 0
 			for _, st := range a.threadSteps {
+				if len(st.InlineSkills) > 0 {
+					toolCount += len(st.InlineSkills)
+					if st.Role != "tool_call" && st.Role != "tool_return" && strings.TrimSpace(st.Body) != "" {
+						msgCount++
+					}
+					continue
+				}
 				if st.Role == "tool_call" || st.Role == "tool_return" {
 					toolCount++
 				} else {
@@ -120,10 +127,8 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 					for _, st := range a.threadSteps {
 						st := st
 						isTool := st.Role == "tool_call" || st.Role == "tool_return"
-						if isTool && !a.threadShowTools {
-							continue
-						}
-						if qMsg != "" && !strings.Contains(strings.ToLower(st.Body+" "+st.ToolName+" "+st.Role), qMsg) {
+						hasInlineSkills := len(st.InlineSkills) > 0
+						if !hasInlineSkills && isTool && !a.threadShowTools {
 							continue
 						}
 						anchorMeta := ""
@@ -132,6 +137,40 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 							if st.Digest != "" {
 								anchorMeta += " · " + st.Digest
 							}
+						}
+
+						if hasInlineSkills {
+							hasRemainingMsg := !isTool && strings.TrimSpace(st.Body) != ""
+							msgMatches := hasRemainingMsg && (qMsg == "" || strings.Contains(strings.ToLower(st.Body+" "+st.Role), qMsg))
+							renderedAny := false
+							if a.threadShowTools {
+								for idx, sk := range st.InlineSkills {
+									sk := sk
+									if qMsg != "" && !msgMatches && !strings.Contains(strings.ToLower("skill "+sk.Name+" "+sk.Location+" "+sk.Content), qMsg) {
+										continue
+									}
+									stripAnchor := ""
+									if idx == 0 && !hasRemainingMsg {
+										stripAnchor = anchorMeta
+									}
+									a.renderInlineSkillStrip(c, p, st.ID, idx, sk, stripAnchor)
+									renderedAny = true
+								}
+							}
+							if !hasRemainingMsg || !msgMatches {
+								if renderedAny && a.threadShowProv && st.ProjectionID != "" {
+									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+										components.Icon(c, lucide.Link()).Size(14, 14).TextColor(p.LayerM0)
+										ui.Text(c, st.ProjectionID).FontSize(12).TextColor(p.Muted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Selectable()
+										quietButton(c, p, lucide.GitGraph(), fmt.Sprintf("Trace step %d", st.Step), func() {
+											a.openGraphNode(store.ExecutionNodeID(t.SessionID, st.ID))
+										})
+									})
+								}
+								continue
+							}
+						} else if qMsg != "" && !strings.Contains(strings.ToLower(st.Body+" "+st.ToolName+" "+st.Role), qMsg) {
+							continue
 						}
 
 						switch st.Role {
@@ -249,6 +288,64 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 				})
 			})
 		})
+	})
+}
+
+func (a *application) renderInlineSkillStrip(c *ui.Context, p deskColors, stepID string, idx int, sk store.InlineSkill, anchorMeta string) {
+	stripKey := fmt.Sprintf("step-%s-skill-%d", stepID, idx)
+	expanded := a.expandedTools[stripKey]
+	summary, meta := summarizeInlineSkill(sk)
+	headerSummary := summary
+	if expanded && strings.TrimSpace(sk.Name) != "" {
+		headerSummary = strings.TrimSpace(sk.Name)
+	}
+	chev := lucide.ChevronRight()
+	if expanded {
+		chev = lucide.ChevronDown()
+	}
+	ui.Column(c.Key(stripKey)).FillWidth().Padding(8, 12).Gap(6).Radius(10).
+		Background(p.ToolSurface).Border(1, p.Border).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
+			Cursor(ui.CursorPointer).OnClick(func() {
+			a.expandedTools[stripKey] = !a.expandedTools[stripKey]
+		}).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(7).MinWidth(0).Grow(1).Children(func() {
+				components.Icon(c, chev).Size(13, 13).TextColor(p.Tertiary)
+				ui.Box(c).Size(6, 6).Radius(999).Background(p.LayerE).Shrink(0)
+				ui.Text(c, "skill").Font("JetBrains Mono").FontSize(12).FontWeight(600).TextColor(p.Ink).Shrink(0)
+				ui.Text(c, headerSummary).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").Grow(1)
+			})
+			if meta != "" {
+				ui.Text(c, meta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).Shrink(0)
+			}
+			if anchorMeta != "" {
+				ui.Text(c, anchorMeta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).Shrink(0)
+			}
+		})
+		if expanded {
+			ui.Column(c).FillWidth().Gap(6).Padding(8, 2, 2, 20).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Children(func() {
+				name := strings.TrimSpace(sk.Name)
+				if name != "" {
+					ui.Column(c).FillWidth().Gap(2).Children(func() {
+						ui.Text(c, "name").Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
+						ui.Text(c, name).Font("JetBrains Mono").FontSize(12).LineHeight(1.4).TextColor(p.Ink).Selectable()
+					})
+				}
+				if loc := store.ShortenHomePath(sk.Location); loc != "" {
+					ui.Column(c).FillWidth().Gap(2).Children(func() {
+						ui.Text(c, "location").Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
+						ui.Text(c, loc).Font("JetBrains Mono").FontSize(12).LineHeight(1.4).TextColor(p.Ink).Selectable()
+					})
+				}
+				body := strings.TrimSpace(sk.Content)
+				if body != "" {
+					if len(body) > 16000 {
+						body = body[:16000] + "\n… (truncated at 16 KiB)"
+					}
+					ui.Text(c, body).Font("JetBrains Mono").FontSize(12).LineHeight(1.45).TextColor(p.Muted).Selectable()
+				}
+			})
+		}
 	})
 }
 

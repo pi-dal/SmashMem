@@ -987,13 +987,27 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 		sess.Metadata["tool_outcomes"] = toolOutcomes
 	}
 
-	title := strings.TrimSpace(sess.Title)
+	title := store.CleanInlineSkillTitle(strings.TrimSpace(sess.Title))
 	if title == "" {
+		var fallbackSkillTitle string
 		for _, t := range sess.Turns {
 			if t.Role == "user" && !t.IsMeta && strings.TrimSpace(t.Body) != "" {
+				if skills, rem := store.ParseInlineSkills(t.Body, ""); len(skills) > 0 {
+					if rem != "" {
+						title = truncateText(rem, 72)
+						break
+					}
+					if fallbackSkillTitle == "" {
+						fallbackSkillTitle = store.CleanInlineSkillTitle(t.Body)
+					}
+					continue
+				}
 				title = truncateText(strings.TrimSpace(t.Body), 72)
 				break
 			}
+		}
+		if title == "" {
+			title = fallbackSkillTitle
 		}
 	}
 	if title == "" {
@@ -1344,13 +1358,27 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 	}
 	sess.Metadata["compaction_checkpoints"] = ckptRev
 
-	title := strings.TrimSpace(sess.Title)
+	title := store.CleanInlineSkillTitle(strings.TrimSpace(sess.Title))
 	if title == "" {
+		var fallbackSkillTitle string
 		for _, la := range lifted.Artifacts {
 			if la.Role == "user" && !la.IsMeta && normalizeTurnBranchState(la.BranchState) == pgstore.BranchActive && strings.TrimSpace(la.Content) != "" {
+				if skills, rem := store.ParseInlineSkills(la.Content, ""); len(skills) > 0 {
+					if rem != "" {
+						title = truncateText(rem, 72)
+						break
+					}
+					if fallbackSkillTitle == "" {
+						fallbackSkillTitle = store.CleanInlineSkillTitle(la.Content)
+					}
+					continue
+				}
 				title = truncateText(strings.TrimSpace(la.Content), 72)
 				break
 			}
+		}
+		if title == "" {
+			title = fallbackSkillTitle
 		}
 	}
 	if title == "" {

@@ -412,6 +412,98 @@ func TestReActExecutionHypergraphView(t *testing.T) {
 	}
 	savePNG(t, dir, "session-circle-14-light.png", tt)
 	checkSurface(t, tt, "session-circle-14-light", false)
+
+	// Test merged multi-session view (no pagination) + click session to blur all others!
+	a.reactFocusedThread = ""
+	a.reactSelectedID = ""
+	a.history = append(a.history, location{page: pageGraph, graph: graphLocation{scope: "session"}})
+	a.historyIndex = len(a.history) - 1
+	a.reactGraph = store.ReActGraph{
+		Mode:   "session",
+		Merged: true,
+		Thread: store.Thread{ThreadID: "pi:m1", SourceKind: "pi", Title: "Redesign ReAct Orbital Graph", Workspace: "/Users/dev/SmashMem", ArtifactCount: 6},
+		Sessions: []store.Thread{
+			{ThreadID: "pi:m1", SourceKind: "pi", Title: "Redesign ReAct Orbital Graph", Workspace: "/Users/dev/SmashMem", ArtifactCount: 6},
+			{ThreadID: "pi:m2", SourceKind: "pi", Title: "Apple Developer ID Notarization", Workspace: "/Users/dev/SmashMem", ArtifactCount: 4},
+			{ThreadID: "codex:m3", SourceKind: "codex", Title: "Verify Lean4 Closure Parity", Workspace: "/Users/dev/SMASH", ArtifactCount: 4},
+			{ThreadID: "agy:m4", SourceKind: "agy", Title: "BEAM 1M Context Benchmarks", Workspace: "/Users/dev/SMASH", ArtifactCount: 4},
+		},
+		Stats: store.ReActStats{Sessions: 4, Artifacts: 14, Retained: 10, Pruned: 4, Hyperedges: 5, FnEdges: 4},
+		Nodes: []store.ReActNode{
+			// Session 1
+			{ID: "S0:q", ThreadID: "pi:m1", SessionTitle: "Redesign ReAct Orbital Graph", Kind: "query", Step: 1, Title: "Query", Body: "Make orbital arc graph", Retained: true},
+			{ID: "S0:h1", ThreadID: "pi:m1", SessionTitle: "Redesign ReAct Orbital Graph", Kind: "hyperedge", Step: 2, Title: "LLM 1", VisIDs: []string{"q"}, OutIDs: []string{"c1", "c2"}, Retained: true},
+			{ID: "S0:c1", ThreadID: "pi:m1", SessionTitle: "Redesign ReAct Orbital Graph", Kind: "tool_call", Step: 2, Title: "read", ToolName: "read", Body: `read {"path":"DESIGN.md"}`, Retained: false},
+			{ID: "S0:c2", ThreadID: "pi:m1", SessionTitle: "Redesign ReAct Orbital Graph", Kind: "tool_call", Step: 2, Title: "edit", ToolName: "edit", Body: `edit {"path":"react_canvas.go"}`, Retained: true},
+			{ID: "S0:r1", ThreadID: "pi:m1", SessionTitle: "Redesign ReAct Orbital Graph", Kind: "turn_result", Step: 3, Title: "Result", Body: "Sunbeam spec", Retained: false},
+			{ID: "S0:r2", ThreadID: "pi:m1", SessionTitle: "Redesign ReAct Orbital Graph", Kind: "turn_result", Step: 3, Title: "Result", Body: "Updated orbital layout", Retained: true},
+			{ID: "S0:h2", ThreadID: "pi:m1", SessionTitle: "Redesign ReAct Orbital Graph", Kind: "hyperedge", Step: 4, Title: "LLM 2", VisIDs: []string{"q", "c1", "c2", "r1", "r2"}, OutIDs: []string{"m"}, Retained: true},
+			{ID: "S0:m", ThreadID: "pi:m1", SessionTitle: "Redesign ReAct Orbital Graph", Kind: "message", Step: 4, Title: "Message", Body: "Done orbital ReAct graph", Retained: true, DiaryDocs: []string{"mem-1"}},
+			// Session 2
+			{ID: "S1:q", ThreadID: "pi:m2", SessionTitle: "Apple Developer ID Notarization", Kind: "query", Step: 1, Title: "Query", Body: "Sign and notarize app", Retained: true},
+			{ID: "S1:h1", ThreadID: "pi:m2", SessionTitle: "Apple Developer ID Notarization", Kind: "hyperedge", Step: 2, Title: "LLM 1", VisIDs: []string{"q"}, OutIDs: []string{"c1"}, Retained: true},
+			{ID: "S1:c1", ThreadID: "pi:m2", SessionTitle: "Apple Developer ID Notarization", Kind: "tool_call", Step: 2, Title: "bash", ToolName: "bash", Body: `bash {"command":"asc notarization submit"}`, Retained: true},
+			{ID: "S1:r1", ThreadID: "pi:m2", SessionTitle: "Apple Developer ID Notarization", Kind: "turn_result", Step: 3, Title: "Result", Body: "Accepted", Retained: true},
+			// Session 3
+			{ID: "S2:q", ThreadID: "codex:m3", SessionTitle: "Verify Lean4 Closure Parity", Kind: "query", Step: 1, Title: "Query", Body: "Run verify_closure_parity.py", Retained: true},
+			{ID: "S2:h1", ThreadID: "codex:m3", SessionTitle: "Verify Lean4 Closure Parity", Kind: "hyperedge", Step: 2, Title: "LLM 1", VisIDs: []string{"q"}, OutIDs: []string{"c1"}, Retained: true},
+			{ID: "S2:c1", ThreadID: "codex:m3", SessionTitle: "Verify Lean4 Closure Parity", Kind: "tool_call", Step: 2, Title: "bash", ToolName: "bash", Body: `bash {"command":"python3 formal/verify_closure_parity.py"}`, Retained: true},
+			{ID: "S2:r1", ThreadID: "codex:m3", SessionTitle: "Verify Lean4 Closure Parity", Kind: "turn_result", Step: 3, Title: "Result", Body: "520/520 parity passed", Retained: true},
+			// Session 4
+			{ID: "S3:q", ThreadID: "agy:m4", SessionTitle: "BEAM 1M Context Benchmarks", Kind: "query", Step: 1, Title: "Query", Body: "Inspect BEAM 1M scores", Retained: true},
+			{ID: "S3:h1", ThreadID: "agy:m4", SessionTitle: "BEAM 1M Context Benchmarks", Kind: "hyperedge", Step: 2, Title: "LLM 1", VisIDs: []string{"q"}, OutIDs: []string{"m"}, Retained: true},
+			{ID: "S3:m", ThreadID: "agy:m4", SessionTitle: "BEAM 1M Context Benchmarks", Kind: "message", Step: 2, Title: "Message", Body: "81.66% on BEAM 1M", Retained: true},
+		},
+		Edges: []store.ReActEdge{
+			{Source: "S0:q", Target: "S0:h1", Kind: "submitted_input", ThreadID: "pi:m1"},
+			{Source: "S0:h1", Target: "S0:c1", Kind: "generated_output", ThreadID: "pi:m1"},
+			{Source: "S0:h1", Target: "S0:c2", Kind: "generated_output", ThreadID: "pi:m1"},
+			{Source: "S0:c1", Target: "S0:r1", Kind: "function", ThreadID: "pi:m1"},
+			{Source: "S0:c2", Target: "S0:r2", Kind: "function", ThreadID: "pi:m1"},
+			{Source: "S0:q", Target: "S0:h2", Kind: "context_input", ThreadID: "pi:m1"},
+			{Source: "S0:r1", Target: "S0:h2", Kind: "submitted_input", ThreadID: "pi:m1"},
+			{Source: "S0:r2", Target: "S0:h2", Kind: "submitted_input", ThreadID: "pi:m1"},
+			{Source: "S0:h2", Target: "S0:m", Kind: "generated_output", ThreadID: "pi:m1"},
+			{Source: "S1:q", Target: "S1:h1", Kind: "submitted_input", ThreadID: "pi:m2"},
+			{Source: "S1:h1", Target: "S1:c1", Kind: "generated_output", ThreadID: "pi:m2"},
+			{Source: "S1:c1", Target: "S1:r1", Kind: "function", ThreadID: "pi:m2"},
+			{Source: "S2:q", Target: "S2:h1", Kind: "submitted_input", ThreadID: "codex:m3"},
+			{Source: "S2:h1", Target: "S2:c1", Kind: "generated_output", ThreadID: "codex:m3"},
+			{Source: "S2:c1", Target: "S2:r1", Kind: "function", ThreadID: "codex:m3"},
+			{Source: "S3:q", Target: "S3:h1", Kind: "submitted_input", ThreadID: "agy:m4"},
+			{Source: "S3:h1", Target: "S3:m", Kind: "generated_output", ThreadID: "agy:m4"},
+			{Source: "S1:r1", Target: "S0:q", Kind: "continues", Dashed: true},
+			{Source: "S3:m", Target: "S2:q", Kind: "continues", Dashed: true},
+		},
+	}
+	for range 2 {
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	if tt.HasText("Prev") || tt.HasText("Next") {
+		t.Fatal("ReAct graph should not show pagination buttons")
+	}
+	if !tt.HasText("All sessions") {
+		t.Fatalf("merged overview should show All sessions: %v", tt.Texts())
+	}
+	savePNG(t, dir, "merged-all-sessions-light.png", tt)
+	checkSurface(t, tt, "merged-all-sessions-light", false)
+
+	// Focus one session -> blurs all other 3 sessions in place!
+	if err := tt.Click("Redesign ReAct Orbital Graph"); err != nil {
+		t.Fatalf("click session to focus: %v", err)
+	}
+	tt.Frame()
+	if a.reactFocusedThread != "pi:m1" {
+		t.Fatalf("expected focused thread pi:m1, got %q", a.reactFocusedThread)
+	}
+	savePNG(t, dir, "merged-focused-one-session-light.png", tt)
+	checkSurface(t, tt, "merged-focused-one-session-light", false)
+
+	tt.SetDark(true)
+	tt.Frame()
+	savePNG(t, dir, "merged-focused-one-session-dark.png", tt)
+	checkSurface(t, tt, "merged-focused-one-session-dark", true)
 }
 
 func TestFocusedEvidenceChecksActualProjection(t *testing.T) {

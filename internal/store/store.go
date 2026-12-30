@@ -745,6 +745,7 @@ func (s *Store) ThreadPage(ctx context.Context, sourceKind, query string, limit,
 			return nil, 0, err
 		}
 		_ = json.Unmarshal(meta, &t.Metadata)
+		t.Title = CleanInlineSkillTitle(t.Title)
 		out = append(out, t)
 	}
 	if err := rows.Err(); err != nil {
@@ -783,6 +784,7 @@ func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgsto
 		return Thread{}, nil, err
 	}
 	_ = json.Unmarshal(meta, &t.Metadata)
+	t.Title = CleanInlineSkillTitle(t.Title)
 
 	rows, err := s.db.Query(ctx, `
 		SELECT artifact_id, kind, step_idx, body, entities, COALESCE(projection_id, '')
@@ -852,16 +854,17 @@ func (s *Store) admittedProjections(ctx context.Context, ids []string) (map[stri
 
 // ThreadStep is an enriched Layer-E / M0 conversation turn for rich GUI & TUI session previews.
 type ThreadStep struct {
-	ID           string `json:"id"`
-	Step         int    `json:"step"`
-	Role         string `json:"role"` // user | assistant | tool_call | tool_return | system
-	Kind         string `json:"kind"` // message | tool_call | tool_return | checkpoint
-	ToolName     string `json:"tool_name,omitempty"`
-	Body         string `json:"body"`
-	ProjectionID string `json:"projection_id,omitempty"`
-	ByteStart    int    `json:"byte_start"`
-	ByteEnd      int    `json:"byte_end"`
-	Digest       string `json:"digest,omitempty"`
+	ID           string        `json:"id"`
+	Step         int           `json:"step"`
+	Role         string        `json:"role"` // user | assistant | tool_call | tool_return | system
+	Kind         string        `json:"kind"` // message | tool_call | tool_return | checkpoint
+	ToolName     string        `json:"tool_name,omitempty"`
+	Body         string        `json:"body"`
+	InlineSkills []InlineSkill `json:"inline_skills,omitempty"`
+	ProjectionID string        `json:"projection_id,omitempty"`
+	ByteStart    int           `json:"byte_start"`
+	ByteEnd      int           `json:"byte_end"`
+	Digest       string        `json:"digest,omitempty"`
 }
 
 // GetThreadSteps returns ordered, role-enriched conversation turns joined with M0 byte anchors.
@@ -918,11 +921,22 @@ func (s *Store) threadSteps(ctx context.Context, t Thread, arts []pgstore.HGArti
 		role := inferStepRole(string(a.Kind), pm.body, a.Step)
 		body := strings.TrimSpace(a.Body)
 		toolName := ""
+		var inlineSkills []InlineSkill
 		if role == "tool_call" {
 			if sp := strings.IndexByte(body, ' '); sp > 0 {
 				toolName = body[:sp]
 			} else {
 				toolName = body
+			}
+		} else if role != "tool_return" {
+			if skills, rem := ParseInlineSkills(body, pm.body); len(skills) > 0 {
+				inlineSkills = skills
+				if rem == "" {
+					role = "tool_call"
+					toolName = "skill"
+				} else {
+					body = rem
+				}
 			}
 		}
 		shortDig := pm.digest
@@ -936,6 +950,7 @@ func (s *Store) threadSteps(ctx context.Context, t Thread, arts []pgstore.HGArti
 			Kind:         string(a.Kind),
 			ToolName:     toolName,
 			Body:         body,
+			InlineSkills: inlineSkills,
 			ProjectionID: a.ProjectionID,
 			ByteStart:    pm.start,
 			ByteEnd:      pm.end,

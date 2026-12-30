@@ -31,4 +31,18 @@ func TestFormatExecHelpers(t *testing.T) {
 	if got := cleanMarkdownPreview("## Closure Verification\n- Verified **REPEATABLE READ**", 40); got != "Closure Verification" {
 		t.Errorf("cleanMarkdownPreview = %q", got)
 	}
+
+	skillBody := "<inline_skills>\n<skill name=\"sunbeam\" location=\"/Users/dev/.agents/skills/sunbeam/SKILL.md\">\n# Sunbeam\nTokens and surfaces.\n</skill>\n</inline_skills>"
+	if got := formatToolArgShort("skill", skillBody, 24); got != "sunbeam" {
+		t.Errorf("formatToolArgShort(skill) = %q, want sunbeam", got)
+	}
+	if got := formatToolSummary("skill", skillBody); !strings.Contains(got, "sunbeam") || !strings.Contains(got, "~/.agents/skills/sunbeam/SKILL.md") {
+		t.Errorf("formatToolSummary(skill) = %q", got)
+	}
+	if spairs, ok := parseToolCallArgs("skill", skillBody); !ok || len(spairs) < 2 || spairs[0][1] != "sunbeam" {
+		t.Errorf("parseToolCallArgs(skill) = ok=%v pairs=%v", ok, spairs)
+	}
+	if got := cleanMarkdownPreview("<skill name=\"impeccable\" location=\"/x/SKILL.md\">\n# Impeccable\n</skill>\n\nAudit dark mode contrast", 48); got != "Audit dark mode contrast" {
+		t.Errorf("cleanMarkdownPreview(combined skill) = %q", got)
+	}
 }

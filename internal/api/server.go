@@ -632,9 +632,22 @@ func (s *Server) handleSessionDirectoryGraph(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleReActGraph(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	threadID := strings.TrimSpace(q.Get("thread_id"))
+	mode := q.Get("mode")
+	if threadID == "" && q.Get("merged") != "0" {
+		sessions := queryInt(r, "sessions", 10)
+		perSession := queryInt(r, "per_session", 10)
+		g, err := s.store.BuildMergedReActGraph(r.Context(), mode, sessions, perSession)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, g)
+		return
+	}
 	offset := queryInt(r, "offset", 0)
-	limit := queryInt(r, "limit", 16)
-	g, err := s.store.BuildReActGraph(r.Context(), q.Get("thread_id"), q.Get("mode"), offset, limit)
+	limit := queryInt(r, "limit", 40)
+	g, err := s.store.BuildReActGraph(r.Context(), threadID, mode, offset, limit)
 	if err != nil {
 		if errors.Is(err, store.ErrSessionUnavailable) {
 			writeErr(w, 404, err)

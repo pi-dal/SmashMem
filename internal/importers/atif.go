@@ -15,6 +15,7 @@ import (
 
 	"github.com/buildsense-ai/pledge-mem/core/tracelift"
 	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/pi-dal/smashmem/internal/store"
 )
 
 // DefaultEvictedBacktraceBudget is SMASH #47's 24 KiB wave-stratified evicted backtrace budget.
@@ -324,5 +325,5 @@ func isControlPlaneMetaText(text string) bool {
 			return true
 		}
 	}
-	return false
+	return store.IsPureInlineSkill(t, "")
 }

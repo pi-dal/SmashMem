@@ -6,11 +6,45 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/pi-dal/smashmem/internal/store"
 )
+
+// summarizeInlineSkill formats a scannable 1-line summary and line/byte metadata
+// for an inline skill tool strip.
+func summarizeInlineSkill(sk store.InlineSkill) (summary, meta string) {
+	name := strings.TrimSpace(sk.Name)
+	if name == "" {
+		name = "inline-skill"
+	}
+	if sk.Location != "" {
+		summary = name + " · " + store.ShortenHomePath(sk.Location)
+	} else if preview := cleanMarkdownPreview(sk.Content, 56); preview != "" && !strings.EqualFold(preview, name) {
+		summary = name + " · " + preview
+	} else {
+		summary = name
+	}
+	content := strings.TrimSpace(sk.Content)
+	if content != "" {
+		lines := strings.Split(content, "\n")
+		unit := "lines"
+		if len(lines) == 1 {
+			unit = "line"
+		}
+		meta = fmt.Sprintf("%d\u00A0%s · %s", len(lines), unit, formatByteCount(len(content)))
+	}
+	return firstSingleLine(summary, 96), meta
+}
 
 // formatToolArgShort extracts a concise human-readable target (filename or
 // short command) from a tool call body for compact graph labels and trace rows.
 func formatToolArgShort(toolName, body string, maxChars int) string {
+	if skills, _ := store.ParseInlineSkills(body, ""); len(skills) > 0 {
+		if len(skills) == 1 {
+			return firstSingleLine(skills[0].Name, maxChars)
+		}
+		return firstSingleLine(fmt.Sprintf("%s +%d", skills[0].Name, len(skills)-1), maxChars)
+	}
 	s := formatToolSummary(toolName, body)
 	if s == "" {
 		return ""
@@ -28,6 +62,23 @@ func formatToolArgShort(toolName, body string, maxChars int) string {
 // parseToolCallArgs parses structured JSON arguments from a tool call body
 // into stable sorted key/value pairs for Inspector and Thread rendering.
 func parseToolCallArgs(toolName, body string) ([][2]string, bool) {
+	if skills, _ := store.ParseInlineSkills(body, ""); len(skills) > 0 {
+		var pairs [][2]string
+		for i, sk := range skills {
+			keyPrefix := ""
+			if len(skills) > 1 {
+				keyPrefix = fmt.Sprintf("[%d] ", i+1)
+			}
+			pairs = append(pairs, [2]string{keyPrefix + "skill", sk.Name})
+			if sk.Location != "" {
+				pairs = append(pairs, [2]string{keyPrefix + "location", store.ShortenHomePath(sk.Location)})
+			}
+			if strings.TrimSpace(sk.Content) != "" {
+				pairs = append(pairs, [2]string{keyPrefix + "instructions", sk.Content})
+			}
+		}
+		return pairs, len(pairs) > 0
+	}
 	rest := strings.TrimSpace(body)
 	if toolName != "" && strings.HasPrefix(rest, toolName) {
 		rest = strings.TrimSpace(strings.TrimPrefix(rest, toolName))
@@ -170,6 +221,13 @@ func previewOutputLines(body string, maxLines, maxChars int) (preview string, tr
 
 // cleanMarkdownPreview strips leading markdown decoration for crisp 1-line thumbnails.
 func cleanMarkdownPreview(body string, maxChars int) string {
+	if skills, rem := store.ParseInlineSkills(body, ""); len(skills) > 0 {
+		if rem != "" {
+			body = rem
+		} else {
+			return firstSingleLine("skill · "+store.FormatInlineSkillSummary(skills), maxChars)
+		}
+	}
 	replacer := strings.NewReplacer("**", "", "__", "", "`", "")
 	for _, ln := range strings.Split(body, "\n") {
 		t := strings.TrimSpace(ln)

@@ -43,6 +43,7 @@ func (a *application) refreshGraph() {
 	a.graphData = store.ThreeLayerGraph{}
 	a.reactGraph = store.ReActGraph{}
 	a.reactSelectedID = ""
+	a.reactFocusedThread = ""
 	a.reactFailed = false
 	a.graphLoading, a.graphFailed = true, false
 	a.errMsg = ""
@@ -98,7 +99,7 @@ func (a *application) openReActSession(scope, threadID string, offset int) {
 
 func (a *application) loadDiary(request uint64, route graphLocation) {
 	if route.root() && (route.scope == "session" || route.scope == "memory") {
-		rg, err := a.fetchReAct(route.scope, route.reactThread, route.reactOffset)
+		rg, err := a.fetchReAct(route.scope, route.reactThread)
 		a.post(func() {
 			if request != a.graphRequest {
 				return
@@ -112,6 +113,7 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 			}
 			a.reactGraph = rg
 			a.reactState = reactCanvasState{}
+			a.reactFocusedThread = route.reactThread
 		})
 		return
 	}
@@ -120,8 +122,8 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 	var fallbackReAct store.ReActGraph
 	if err == nil && route.root() && route.scope == "" && route.query == "" && route.selected == "" && len(g.Nodes) == 0 {
 		// Align with SMASH §3.1 & Catslog §04-05: when no Diary projections exist
-		// yet, open directly on the latest visible Session ReAct Graph.
-		if rg, rerr := a.fetchReAct("session", "", 0); rerr == nil && len(rg.Nodes) > 0 {
+		// yet, open directly on the unified merged Session ReAct Graph (no pagination).
+		if rg, rerr := a.fetchReAct("session", ""); rerr == nil && len(rg.Nodes) > 0 {
 			fallbackReAct = rg
 		}
 	}
@@ -138,6 +140,7 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 		if len(fallbackReAct.Nodes) > 0 {
 			a.reactGraph = fallbackReAct
 			a.reactState = reactCanvasState{}
+			a.reactFocusedThread = ""
 			return
 		}
 		a.graphData = g
@@ -159,24 +162,20 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 	})
 }
 
-func (a *application) fetchReAct(mode, threadID string, offset int) (store.ReActGraph, error) {
+func (a *application) fetchReAct(mode, threadID string) (store.ReActGraph, error) {
 	var rg store.ReActGraph
-	path := fmt.Sprintf("/api/v1/graph/react?mode=%s&offset=%d&limit=16&thread_id=%s",
-		url.QueryEscape(mode), max(0, offset), url.QueryEscape(threadID))
+	path := fmt.Sprintf("/api/v1/graph/react?mode=%s&sessions=10&per_session=10&thread_id=%s",
+		url.QueryEscape(mode), url.QueryEscape(threadID))
 	err := a.getJSON(path, &rg)
 	return rg, err
 }
 
 func (a *application) setGraphScope(scope string) {
 	if scope == "session" || scope == "memory" {
-		// Preserve current session & window when switching between Session Graph
-		// and its Memory Graph filter so the user sees the exact same graph being cleaned.
+		// Preserve current merged / explicit session scope when switching between
+		// Session Graph and its Memory Graph filter.
 		cur := a.graphLocation()
-		tid := cur.reactThread
-		if tid == "" {
-			tid = a.reactGraph.Thread.ThreadID
-		}
-		a.openReActSession(scope, tid, cur.reactOffset)
+		a.openReActSession(scope, cur.reactThread, 0)
 		return
 	}
 	a.navigate(location{page: pageGraph, graph: graphLocation{scope: scope}})

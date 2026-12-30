@@ -97,12 +97,43 @@ func reactRetentionLabel(reason string) string {
 	}
 }
 
-func reactStatusSummary(rg store.ReActGraph, memoryMode bool) string {
+func (a *application) activeReActThread(rg store.ReActGraph) store.Thread {
+	tid := a.reactFocusedThread
+	if tid == "" && a.reactSelectedID != "" {
+		for _, nd := range rg.Nodes {
+			if nd.ID == a.reactSelectedID && nd.ThreadID != "" {
+				tid = nd.ThreadID
+				break
+			}
+		}
+	}
+	if tid != "" {
+		for _, th := range rg.Sessions {
+			if th.ThreadID == tid {
+				return th
+			}
+		}
+		for _, th := range rg.RecentThreads {
+			if th.ThreadID == tid {
+				return th
+			}
+		}
+	}
+	return rg.Thread
+}
+
+func reactStatusSummary(rg store.ReActGraph, focusedThread string, memoryMode bool) string {
 	var stats string
-	if memoryMode {
+	if rg.Merged && rg.Stats.Sessions > 1 && focusedThread == "" {
+		if memoryMode {
+			stats = fmt.Sprintf("%d\u00A0sessions  ·  %d\u00A0retained  ·  %d\u00A0pruned", rg.Stats.Sessions, rg.Stats.Retained, rg.Stats.Pruned)
+		} else {
+			stats = fmt.Sprintf("%d\u00A0sessions  ·  %d\u00A0steps  ·  %d\u00A0LLM", rg.Stats.Sessions, rg.Stats.Artifacts, rg.Stats.Hyperedges)
+		}
+	} else if memoryMode {
 		stats = fmt.Sprintf("%d\u00A0retained  ·  %d\u00A0pruned", rg.Stats.Retained, rg.Stats.Pruned)
 	} else {
-		stats = fmt.Sprintf("Steps %d–%d of %d  ·  %d\u00A0LLM", rg.WindowStart, rg.WindowEnd, rg.TotalSteps, rg.Stats.Hyperedges)
+		stats = fmt.Sprintf("%d\u00A0steps  ·  %d\u00A0LLM", rg.Stats.Artifacts, rg.Stats.Hyperedges)
 	}
 	if rg.Stats.Inactive > 0 {
 		stats += fmt.Sprintf("  ·  %d\u00A0rewound", rg.Stats.Inactive)
@@ -125,7 +156,7 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 	rg := a.reactGraph
 	memoryMode := a.isMemoryFilterGraph()
 	state := &a.reactState
-	state.sync(c, p, rg, memoryMode, a.reactShowPruned, a.reactSelectedID, a.graph3D, c.Theme().Dark)
+	state.sync(c, p, rg, memoryMode, a.reactShowPruned, a.reactSelectedID, a.reactFocusedThread, a.graph3D, c.Theme().Dark)
 
 	frame := styleGraphStage(ui.Box(c).Fill(), p, a.graph3D)
 	frame.Children(func() {
@@ -134,8 +165,13 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 			state.hovered = -1
 		}
 		state.nav.Handle(c, canvas, state.handleNavigate, func(ev ui.InputEvent) bool {
-			return state.handleInput(ev, func(id string) {
-				a.reactSelectedID = id
+			return state.handleInput(ev, func(nodeID, threadID string) {
+				a.reactSelectedID = nodeID
+				if nodeID == "" {
+					a.reactFocusedThread = ""
+				} else if threadID != "" {
+					a.reactFocusedThread = threadID
+				}
 			})
 		})
 		canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
@@ -143,7 +179,7 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 		})
 
 		// Quiet borderless status caption (Sunbeam: say it once, no box clutter).
-		stats := reactStatusSummary(rg, memoryMode)
+		stats := reactStatusSummary(rg, a.reactFocusedThread, memoryMode)
 		if hid := state.Hovered(); hid != "" {
 			for _, nd := range rg.Nodes {
 				if nd.ID == hid {
@@ -169,7 +205,7 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 		ui.Text(c, stats).Absolute().Bottom(18).Left(18).PassThrough().
 			FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").MaxWidth(320)
 
-		// Single compact Sunbeam Raised Floating HUD at bottom-right.
+		// Single compact Sunbeam Raised Floating HUD at bottom-right (no pagination).
 		hud := ui.Row(c.Key("react-canvas-hud")).Absolute().Bottom(12).Right(12).
 			AlignItems(ui.Center).Padding(6).Gap(6)
 		sunbeam.PanelSurface(c, hud).Gradient(p.Card, p.Canvas, 180).Border(1, p.Border).Radius(22).TextColor(p.Ink).
@@ -185,16 +221,6 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 							a.reactShowPruned = !a.reactShowPruned
 						})
 					}
-					if rg.WindowStart > 1 {
-						quietButton(c, p, lucide.ChevronLeft(), "Prev", func() {
-							a.openReActSession(a.activeGraphTab(), rg.Thread.ThreadID, max(0, rg.WindowStart-1-16))
-						})
-					}
-					if rg.HasMore {
-						quietButton(c, p, lucide.ChevronRight(), "Next", func() {
-							a.openReActSession(a.activeGraphTab(), rg.Thread.ThreadID, rg.WindowEnd)
-						})
-					}
 					quietButton(c, p, lucide.Maximize(), "Fit graph", state.Fit)
 					refresh := ui.ButtonBase(c.Key("react-hud-refresh")).Size(32, 32).Radius(16).Center().Shrink(0).
 						Label("Refresh graph").Tooltip("Refresh graph").Cursor(ui.CursorPointer).OnClick(a.refreshGraph)
@@ -207,11 +233,18 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 }
 
 // renderDetailedReActFlow renders the structured card-based flow.View version
-// of the Session / Memory ReAct hypergraph when the Detailed switch is enabled.
+// of the focused (or primary) Session / Memory ReAct hypergraph when Detailed is on.
 func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 	rg := a.reactGraph
 	memoryMode := a.isMemoryFilterGraph()
 	hidePruned := memoryMode && !a.reactShowPruned
+
+	// When merged across multiple sessions, scope Detailed card flow to the
+	// focused session (or newest session) so cards remain crisp and legible.
+	targetThread := a.reactFocusedThread
+	if targetThread == "" && rg.Merged {
+		targetThread = rg.Thread.ThreadID
+	}
 
 	included := make(map[string]bool, len(rg.Nodes))
 	data := flow.Data{
@@ -219,6 +252,9 @@ func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 		Edges: make([]flow.Edge, 0, len(rg.Edges)),
 	}
 	for _, nd := range rg.Nodes {
+		if targetThread != "" && nd.ThreadID != "" && nd.ThreadID != targetThread {
+			continue
+		}
 		if hidePruned && !nd.Retained {
 			continue
 		}
@@ -402,7 +438,7 @@ func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 			}
 		})
 
-		stats := reactStatusSummary(rg, memoryMode)
+		stats := reactStatusSummary(rg, targetThread, memoryMode)
 		ui.Text(c, stats).Absolute().Bottom(18).Left(18).PassThrough().FontSize(12).TextColor(p.Muted).SingleLine()
 
 		hud := ui.Row(c.Key("react-detail-hud")).Absolute().Bottom(12).Right(12).AlignItems(ui.Center).Padding(6).Gap(6)
@@ -417,16 +453,6 @@ func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 						quietButton(c, p, nil, label, func() {
 							a.reactShowPruned = !a.reactShowPruned
 							a.detailCameraKey = ""
-						})
-					}
-					if rg.WindowStart > 1 {
-						quietButton(c, p, lucide.ChevronLeft(), "Prev", func() {
-							a.openReActSession(a.activeGraphTab(), rg.Thread.ThreadID, max(0, rg.WindowStart-1-16))
-						})
-					}
-					if rg.HasMore {
-						quietButton(c, p, lucide.ChevronRight(), "Next", func() {
-							a.openReActSession(a.activeGraphTab(), rg.Thread.ThreadID, rg.WindowEnd)
 						})
 					}
 					quietButton(c, p, lucide.Maximize(), "Fit graph", a.detailFlow.Fit)
@@ -621,15 +647,16 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 		})
 
 		// Group 2: Primary navigation & paired Function jump
-		if rg.Thread.ThreadID != "" || pairedReturn[sel.ID] != "" || pairedCall[sel.ID] != "" || sel.ChildSessionID != "" {
+		selTh := a.activeReActThread(rg)
+		if selTh.ThreadID != "" || pairedReturn[sel.ID] != "" || pairedCall[sel.ID] != "" || sel.ChildSessionID != "" {
 			ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
 				if retID := pairedReturn[sel.ID]; retID != "" {
 					primaryButton(c, p, "View output", func() { a.reactSelectedID = retID })
 				} else if callID := pairedCall[sel.ID]; callID != "" {
 					primaryButton(c, p, "View tool call", func() { a.reactSelectedID = callID })
-				} else if rg.Thread.ThreadID != "" {
+				} else if selTh.ThreadID != "" {
 					primaryButton(c, p, "Open conversation", func() {
-						th := rg.Thread
+						th := selTh
 						a.navigate(location{page: pageThreads, thread: &th})
 					})
 				}
@@ -638,15 +665,15 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 						a.openReActSession(a.activeGraphTab(), sel.ChildSessionID, 0)
 					})
 				}
-				if (pairedReturn[sel.ID] != "" || pairedCall[sel.ID] != "") && rg.Thread.ThreadID != "" {
+				if (pairedReturn[sel.ID] != "" || pairedCall[sel.ID] != "") && selTh.ThreadID != "" {
 					quietButton(c, p, lucide.MessagesSquare(), "Conversation", func() {
-						th := rg.Thread
+						th := selTh
 						a.navigate(location{page: pageThreads, thread: &th})
 					})
 				}
-				if sel.ArtifactID != "" && rg.Thread.SessionID != "" {
+				if sel.ArtifactID != "" && selTh.SessionID != "" {
 					quietButton(c, p, lucide.GitGraph(), "Trace to M0", func() {
-						a.openGraphNode(store.ExecutionNodeID(rg.Thread.SessionID, sel.ArtifactID))
+						a.openGraphNode(store.ExecutionNodeID(selTh.SessionID, sel.ArtifactID))
 					})
 				}
 			})
@@ -685,11 +712,13 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 						}
 						vid := vid
 						label := vid
+						targetNodeID := "A:" + vid
 						if nd, ok := byArtifact[vid]; ok {
 							label = fmt.Sprintf("#%d %s", nd.Step, reactTraceSnippet(nd))
+							targetNodeID = nd.ID
 						}
 						row := ui.Row(c.Key("vis-"+vid)).FillWidth().Padding(4, 6).Radius(6).Cursor(ui.CursorPointer).OnClick(func() {
-							a.reactSelectedID = "A:" + vid
+							a.reactSelectedID = targetNodeID
 						})
 						if row.Hovered() {
 							row.Background(p.CardHover)
@@ -704,11 +733,13 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 					for _, oid := range sel.OutIDs {
 						oid := oid
 						label := oid
+						targetNodeID := "A:" + oid
 						if nd, ok := byArtifact[oid]; ok {
 							label = fmt.Sprintf("#%d %s", nd.Step, reactTraceSnippet(nd))
+							targetNodeID = nd.ID
 						}
 						row := ui.Row(c.Key("out-"+oid)).FillWidth().Padding(6, 8).Radius(8).Cursor(ui.CursorPointer).OnClick(func() {
-							a.reactSelectedID = "A:" + oid
+							a.reactSelectedID = targetNodeID
 						})
 						if row.Hovered() {
 							row.Background(p.CardHover)
@@ -848,18 +879,73 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 		return
 	}
 
-	// Overview: current session + Execution Trace / Sessions switcher.
-	if rg.Thread.ThreadID != "" {
+	// Overview: Merged all-sessions atlas OR focused single-session Trace.
+	multiMerged := rg.Merged && len(rg.Sessions) > 1
+	if multiMerged && a.reactFocusedThread == "" {
 		ui.Column(c).FillWidth().Gap(6).Children(func() {
-			ui.Text(c, rg.Thread.Title).FontSize(18).FontWeight(500).LineHeight(1.3).TextColor(p.Ink)
-			meta := rg.Thread.SourceKind
-			if rg.Thread.Workspace != "" {
-				meta += " · " + shortWorkspaceName(rg.Thread.Workspace)
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				sectionTitle(c, p, "All sessions")
+				ui.Spacer(c)
+				ui.Row(c).Height(22).Padding(0, 8).Radius(11).Center().Background(p.Well).Children(func() {
+					ui.Text(c, fmt.Sprint(len(rg.Sessions))).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine()
+				})
+			})
+			ui.Text(c, "All recent sessions merged in one graph. Click any session or node to focus it and fade the rest.").FontSize(13).LineHeight(1.5).TextColor(p.Muted)
+		})
+		ui.Column(c).FillWidth().Gap(3).Children(func() {
+			for i, th := range rg.Sessions {
+				th := th
+				dotCol := clusterTintColor(p, i)
+				row := ui.Row(c.Key("ms-"+th.ThreadID)).FillWidth().AlignItems(ui.Start).Padding(9, 10).Radius(10).Gap(10).
+					Focusable().Cursor(ui.CursorPointer).OnClick(func() {
+					a.reactFocusedThread = th.ThreadID
+					a.reactSelectedID = ""
+					a.reactInspectorTab = "trace"
+				})
+				if row.Hovered() || row.FocusVisible() {
+					row.Background(p.Well)
+				}
+				row.Children(func() {
+					ui.Box(c).Size(8, 8).Radius(4).Margin(5, 0, 0, 0).Shrink(0).Background(dotCol)
+					ui.Column(c).MinWidth(0).Grow(1).Gap(2).Children(func() {
+						ui.Text(c, th.Title).FontSize(13.5).FontWeight(500).LineHeight(1.35).MaxLines(2).Ellipsis("…").TextColor(p.Ink)
+						meta := th.SourceKind
+						if th.Workspace != "" {
+							meta += " · " + shortWorkspaceName(th.Workspace)
+						}
+						meta += fmt.Sprintf(" · %d\u00A0steps", th.ArtifactCount)
+						ui.Text(c, meta).FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…")
+					})
+				})
 			}
-			if memoryMode {
-				meta += fmt.Sprintf(" · %d/%d retained", rg.Stats.Retained, rg.Stats.Artifacts)
+		})
+		return
+	}
+
+	activeTh := a.activeReActThread(rg)
+	if activeTh.ThreadID != "" {
+		ui.Column(c).FillWidth().Gap(6).Children(func() {
+			if multiMerged {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					quietButton(c, p, lucide.ArrowLeft(), "All sessions", func() {
+						a.reactFocusedThread = ""
+						a.reactSelectedID = ""
+					})
+				})
+			}
+			ui.Text(c, activeTh.Title).FontSize(18).FontWeight(500).LineHeight(1.3).TextColor(p.Ink)
+			meta := activeTh.SourceKind
+			if activeTh.Workspace != "" {
+				meta += " · " + shortWorkspaceName(activeTh.Workspace)
+			}
+			if !multiMerged {
+				if memoryMode {
+					meta += fmt.Sprintf(" · %d/%d retained", rg.Stats.Retained, rg.Stats.Artifacts)
+				} else {
+					meta += fmt.Sprintf(" · %d steps", rg.TotalSteps)
+				}
 			} else {
-				meta += fmt.Sprintf(" · %d steps", rg.TotalSteps)
+				meta += fmt.Sprintf(" · %d steps", activeTh.ArtifactCount)
 			}
 			if rg.Stats.Inactive > 0 {
 				meta += fmt.Sprintf(" · %d rewound", rg.Stats.Inactive)
@@ -876,28 +962,31 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 
 		ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
 			primaryButton(c, p, "Open conversation", func() {
-				th := rg.Thread
+				th := activeTh
 				a.navigate(location{page: pageThreads, thread: &th})
 			})
 			quietButton(c, p, lucide.Sparkles(), "Distill", func() {
-				a.requestProposals("/api/v1/llm/distill/" + url.PathEscape(rg.Thread.ThreadID))
+				a.requestProposals("/api/v1/llm/distill/" + url.PathEscape(activeTh.ThreadID))
 			})
 		})
 	}
 
-	showSessions := a.reactInspectorTab == "sessions" || len(rg.Nodes) == 0
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
-		pillTab(c, p, "Trace", !showSessions, func() { a.reactInspectorTab = "trace" })
-		if len(rg.RecentThreads) > 0 {
+	showSessions := !multiMerged && (a.reactInspectorTab == "sessions" || len(rg.Nodes) == 0)
+	if !multiMerged && len(rg.RecentThreads) > 0 {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
+			pillTab(c, p, "Trace", !showSessions, func() { a.reactInspectorTab = "trace" })
 			pillTab(c, p, fmt.Sprintf("Sessions (%d)", len(rg.RecentThreads)), showSessions, func() { a.reactInspectorTab = "sessions" })
-		}
-	})
+		})
+	}
 
 	if !showSessions {
 		hidePruned := memoryMode && !a.reactShowPruned
 		ui.Column(c).FillWidth().Gap(3).Children(func() {
 			for _, nd := range rg.Nodes {
 				if nd.Kind == "hyperedge" || (hidePruned && !nd.Retained) {
+					continue
+				}
+				if multiMerged && a.reactFocusedThread != "" && nd.ThreadID != a.reactFocusedThread {
 					continue
 				}
 				nd := nd
@@ -912,7 +1001,12 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 					accent = accent.Alpha(0.35)
 				}
 				row := ui.Row(c.Key("tr-"+nd.ID)).FillWidth().AlignItems(ui.Start).Padding(8, 10).Radius(10).Gap(9).
-					Focusable().Cursor(ui.CursorPointer).OnClick(func() { a.reactSelectedID = nd.ID })
+					Focusable().Cursor(ui.CursorPointer).OnClick(func() {
+					a.reactSelectedID = nd.ID
+					if nd.ThreadID != "" {
+						a.reactFocusedThread = nd.ThreadID
+					}
+				})
 				if row.Hovered() || row.FocusVisible() {
 					row.Background(p.Well)
 				}

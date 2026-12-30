@@ -90,7 +90,15 @@ if status != "Accepted":
 PY
     rm -f "$out_json"
   elif command -v asc >/dev/null 2>&1; then
-    asc notarization submit --file "$zip_path" --wait --output table
+    local attempt
+    for attempt in 1 2 3; do
+      if asc notarization submit --file "$zip_path" --wait --output table; then
+        return 0
+      fi
+      echo "asc notarization attempt ${attempt} failed; retrying in 5s..." >&2
+      sleep 5
+    done
+    return 1
   else
     echo "ERROR: Neither ASC_* credentials nor asc CLI found for notarization." >&2
     exit 1
