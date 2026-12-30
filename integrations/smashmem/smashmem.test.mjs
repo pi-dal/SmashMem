@@ -11,6 +11,13 @@ import { onRequest, onResponse, reset } from "./smashmem.hooks.mjs";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 test("page sandbox contract: zero inline scripts, zero network calls in boot trampoline, zero undeclared magpie.read permissions", () => {
+  const repoRoot = join(__dirname, "..", "..");
+  const rootPkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+  assert.equal(rootPkg.main, "./integrations/smashmem/index.mjs");
+  assert.equal(rootPkg.magpie.hooks, "./integrations/smashmem/smashmem.hooks.mjs");
+  assert.equal(rootPkg.magpie.icon, "integrations/smashmem/page/icon.png");
+  assert.equal(rootPkg.magpie.page.file, "integrations/smashmem/page/index.html");
+
   const pkg = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf8"));
   const html = readFileSync(join(__dirname, "page", "index.html"), "utf8");
   const bootJs = readFileSync(join(__dirname, "page", "boot.js"), "utf8");
