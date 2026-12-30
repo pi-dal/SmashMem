@@ -987,14 +987,16 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 		sess.Metadata["tool_outcomes"] = toolOutcomes
 	}
 
+	agentRole := store.AgentNameFromMetadata(sess.Metadata)
 	title := store.CleanInlineSkillTitle(strings.TrimSpace(sess.Title))
-	if title == "" {
+	if store.IsMeaninglessSessionTitle(title) {
+		title = ""
 		var fallbackSkillTitle string
 		for _, t := range sess.Turns {
 			if t.Role == "user" && !t.IsMeta && strings.TrimSpace(t.Body) != "" {
 				if skills, rem := store.ParseInlineSkills(t.Body, ""); len(skills) > 0 {
 					if rem != "" {
-						title = truncateText(rem, 72)
+						title = store.SummarizePromptTitle(rem, agentRole, 72)
 						break
 					}
 					if fallbackSkillTitle == "" {
@@ -1002,7 +1004,7 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 					}
 					continue
 				}
-				title = truncateText(strings.TrimSpace(t.Body), 72)
+				title = store.SummarizePromptTitle(t.Body, agentRole, 72)
 				break
 			}
 		}
@@ -1010,8 +1012,15 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 			title = fallbackSkillTitle
 		}
 	}
-	if title == "" {
-		title = sess.ThreadID
+	if store.IsMeaninglessSessionTitle(title) {
+		var fb string
+		for _, t := range sess.Turns {
+			if !t.IsMeta && strings.TrimSpace(t.Body) != "" {
+				fb = t.Body
+				break
+			}
+		}
+		title = store.FormatSessionDisplayTitle("", sess.Workspace, sess.SourceKind, agentRole, fb)
 	}
 
 	if err := m.store.UpsertThread(ctx, store.Thread{

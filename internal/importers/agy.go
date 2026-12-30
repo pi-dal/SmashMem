@@ -12,10 +12,11 @@ import (
 	"time"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/pi-dal/smashmem/internal/store"
 	_ "modernc.org/sqlite"
 )
 
-const agyParserVersion = "v2"
+const agyParserVersion = "v3"
 
 type AgyAdapter struct {
 	defaultDir string
@@ -110,12 +111,16 @@ func (a *AgyAdapter) Parse(ctx context.Context, rootDir string, item DiscoveredI
 	}
 
 	// Strategy 1 (Primary & highest fidelity): parse per-conversation SQLite `conversations/<convID>.db`
-	// directly from protobuf step payloads (user=14, assistant=15, tool=132). This works even when FTS chunk_index=-1.
+	// directly from protobuf step payloads (user=14, assistant=15, agent_message=101, tool=132). This works even when FTS chunk_index=-1.
 	convDBPath := filepath.Join(rootDir, "conversations", convID+".db")
 	if _, statErr := os.Stat(convDBPath); statErr == nil {
-		if turns, parseErr := a.parseConversationDB(ctx, convDBPath); parseErr == nil && len(turns) > 0 {
+		if turns, parentConvID, parseErr := a.parseConversationDB(ctx, convDBPath); parseErr == nil && len(turns) > 0 {
 			sess.Turns = turns
 			sess.SourcePath = convDBPath
+			if parentConvID != "" {
+				sess.Metadata["parent_conversation_id"] = parentConvID
+			}
+			a.ensureSessionTitle(sess, agentName)
 			return sess, nil
 		}
 	}
@@ -125,6 +130,7 @@ func (a *AgyAdapter) Parse(ctx context.Context, rootDir string, item DiscoveredI
 	// `user_step_byte_offsets` & `agent_step_byte_offsets` (`[[stepIdx, byteOffset], ...]`).
 	if turns, err := a.parseFTSChunks(ctx, db, convID); err == nil && len(turns) > 0 {
 		sess.Turns = turns
+		a.ensureSessionTitle(sess, agentName)
 		return sess, nil
 	}
 
@@ -137,24 +143,55 @@ func (a *AgyAdapter) Parse(ctx context.Context, rootDir string, item DiscoveredI
 			Body: p,
 		})
 	}
+	a.ensureSessionTitle(sess, agentName)
 	return sess, nil
 }
 
+func (a *AgyAdapter) ensureSessionTitle(sess *NormalizedSession, agentName string) {
+	if sess == nil {
+		return
+	}
+	if !store.IsMeaninglessSessionTitle(sess.Title) {
+		sess.Title = store.FormatSessionDisplayTitle(sess.Title, sess.Workspace, "agy", agentName, "")
+		return
+	}
+	for _, t := range sess.Turns {
+		if t.Role == "user" && !t.IsMeta && strings.TrimSpace(t.Body) != "" {
+			if derived := store.SummarizePromptTitle(t.Body, agentName, 72); derived != "" {
+				sess.Title = derived
+				return
+			}
+		}
+	}
+	var fallback string
+	for _, t := range sess.Turns {
+		if t.Role == "assistant" && strings.TrimSpace(t.Body) != "" {
+			fallback = t.Body
+			break
+		}
+	}
+	if fallback == "" && len(sess.Turns) > 0 {
+		fallback = sess.Turns[0].Body
+	}
+	sess.Title = store.FormatSessionDisplayTitle("", sess.Workspace, "agy", agentName, fallback)
+}
+
 // parseConversationDB decodes individual chronological steps from `conversations/<id>.db`.
-func (a *AgyAdapter) parseConversationDB(ctx context.Context, dbPath string) ([]Turn, error) {
+func (a *AgyAdapter) parseConversationDB(ctx context.Context, dbPath string) ([]Turn, string, error) {
 	cdb, err := a.openRO(dbPath)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer cdb.Close()
 
-	rows, err := cdb.QueryContext(ctx, `SELECT idx, step_type, step_payload FROM steps WHERE step_type IN (14, 15, 132) ORDER BY idx ASC`)
+	rows, err := cdb.QueryContext(ctx, `SELECT idx, step_type, step_payload FROM steps WHERE step_type IN (14, 15, 101, 132) ORDER BY idx ASC`)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer rows.Close()
 
 	var turns []Turn
+	var parentConvID string
 	stepSeq := 0
 	for rows.Next() {
 		var idx, stype int
@@ -180,6 +217,23 @@ func (a *AgyAdapter) parseConversationDB(ctx context.Context, dbPath string) ([]
 					IsMeta: isControlPlaneMetaText(txt),
 				})
 			}
+
+		case 101: // Agent/subagent message & hook event: field 114 -> (3=eventKind, 4.3=senderConvID, 4.4 / 2.10.1 / 1 = message content)
+			txt, sender, ok := extractAgyAgentMessage(payload)
+			if !ok {
+				continue
+			}
+			if parentConvID == "" && sender != "" {
+				parentConvID = sender
+			}
+			stepSeq++
+			turns = append(turns, Turn{
+				Step:   stepSeq,
+				Role:   "user",
+				Kind:   pgstore.HGMessage,
+				Body:   txt,
+				IsMeta: isControlPlaneMetaText(txt),
+			})
 
 		case 15: // Assistant response: field 20 -> subfield 1 (visible markdown response; skips 20.3 thinking)
 			f20 := pbFirstField(payload, 20)
@@ -234,7 +288,38 @@ func (a *AgyAdapter) parseConversationDB(ctx context.Context, dbPath string) ([]
 			}
 		}
 	}
-	return turns, rows.Err()
+	return turns, parentConvID, rows.Err()
+}
+
+// extractAgyAgentMessage decodes step_type=101 inter-agent / subagent task briefs
+// (field 114.3 == "agent_message") while ignoring SessionStart/PreInvocation hooks,
+// cron wakeup ticks, background task_notification outputs, and board reminders.
+func extractAgyAgentMessage(payload []byte) (text, sender string, ok bool) {
+	f114 := pbFirstField(payload, 114)
+	if len(f114) == 0 {
+		return "", "", false
+	}
+	kind := strings.TrimSpace(pbFirstString(f114, 3))
+	if kind != "agent_message" {
+		return "", "", false
+	}
+	f4 := pbFirstField(f114, 4)
+	sender = strings.TrimSpace(pbFirstString(f4, 3))
+	if idx := strings.IndexByte(sender, '/'); idx > 0 {
+		// Ignore self-task / cron notifications (`<convID>/task-<n>`).
+		return "", "", false
+	}
+	txt := strings.TrimSpace(pbFirstString(f4, 4))
+	if txt == "" {
+		txt = strings.TrimSpace(pbFirstString(pbFirstField(pbFirstField(f114, 2), 10), 1))
+	}
+	if txt == "" {
+		txt = store.UnwrapAgyMessageEnvelope(pbFirstString(f114, 1))
+	}
+	if txt == "" || strings.HasPrefix(txt, "[board] ") || isWakeupPromptText(txt) {
+		return "", "", false
+	}
+	return txt, sender, true
 }
 
 type agyIndexedTurn struct {

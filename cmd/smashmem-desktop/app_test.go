@@ -1706,3 +1706,145 @@ func TestInlineSkillsRenderAsToolStrips(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryAndArtifactsNamingAndContextualRendering(t *testing.T) {
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "desktop-naming-ui")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	// Seed an agy subagent thread (legacy UUID title + superseded unsuffixed base source)
+	// alongside a pi session with tool_call / tool_return / conclusion steps.
+	agyUUID := "cb6e2249-a6c9-494a-adfc-30b39181bad2"
+	_ = s.PG().PutSource(ctx, s.Scope(), "src-agy-"+agyUUID, []byte("superseded v1"))
+	agyHead := "src-agy-" + agyUUID + "-474b44ae"
+	agyRaw := []byte("agy subagent transcript")
+	if err := s.PG().PutSource(ctx, s.Scope(), agyHead, agyRaw); err != nil {
+		t.Fatal(err)
+	}
+	for i, step := range []struct {
+		kind pgstore.HGKind
+		body string
+	}{
+		{pgstore.HGMessage, "Audit closure SQL least-privilege isolation across all 34 gate cells"},
+		{pgstore.HGToolCall, `run_command {"CommandLine":"cd /Users/dev/SmashMem && go test -race ./internal/store"}`},
+		{pgstore.HGToolReturn, "Command exited with code 0.\n\nCommand output:\nok github.com/pi-dal/smashmem/internal/store 1.4s"},
+	} {
+		pid := fmt.Sprintf("proj-agy-ui-%d", i+1)
+		aid := fmt.Sprintf("art-agy-ui-%d", i+1)
+		_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: pid, Source: agyHead, Start: 0, End: len(agyRaw), Body: string(agyRaw)})
+		_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-agy-ui", pgstore.HGArtifact{ID: aid, Kind: step.kind, Step: i + 1, Body: step.body, ProjectionID: pid})
+	}
+	_ = s.PG().AppendHyperedge(ctx, s.Scope(), "sess-agy-ui", pgstore.Hyperedge{
+		ID: "he-agy-ui-2", Step: 2, Out: []string{"art-agy-ui-2"},
+		FnEdges: []pgstore.FnEdge{{CallID: "art-agy-ui-2", ReturnID: "art-agy-ui-3"}},
+	})
+	_ = s.UpsertThread(ctx, store.Thread{
+		ThreadID: "agy:" + agyUUID, SourceKind: "agy", SourceID: agyHead, SessionID: "sess-agy-ui",
+		Title: agyUUID, Workspace: "/Users/dev/SmashMem", TurnCount: 3, ArtifactCount: 3,
+		UpdatedAt: time.Now().Add(-2 * time.Minute),
+		Metadata:  map[string]any{"agent_name": "verifier"},
+	})
+
+	piSrc := "src-pi-ui-demo-99887766"
+	piRaw := []byte("pi transcript")
+	_ = s.PG().PutSource(ctx, s.Scope(), piSrc, piRaw)
+	for i, step := range []struct {
+		kind pgstore.HGKind
+		body string
+	}{
+		{pgstore.HGToolCall, `edit_file {"Edits":[{"Replacement":"clean","Target":"raw"}],"Path":"/Users/dev/SmashMem/cmd/smashmem-desktop/view_library.go"}`},
+		{pgstore.HGToolReturn, "Applied 2 edits (2 replacements) in /Users/dev/SmashMem/cmd/smashmem-desktop/view_library.go (+14/-3 lines)."},
+		{pgstore.HGMessage, "Refined Library and Artifacts labels for multi-agent sessions."},
+	} {
+		pid := fmt.Sprintf("proj-pi-ui-%d", i+1)
+		aid := fmt.Sprintf("art-pi-ui-%d", i+1)
+		_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: pid, Source: piSrc, Start: 0, End: len(piRaw), Body: string(piRaw)})
+		_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-ui", pgstore.HGArtifact{ID: aid, Kind: step.kind, Step: i + 1, Body: step.body, ProjectionID: pid})
+	}
+	_ = s.PG().AppendHyperedge(ctx, s.Scope(), "sess-pi-ui", pgstore.Hyperedge{
+		ID: "he-pi-ui-1", Step: 1, Out: []string{"art-pi-ui-1"},
+		FnEdges: []pgstore.FnEdge{{CallID: "art-pi-ui-1", ReturnID: "art-pi-ui-2"}},
+	})
+	_ = s.UpsertThread(ctx, store.Thread{
+		ThreadID: "pi:ui-1", SourceKind: "pi", SourceID: piSrc, SessionID: "sess-pi-ui",
+		Title: "Polish Library & Artifacts naming", Workspace: "/Users/dev/SmashMem", TurnCount: 3, ArtifactCount: 3,
+		UpdatedAt: time.Now().Add(-1 * time.Minute),
+	})
+
+	cfg := config.Default()
+	cfg.HomeDir = t.TempDir()
+	imp := importers.NewManager(s, cfg.Sources)
+	llmSvc := llm.New(s, cfg.LLM)
+	httpSrv := api.New(cfg, s, imp, llmSvc, "16.15")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	a := newApplication(ts.URL)
+	tt := ui.NewTester(a.view, 1220, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.SetDark(false)
+	a.refreshAll()
+	waitCondition(t, tt, func() bool { return a.online })
+
+	captureDir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+
+	// 1. Library (M0) view: no raw UUIDs, no superseded orphan src-agy-*, rich workspace/@verifier subtitles.
+	a.selectPage(pageLibrary)
+	waitCondition(t, tt, func() bool { return len(a.collection) == 2 && tt.HasText("View in graph") })
+	savePNG(t, captureDir, "naming-library-light.png", tt)
+	if tt.HasText(agyUUID) || tt.HasText("src-agy-"+agyUUID) {
+		t.Fatalf("Library UI leaked raw UUID or superseded source ID: %v", tt.Texts())
+	}
+	foundVerifierTitle := false
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "@verifier") && strings.Contains(txt, "Audit closure SQL") {
+			foundVerifierTitle = true
+			break
+		}
+	}
+	if !foundVerifierTitle {
+		t.Fatalf("Library UI missing @verifier brief title: %v", tt.Texts())
+	}
+	for _, dark := range []bool{false, true} {
+		tt.SetDark(dark)
+		tt.SetSize(1040, 680)
+		tt.Frame()
+		checkSurface(t, tt, fmt.Sprintf("naming-library-dark=%v", dark), dark)
+	}
+	tt.SetDark(false)
+	tt.SetSize(1220, 760)
+
+	// 2. Artifacts (E) view: structured tool targets & clean outputs, zero raw JSON or Command exited boilerplate.
+	a.selectPage(pageArtifacts)
+	waitCondition(t, tt, func() bool { return len(a.collection) == 6 && tt.HasText("View in graph") })
+	tt.Frame()
+	savePNG(t, captureDir, "naming-artifacts-light.png", tt)
+	tt.SetDark(true)
+	tt.Frame()
+	savePNG(t, captureDir, "naming-artifacts-dark.png", tt)
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, `{"Edits"`) || strings.Contains(txt, `{"CommandLine"`) || strings.HasPrefix(txt, "Command exited with code 0") {
+			t.Fatalf("Artifacts UI leaked raw JSON or Command exited boilerplate: %q", txt)
+		}
+	}
+	for _, dark := range []bool{false, true} {
+		tt.SetDark(dark)
+		tt.SetSize(1040, 680)
+		tt.Frame()
+		checkSurface(t, tt, fmt.Sprintf("naming-artifacts-dark=%v", dark), dark)
+	}
+}

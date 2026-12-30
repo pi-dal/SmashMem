@@ -194,7 +194,8 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 	// Load recent visible sessions with execution artifacts for quick switching.
 	recentRows, err := s.db.Query(ctx, `
 		SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
-		       t.turn_count, t.artifact_count, t.started_at, t.updated_at
+		       t.turn_count, t.artifact_count, t.started_at, t.updated_at,
+		       COALESCE(t.metadata->>'agent_name', '')
 		FROM sm_threads t
 		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
 		WHERE t.scope=$1 AND NOT s.withdrawn AND t.artifact_count > 0
@@ -205,15 +206,13 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 	}
 	for recentRows.Next() {
 		var th Thread
+		var agentName string
 		if err := recentRows.Scan(&th.ThreadID, &th.SourceKind, &th.SourceID, &th.SessionID,
-			&th.Title, &th.Workspace, &th.TurnCount, &th.ArtifactCount, &th.StartedAt, &th.UpdatedAt); err != nil {
+			&th.Title, &th.Workspace, &th.TurnCount, &th.ArtifactCount, &th.StartedAt, &th.UpdatedAt, &agentName); err != nil {
 			recentRows.Close()
 			return out, err
 		}
-		th.Title = CleanInlineSkillTitle(th.Title)
-		if strings.TrimSpace(th.Title) == "" || isRawUUIDTitle(th.Title) {
-			th.Title = fmt.Sprintf("%s · %s", workspaceClusterName(th.Workspace, th.SourceKind), th.SourceKind)
-		}
+		th.Title = FormatSessionDisplayTitle(th.Title, th.Workspace, th.SourceKind, agentName, "")
 		out.RecentThreads = append(out.RecentThreads, th)
 	}
 	recentRows.Close()
@@ -225,25 +224,24 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		}
 		out.Thread = out.RecentThreads[0]
 	} else {
+		var agentName string
 		row := s.db.QueryRow(ctx, `
 			SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
-			       t.turn_count, t.artifact_count, t.started_at, t.updated_at
+			       t.turn_count, t.artifact_count, t.started_at, t.updated_at,
+			       COALESCE(t.metadata->>'agent_name', '')
 			FROM sm_threads t
 			JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
 			WHERE t.scope=$1 AND (t.thread_id=$2 OR t.source_id=$2 OR 'M0:'||t.source_id=$2)
 			  AND NOT s.withdrawn`, s.scope, threadID)
 		if err := row.Scan(&out.Thread.ThreadID, &out.Thread.SourceKind, &out.Thread.SourceID, &out.Thread.SessionID,
 			&out.Thread.Title, &out.Thread.Workspace, &out.Thread.TurnCount, &out.Thread.ArtifactCount,
-			&out.Thread.StartedAt, &out.Thread.UpdatedAt); err != nil {
+			&out.Thread.StartedAt, &out.Thread.UpdatedAt, &agentName); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return out, ErrSessionUnavailable
 			}
 			return out, err
 		}
-		out.Thread.Title = CleanInlineSkillTitle(out.Thread.Title)
-		if strings.TrimSpace(out.Thread.Title) == "" || isRawUUIDTitle(out.Thread.Title) {
-			out.Thread.Title = fmt.Sprintf("%s · %s", workspaceClusterName(out.Thread.Workspace, out.Thread.SourceKind), out.Thread.SourceKind)
-		}
+		out.Thread.Title = FormatSessionDisplayTitle(out.Thread.Title, out.Thread.Workspace, out.Thread.SourceKind, agentName, "")
 	}
 
 	sessID := out.Thread.SessionID
@@ -828,7 +826,8 @@ func (s *Store) BuildMergedReActGraph(ctx context.Context, mode string, maxSessi
 
 	rows, err := s.db.Query(ctx, `
 		SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
-		       t.turn_count, t.artifact_count, t.started_at, t.updated_at
+		       t.turn_count, t.artifact_count, t.started_at, t.updated_at,
+		       COALESCE(t.metadata->>'agent_name', '')
 		FROM sm_threads t
 		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
 		WHERE t.scope=$1 AND NOT s.withdrawn AND t.artifact_count > 0
@@ -840,15 +839,13 @@ func (s *Store) BuildMergedReActGraph(ctx context.Context, mode string, maxSessi
 	var threads []Thread
 	for rows.Next() {
 		var th Thread
+		var agentName string
 		if err := rows.Scan(&th.ThreadID, &th.SourceKind, &th.SourceID, &th.SessionID,
-			&th.Title, &th.Workspace, &th.TurnCount, &th.ArtifactCount, &th.StartedAt, &th.UpdatedAt); err != nil {
+			&th.Title, &th.Workspace, &th.TurnCount, &th.ArtifactCount, &th.StartedAt, &th.UpdatedAt, &agentName); err != nil {
 			rows.Close()
 			return out, err
 		}
-		th.Title = CleanInlineSkillTitle(th.Title)
-		if strings.TrimSpace(th.Title) == "" || isRawUUIDTitle(th.Title) {
-			th.Title = fmt.Sprintf("%s · %s", workspaceClusterName(th.Workspace, th.SourceKind), th.SourceKind)
-		}
+		th.Title = FormatSessionDisplayTitle(th.Title, th.Workspace, th.SourceKind, agentName, "")
 		threads = append(threads, th)
 	}
 	rows.Close()

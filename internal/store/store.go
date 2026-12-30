@@ -728,6 +728,28 @@ func (s *Store) ThreadPage(ctx context.Context, sourceKind, query string, limit,
 	rows, err := s.db.Query(ctx, `
 		SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
 			turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata,
+			COALESCE((
+				SELECT a.projection_id
+				FROM pm_hg_artifacts a
+				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+				WHERE (btrim(COALESCE(t.title, '')) = '' OR length(btrim(t.title)) = 36 OR t.title LIKE 'src-%')
+					AND a.scope=t.scope AND a.session_id=t.session_id
+					AND COALESCE(p.is_meta, false) = false
+					AND btrim(a.body) <> ''
+				ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
+				LIMIT 1
+			), '') AS fallback_proj_id,
+			COALESCE((
+				SELECT left(a.body, 280)
+				FROM pm_hg_artifacts a
+				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+				WHERE (btrim(COALESCE(t.title, '')) = '' OR length(btrim(t.title)) = 36 OR t.title LIKE 'src-%')
+					AND a.scope=t.scope AND a.session_id=t.session_id
+					AND COALESCE(p.is_meta, false) = false
+					AND btrim(a.body) <> ''
+				ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
+				LIMIT 1
+			), '') AS fallback_body,
 			count(*) OVER ()`+filter+`
 		ORDER BY updated_at DESC, thread_id
 		LIMIT $4 OFFSET $5`, s.scope, sourceKind, qLike, limit, max(0, offset))
@@ -737,19 +759,41 @@ func (s *Store) ThreadPage(ctx context.Context, sourceKind, query string, limit,
 	defer rows.Close()
 	var total int
 	out := make([]Thread, 0, limit)
+	var fbPIDs []string
+	var fbBodies []string
+	var gateIDs []string
 	for rows.Next() {
 		var t Thread
 		var meta []byte
+		var fbPID, fallbackBody string
 		if err := rows.Scan(&t.ThreadID, &t.SourceKind, &t.SourceID, &t.SessionID, &t.Title, &t.Workspace,
-			&t.SourcePath, &t.TurnCount, &t.ArtifactCount, &t.Favorite, &t.StartedAt, &t.UpdatedAt, &t.ImportedAt, &meta, &total); err != nil {
+			&t.SourcePath, &t.TurnCount, &t.ArtifactCount, &t.Favorite, &t.StartedAt, &t.UpdatedAt, &t.ImportedAt, &meta, &fbPID, &fallbackBody, &total); err != nil {
 			return nil, 0, err
 		}
 		_ = json.Unmarshal(meta, &t.Metadata)
-		t.Title = CleanInlineSkillTitle(t.Title)
+		fbPIDs = append(fbPIDs, fbPID)
+		fbBodies = append(fbBodies, fallbackBody)
+		if fbPID != "" {
+			gateIDs = append(gateIDs, fbPID)
+		}
 		out = append(out, t)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
+	}
+	var allowed map[string]bool
+	if len(gateIDs) > 0 {
+		allowed, err = s.admittedProjections(ctx, gateIDs)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	for i := range out {
+		fb := ""
+		if fbPIDs[i] != "" && allowed[fbPIDs[i]] {
+			fb = fbBodies[i]
+		}
+		out[i].Title = FormatSessionDisplayTitle(out[i].Title, out[i].Workspace, out[i].SourceKind, AgentNameFromMetadata(out[i].Metadata), fb)
 	}
 	// An offset beyond the last match has no row carrying the window count.
 	if len(out) == 0 && offset > 0 {
@@ -795,6 +839,7 @@ func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgsto
 	}
 	defer rows.Close()
 	var arts []pgstore.HGArtifact
+	var fallbackBody string
 	for rows.Next() {
 		var a pgstore.HGArtifact
 		var kind string
@@ -802,8 +847,17 @@ func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgsto
 			return t, nil, err
 		}
 		a.Kind = pgstore.HGKind(kind)
+		if fallbackBody == "" && a.Kind == pgstore.HGMessage && strings.TrimSpace(a.Body) != "" {
+			if !IsPureInlineSkill(a.Body, "") && !isNoiseBoilerplateMessage(a.Body) {
+				fallbackBody = a.Body
+			}
+		}
 		arts = append(arts, a)
 	}
+	if fallbackBody == "" && len(arts) > 0 {
+		fallbackBody = arts[0].Body
+	}
+	t.Title = FormatSessionDisplayTitle(t.Title, t.Workspace, t.SourceKind, AgentNameFromMetadata(t.Metadata), fallbackBody)
 	if err := rows.Err(); err != nil {
 		return Thread{}, nil, err
 	}

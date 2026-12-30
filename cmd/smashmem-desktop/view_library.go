@@ -59,11 +59,31 @@ func (a *application) refreshCollection() {
 	}()
 }
 
-func (a *application) viewCollection(c *ui.Context, p deskColors) {
-	kind, icon := "E · Execution artifacts", lucide.BookOpen()
-	if a.page == pageArtifacts {
-		icon = lucide.FileText()
+func collectionRowIcon(isArtifacts bool, subKind string) *ui.SVG {
+	if isArtifacts {
+		switch subKind {
+		case "tool_call":
+			return lucide.Wrench()
+		case "tool_return":
+			return lucide.Terminal()
+		case "checkpoint", "summary":
+			return lucide.Layers()
+		case "message":
+			return lucide.MessageSquare()
+		default:
+			return lucide.FileText()
+		}
 	}
+	switch subKind {
+	case "pi", "codex", "claude", "agy", "atif":
+		return connectorIcon(subKind)
+	default:
+		return lucide.BookOpen()
+	}
+}
+
+func (a *application) viewCollection(c *ui.Context, p deskColors) {
+	kind := "E · Execution artifacts"
 	directory(c, p, a.page, func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(14).Children(func() {
 			if a.page == pageLibrary {
@@ -108,7 +128,7 @@ func (a *application) viewCollection(c *ui.Context, p deskColors) {
 				if node.Status == "withheld" {
 					components.Icon(c, lucide.Shield()).Size(20, 20).TextColor(p.Warn)
 				} else {
-					components.Icon(c, icon).Size(20, 20).TextColor(p.Muted)
+					components.Icon(c, collectionRowIcon(a.page == pageArtifacts, node.SubKind)).Size(20, 20).TextColor(p.Muted)
 				}
 				ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
 					ui.Text(c, node.Label).FontSize(15).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")

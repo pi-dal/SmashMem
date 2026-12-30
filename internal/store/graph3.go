@@ -233,69 +233,145 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 	eProjToArt := map[string][]string{}
 	eAliases := map[string]string{}
 	if opt.IncludeE {
+		diversify := opt.Focus == "" && !opt.IncludeD
 		rows, err := s.db.Query(ctx, `
-			SELECT a.session_id,a.artifact_id,a.kind,a.step_idx,a.body,COALESCE(a.projection_id,''),
-				COALESCE(p.source_id,''),COALESCE(t.thread_id,''),count(*) OVER (PARTITION BY a.artifact_id),
-				COALESCE(p.byte_start,0),COALESCE(p.byte_end,0),COALESCE(encode(p.digest,'hex'),'')
-			FROM pm_hg_artifacts a
-			LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
-			LEFT JOIN sm_threads t ON t.scope=a.scope AND t.session_id=a.session_id AND t.source_id=p.source_id
-			WHERE a.scope=$1 AND ($3='' OR strpos(lower(concat_ws(' ',a.artifact_id,a.body,a.session_id,a.kind)),$3)>0)
-				AND COALESCE(p.is_meta, false) = false
-			ORDER BY (a.session_id=$4 AND a.artifact_id=$5) DESC,
-				COALESCE('M0:'||p.source_id=$6,false) DESC,
-				(a.projection_id IN (SELECT em.projection_id FROM pm_entry_manifest em
+			WITH ranked_e AS (
+				SELECT a.session_id, a.artifact_id, a.kind, a.step_idx, a.body,
+					COALESCE(a.projection_id, '') AS projection_id,
+					COALESCE(p.source_id, '') AS source_id,
+					COALESCE(t.thread_id, '') AS thread_id,
+					COALESCE(t.source_kind, '') AS source_kind,
+					COALESCE(t.workspace, '') AS workspace,
+					COALESCE(t.title, '') AS thread_title,
+					t.updated_at,
+					count(*) OVER (PARTITION BY a.artifact_id) AS duplicates,
+					COALESCE(p.byte_start, 0) AS byte_start,
+					COALESCE(p.byte_end, 0) AS byte_end,
+					COALESCE(encode(p.digest, 'hex'), '') AS digest,
+					COALESCE(ca.body, '') AS paired_call_body,
+					COALESCE(ca.projection_id, '') AS paired_call_proj_id,
+					CASE
+						WHEN a.kind = 'tool_call' AND lower(ltrim(a.body)) ~ '^(read|read_file|view_file|ls|list_dir|find|find_by_name|glob|grep|grep_search|rg|read_board|skill_search|skill_read)([[:space:]\{]|$)' THEN 0
+						WHEN a.kind = 'tool_return'
+							AND COALESCE(ca.body, '') <> ''
+							AND lower(ltrim(ca.body)) ~ '^(read|read_file|view_file|ls|list_dir|find|find_by_name|glob|grep|grep_search|rg|read_board|skill_search|skill_read)([[:space:]\{]|$)'
+							AND strpos(lower(a.body), 'error') = 0
+							AND strpos(lower(a.body), 'fail') = 0 THEN 0
+						ELSE 1
+					END AS signal_tier
+				FROM pm_hg_artifacts a
+				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+				LEFT JOIN sm_threads t ON t.scope=a.scope AND t.session_id=a.session_id AND t.source_id=p.source_id
+				LEFT JOIN LATERAL (
+					SELECT c.body, c.projection_id
+					FROM pm_hg_fn_edges fn
+					JOIN pm_hg_artifacts c ON c.scope=fn.scope AND c.session_id=fn.session_id AND c.artifact_id=fn.call_id
+					WHERE fn.scope=a.scope AND fn.session_id=a.session_id AND fn.return_id=a.artifact_id
+					ORDER BY fn.call_id ASC
+					LIMIT 1
+				) ca ON a.kind = 'tool_return'
+				WHERE a.scope=$1
+					AND ($3='' OR strpos(lower(concat_ws(' ',a.artifact_id,a.body,a.session_id,a.kind,t.workspace,t.title,t.source_kind)),$3)>0)
+					AND COALESCE(p.is_meta, false) = false
+			),
+			windowed_e AS (
+				SELECT r.*,
+					ROW_NUMBER() OVER (PARTITION BY r.session_id ORDER BY r.signal_tier DESC, r.step_idx DESC, r.artifact_id ASC) AS sess_rn
+				FROM ranked_e r
+			)
+			SELECT session_id, artifact_id, kind, step_idx, body, projection_id,
+				source_id, thread_id, source_kind, workspace, thread_title,
+				duplicates, byte_start, byte_end, digest, paired_call_body, paired_call_proj_id
+			FROM windowed_e
+			ORDER BY (session_id=$4 AND artifact_id=$5) DESC,
+				COALESCE('M0:'||source_id=$6, false) DESC,
+				(projection_id IN (SELECT em.projection_id FROM pm_entry_manifest em
 				 JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
 				 WHERE em.scope=$1 AND 'D:'||em.doc_id=$6)) DESC NULLS LAST,
-				t.updated_at DESC NULLS LAST,a.session_id DESC,a.step_idx DESC,a.artifact_id
-			LIMIT $2`, s.scope, opt.LimitPerLayer, qFilter, focusSession, focusArt, opt.Focus)
+				CASE WHEN $7 THEN ((sess_rn - 1) / 4) ELSE 0 END ASC,
+				updated_at DESC NULLS LAST,
+				CASE WHEN $7 THEN signal_tier ELSE 0 END DESC,
+				session_id DESC, step_idx DESC, artifact_id
+			LIMIT $2`, s.scope, opt.LimitPerLayer, qFilter, focusSession, focusArt, opt.Focus, diversify)
 		if err != nil {
 			return res, err
 		}
-		var nodes []GraphNode
-		var ids []string
+		type rawERow struct {
+			sess, aid, kind, body, pid, source, thread, srcKind, ws, threadTitle, pairedCall, pairedCallPID, digest string
+			step, duplicates, start, end                                                                            int
+		}
+		var rawRows []rawERow
+		var gateIDs []string
 		for rows.Next() {
-			var sess, aid, kind, body, pid, source, thread string
-			var step, duplicates, start, end int
-			var digest string
-			if err := rows.Scan(&sess, &aid, &kind, &step, &body, &pid, &source, &thread, &duplicates, &start, &end, &digest); err != nil {
+			var r rawERow
+			if err := rows.Scan(&r.sess, &r.aid, &r.kind, &r.step, &r.body, &r.pid, &r.source, &r.thread, &r.srcKind, &r.ws, &r.threadTitle, &r.duplicates, &r.start, &r.end, &r.digest, &r.pairedCall, &r.pairedCallPID); err != nil {
 				rows.Close()
 				return res, err
 			}
-			id := ExecutionNodeID(sess, aid)
-			if duplicates == 1 {
-				eAliases["E:"+aid] = id
-			}
-			ids = append(ids, pid)
-			subKind := kind
-			label := firstLine(body, 46)
-			if skills, rem := ParseInlineSkills(body, ""); len(skills) > 0 {
-				if rem == "" {
-					subKind = string(pgstore.HGToolCall)
-					label = firstLine("skill "+FormatInlineSkillSummary(skills), 46)
-				} else {
-					label = firstLine(rem, 46)
+			if r.srcKind == "" {
+				r.srcKind = inferSourceKindFromID(r.source)
+				if r.srcKind == "source" {
+					r.srcKind = ""
 				}
 			}
-			nodes = append(nodes, GraphNode{ID: id, RawID: aid, Layer: "E", SubKind: subKind, Label: label, Subtitle: fmt.Sprintf("step %d · %s", step, subKind), Status: "visible",
-				Properties: map[string]any{"session_id": sess, "artifact_id": aid, "step": step, "projection_id": pid, "source_id": source, "thread_id": thread, "byte_start": start, "byte_end": end, "digest": digest}})
+			id := ExecutionNodeID(r.sess, r.aid)
+			if r.duplicates == 1 {
+				eAliases["E:"+r.aid] = id
+			}
+			gateIDs = append(gateIDs, r.pid)
+			if r.pairedCallPID != "" {
+				gateIDs = append(gateIDs, r.pairedCallPID)
+			}
+			rawRows = append(rawRows, r)
 		}
 		if err := rows.Err(); err != nil {
 			return res, err
 		}
-		allowed, err := s.admittedProjections(ctx, ids)
+		allowed, err := s.admittedProjections(ctx, gateIDs)
 		if err != nil {
 			return res, err
 		}
-		for i, n := range nodes {
-			if !allowed[ids[i]] {
+		for _, r := range rawRows {
+			id := ExecutionNodeID(r.sess, r.aid)
+			if !allowed[r.pid] {
 				if qFilter != "" {
 					continue
 				}
-				n.Label, n.Status, n.Reason = "[withheld]", "withheld", "Evidence unavailable or dependency withheld"
-				n.Properties = nil
+				n := GraphNode{
+					ID:       id,
+					RawID:    r.aid,
+					Layer:    "E",
+					SubKind:  r.kind,
+					Label:    "[withheld]",
+					Subtitle: fmt.Sprintf("step %d · %s", r.step, r.kind),
+					Status:   "withheld",
+					Reason:   "Evidence unavailable or dependency withheld",
+				}
+				eProjToArt[r.pid] = append(eProjToArt[r.pid], n.ID)
+				addNode(n)
+				continue
 			}
-			eProjToArt[ids[i]] = append(eProjToArt[ids[i]], n.ID)
+			pairedCall := r.pairedCall
+			if r.pairedCallPID != "" && !allowed[r.pairedCallPID] {
+				pairedCall = ""
+			}
+			subKind, label := FormatArtifactELabel(r.kind, r.body, pairedCall, 72)
+			subtitle := FormatArtifactESubtitle(r.srcKind, r.ws, CleanInlineSkillTitle(r.threadTitle), r.step, subKind)
+			n := GraphNode{
+				ID:       id,
+				RawID:    r.aid,
+				Layer:    "E",
+				SubKind:  subKind,
+				Label:    label,
+				Subtitle: subtitle,
+				Status:   "visible",
+				Properties: map[string]any{
+					"session_id": r.sess, "artifact_id": r.aid, "step": r.step, "projection_id": r.pid,
+					"source_id": r.source, "thread_id": r.thread, "workspace": r.ws, "source_kind": r.srcKind,
+					"byte_start": r.start, "byte_end": r.end, "digest": r.digest,
+				},
+			}
+			eProjToArt[r.pid] = append(eProjToArt[r.pid], n.ID)
 			addNode(n)
 		}
 	}
@@ -317,14 +393,25 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 	if opt.IncludeM0 {
 		rows, err := s.db.Query(ctx, `
 			SELECT s.source_id, octet_length(s.body), s.withdrawn,
-				COALESCE(t.source_kind, ''), COALESCE(t.title, ''), COALESCE(t.workspace, ''), COALESCE(t.thread_id, '')
+				COALESCE(t.source_kind, ''), COALESCE(t.title, ''), COALESCE(t.workspace, ''), COALESCE(t.thread_id, ''),
+				COALESCE(t.metadata->>'agent_name', ''), COALESCE(t.turn_count, 0),
+				COALESCE(fb.projection_id, ''), COALESCE(fb.body, '')
 			FROM pm_sources s
 			LEFT JOIN sm_threads t ON t.scope=s.scope AND t.source_id=s.source_id
+			LEFT JOIN LATERAL (
+				SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
+				FROM pm_hg_artifacts a
+				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+				WHERE a.scope=t.scope AND a.session_id=t.session_id
+					AND COALESCE(p.is_meta, false) = false
+					AND btrim(a.body) <> ''
+				ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
+				LIMIT 1
+			) fb ON t.session_id IS NOT NULL AND (btrim(COALESCE(t.title, '')) = '' OR length(btrim(t.title)) = 36 OR t.title LIKE 'src-%')
 			WHERE s.scope=$1
 				AND (
 					t.source_id IS NOT NULL
 					OR 'M0:'||s.source_id = $4
-					OR s.source_id !~ '^src-(pi|codex|claude|agy|atif)-.+-[0-9a-f]{8}$'
 					OR EXISTS (
 						SELECT 1 FROM pm_projections p
 						JOIN pm_entry_manifest em ON em.scope=p.scope AND em.projection_id=p.projection_id
@@ -333,10 +420,19 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 					OR NOT EXISTS (
 						SELECT 1 FROM sm_threads t2
 						WHERE t2.scope=s.scope AND t2.source_id <> s.source_id
-							AND t2.source_id LIKE left(s.source_id, length(s.source_id)-8) || '%'
+							AND (
+								t2.source_id LIKE s.source_id || '-%'
+								OR (
+									s.source_id ~ '^src-(pi|codex|claude|agy|atif)-.+-[0-9a-f]{8}$'
+									AND (
+										t2.source_id = left(s.source_id, length(s.source_id)-9)
+										OR t2.source_id LIKE left(s.source_id, length(s.source_id)-8) || '%'
+									)
+								)
+							)
 					)
 				)
-				AND ($3='' OR (NOT s.withdrawn AND strpos(lower(concat_ws(' ',t.title,s.source_id,t.workspace,t.source_kind)),$3)>0))
+				AND ($3='' OR (NOT s.withdrawn AND strpos(lower(concat_ws(' ',t.title,s.source_id,t.workspace,t.source_kind,t.metadata->>'agent_name')),$3)>0))
 			ORDER BY ('M0:'||s.source_id=$4) DESC,
 			  (s.source_id IN (SELECT p.source_id FROM pm_projections p JOIN pm_hg_artifacts a
 			   ON a.scope=p.scope AND a.projection_id=p.projection_id WHERE p.scope=$1 AND a.session_id=$5 AND a.artifact_id=$6)) DESC,
@@ -349,49 +445,82 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 		if err != nil {
 			return res, err
 		}
+		type rawM0Row struct {
+			srcID, kind, title, ws, thread, agentName, fbPID, fbBody string
+			byteLen, turnCount                                       int
+			withdrawn                                                bool
+		}
+		var m0Rows []rawM0Row
+		var fbGateIDs []string
 		for rows.Next() {
-			var srcID, kind, title, ws, thread string
-			var byteLen int
-			var withdrawn bool
-			if err := rows.Scan(&srcID, &byteLen, &withdrawn, &kind, &title, &ws, &thread); err != nil {
+			var r rawM0Row
+			if err := rows.Scan(&r.srcID, &r.byteLen, &r.withdrawn, &r.kind, &r.title, &r.ws, &r.thread, &r.agentName, &r.turnCount, &r.fbPID, &r.fbBody); err != nil {
 				rows.Close()
 				return res, err
 			}
+			if r.fbPID != "" && !r.withdrawn {
+				fbGateIDs = append(fbGateIDs, r.fbPID)
+			}
+			m0Rows = append(m0Rows, r)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return res, err
+		}
+		var fbAllowed map[string]bool
+		if len(fbGateIDs) > 0 {
+			fbAllowed, err = s.admittedProjections(ctx, fbGateIDs)
+			if err != nil {
+				return res, err
+			}
+		}
+		for _, r := range m0Rows {
+			kind := r.kind
 			if kind == "" {
-				kind = inferSourceKindFromID(srcID)
+				kind = inferSourceKindFromID(r.srcID)
 			}
-			if title == "" {
-				if strings.HasPrefix(srcID, "src-mem-") {
-					title = "Manual memory source"
-				} else {
-					title = srcID
-				}
+			fbBody := r.fbBody
+			if r.fbPID == "" || !fbAllowed[r.fbPID] {
+				fbBody = ""
 			}
+			var displayTitle string
+			if r.thread != "" || r.ws != "" || r.agentName != "" {
+				displayTitle = FormatSessionDisplayTitle(r.title, r.ws, kind, r.agentName, fbBody)
+			} else if strings.TrimSpace(r.title) != "" {
+				displayTitle = CleanInlineSkillTitle(r.title)
+			} else if strings.HasPrefix(r.srcID, "src-mem-") {
+				displayTitle = "Manual memory source"
+			} else {
+				displayTitle = r.srcID
+			}
+			subtitle := FormatLibraryM0Subtitle(kind, r.ws, r.agentName, r.turnCount, r.byteLen)
 			status := "visible"
 			why := ""
-			if withdrawn {
+			ws, thread, agentName := r.ws, r.thread, r.agentName
+			if r.withdrawn {
 				status = "withheld"
 				why = "source_withdrawn"
-				title, ws, thread = "[withheld]", "", ""
+				displayTitle, ws, thread, agentName = "[withheld]", "", "", ""
+				subtitle = fmt.Sprintf("%s · %s", kind, FormatHumanBytes(r.byteLen))
 			}
 			addNode(GraphNode{
-				ID:       "M0:" + srcID,
-				RawID:    srcID,
+				ID:       "M0:" + r.srcID,
+				RawID:    r.srcID,
 				Layer:    "M0",
 				SubKind:  kind,
-				Label:    firstLine(title, 48),
-				Subtitle: fmt.Sprintf("%s %dB", kind, byteLen),
+				Label:    firstLine(displayTitle, 72),
+				Subtitle: subtitle,
 				Status:   status,
 				Reason:   why,
 				Properties: map[string]any{
-					"source_id": srcID,
-					"workspace": ws,
-					"thread_id": thread,
-					"bytes":     byteLen,
+					"source_id":  r.srcID,
+					"workspace":  ws,
+					"thread_id":  thread,
+					"agent_name": agentName,
+					"bytes":      r.byteLen,
 				},
 			})
 		}
-		rows.Close()
 	}
 
 	// 4. Pluggable Overlays (sm_overlay_nodes + sm_overlay_edges)
@@ -717,11 +846,23 @@ func (s *Store) SessionDirectoryGraph(ctx context.Context, query string, limit i
 
 	rows, err := s.db.Query(ctx, `
 		SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
-		       t.turn_count, t.artifact_count, octet_length(s.body)
+		       t.turn_count, t.artifact_count, octet_length(s.body),
+		       COALESCE(t.metadata->>'agent_name', ''),
+		       COALESCE(fb.projection_id, ''), COALESCE(fb.body, '')
 		FROM sm_threads t
 		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
+		LEFT JOIN LATERAL (
+			SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
+			FROM pm_hg_artifacts a
+			LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+			WHERE a.scope=t.scope AND a.session_id=t.session_id
+				AND COALESCE(p.is_meta, false) = false
+				AND btrim(a.body) <> ''
+			ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
+			LIMIT 1
+		) fb ON btrim(COALESCE(t.title, '')) = '' OR length(btrim(t.title)) = 36 OR t.title LIKE 'src-%'
 		WHERE t.scope=$1 AND NOT s.withdrawn
-			AND ($2='' OR strpos(lower(concat_ws(' ', t.title, t.workspace, t.source_kind, t.thread_id)), $2) > 0)
+			AND ($2='' OR strpos(lower(concat_ws(' ', t.title, t.workspace, t.source_kind, t.thread_id, t.metadata->>'agent_name')), $2) > 0)
 		ORDER BY t.updated_at DESC, t.thread_id DESC
 		LIMIT $3`, s.scope, qFilter, limit)
 	if err != nil {
@@ -729,23 +870,44 @@ func (s *Store) SessionDirectoryGraph(ctx context.Context, query string, limit i
 	}
 	defer rows.Close()
 
-	type sessRow struct {
-		nodeID     string
-		clusterKey string
+	type sessItem struct {
+		tid, kind, srcID, sessID, title, ws, agentName, fbPID, fbBody string
+		turns, arts, byteLen                                          int
 	}
-	byCluster := map[string][]string{}
-	clusterOrder := []string{}
+	var items []sessItem
+	var sdGateIDs []string
 	for rows.Next() {
-		var tid, kind, srcID, sessID, title, ws string
-		var turns, arts, byteLen int
-		if err := rows.Scan(&tid, &kind, &srcID, &sessID, &title, &ws, &turns, &arts, &byteLen); err != nil {
+		var it sessItem
+		if err := rows.Scan(&it.tid, &it.kind, &it.srcID, &it.sessID, &it.title, &it.ws, &it.turns, &it.arts, &it.byteLen, &it.agentName, &it.fbPID, &it.fbBody); err != nil {
 			return res, err
 		}
-		cluster := workspaceClusterName(ws, kind)
-		label := strings.TrimSpace(title)
-		if label == "" || isRawUUIDTitle(label) || strings.HasPrefix(label, "src-") {
-			label = fmt.Sprintf("%s · %s", cluster, kind)
+		if it.fbPID != "" {
+			sdGateIDs = append(sdGateIDs, it.fbPID)
 		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return res, err
+	}
+	var sdAllowed map[string]bool
+	if len(sdGateIDs) > 0 {
+		sdAllowed, err = s.admittedProjections(ctx, sdGateIDs)
+		if err != nil {
+			return res, err
+		}
+	}
+
+	byCluster := map[string][]string{}
+	clusterOrder := []string{}
+	for _, it := range items {
+		tid, kind, srcID, sessID, title, ws, agentName := it.tid, it.kind, it.srcID, it.sessID, it.title, it.ws, it.agentName
+		turns, arts, byteLen := it.turns, it.arts, it.byteLen
+		fallbackBody := it.fbBody
+		if it.fbPID == "" || !sdAllowed[it.fbPID] {
+			fallbackBody = ""
+		}
+		cluster := workspaceClusterName(ws, kind)
+		label := FormatSessionDisplayTitle(title, ws, kind, agentName, fallbackBody)
 		label = firstLine(label, 52)
 		sub := fmt.Sprintf("%s · %d turns", kind, turns)
 		if cluster != "" && !strings.EqualFold(cluster, kind) {
