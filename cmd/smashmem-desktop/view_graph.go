@@ -104,13 +104,13 @@ func (a *application) renderNetwork(c *ui.Context, p deskColors, route graphLoca
 			state.draw(pt, r, p)
 		})
 
-		a.graphCanvasLegend(c, p, route, matchedHighlights, highlightKind)
+		a.graphCanvasLegend(c, p, route, state, matchedHighlights, highlightKind)
 		a.graphCanvasStatus(c, p, route, state)
 		a.graphCanvasHUD(c, p, state)
 	})
 }
 
-func (a *application) graphCanvasLegend(c *ui.Context, p deskColors, route graphLocation, matchedHighlights int, highlightKind string) {
+func (a *application) graphCanvasLegend(c *ui.Context, p deskColors, route graphLocation, state *clusterGraphState, matchedHighlights int, highlightKind string) {
 	type legendEntry struct {
 		label string
 		color ui.Color
@@ -134,6 +134,21 @@ func (a *application) graphCanvasLegend(c *ui.Context, p deskColors, route graph
 			} {
 				if present[spec.key] {
 					items = append(items, legendEntry{label: spec.label, color: spec.color})
+				}
+			}
+		} else if state.ClusterCount() > 1 {
+			// Community owns node color on clustered Diary graphs: show top
+			// cluster tints instead of repeating a single "Fact" subkind.
+			for _, cl := range state.Clusters() {
+				if cl.Layer == "ISOLATED" || cl.Count < 2 {
+					continue
+				}
+				items = append(items, legendEntry{
+					label: firstSingleLine(cl.Label, 16),
+					color: cl.Color,
+				})
+				if len(items) == 4 {
+					break
 				}
 			}
 		} else {

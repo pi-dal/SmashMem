@@ -209,16 +209,29 @@ func (s *clusterGraphState) Fit() {
 	s.fitCamera(false)
 }
 
-// clusterTintColor returns a restrained, Sunbeam warm-ink-harmonized cluster
-// tint derived strictly from the active theme tokens.
+// NodeColor returns the resolved display color for node id on the canvas.
+func (s *clusterGraphState) NodeColor(id string) (ui.Color, bool) {
+	for _, nd := range s.nodes {
+		if nd.id == id {
+			return nd.baseColor, true
+		}
+	}
+	return ui.Color{}, false
+}
+
+// clusterTintColor returns an 8-tone, Sunbeam warm-ink-harmonized community
+// palette derived strictly from active theme tokens so dense graphs remain
+// clearly distinguishable even when every node shares the same SubKind.
 func clusterTintColor(p deskColors, idx int) ui.Color {
 	palette := []ui.Color{
-		p.Link,
-		p.Ok,
-		p.Warn,
-		p.LayerE.Mix(p.Ok, 0.45),
-		p.Warn.Mix(p.Link, 0.48),
-		p.Muted,
+		p.Link,                         // Slate indigo
+		p.Ok,                           // Botanical sage
+		p.Warn,                         // Warm terracotta
+		p.LayerE.Mix(p.Ok, 0.52),       // Mineral teal
+		p.Warn.Mix(p.Ok, 0.44),         // Warm ochre-olive
+		p.Link.Mix(p.Danger, 0.46),     // Plum slate
+		p.Danger.Mix(p.Warn, 0.45),     // Clay coral
+		p.LayerE.Mix(p.Link, 0.50).Mix(p.Ink, 0.15), // Deep steel blue
 	}
 	return palette[idx%len(palette)]
 }
@@ -529,16 +542,12 @@ func detectClusters(p deskColors, isRoot bool, nodes []simNode, edges []simEdge)
 		comm[i] = i
 	}
 
-	// Group isolated nodes by SubKind so unlinked notes stay calmly organized.
-	isolatedByKind := map[string][]int{}
+	// Group isolated nodes into a single quiet peripheral cluster (never mixed
+	// into the core connected clusters).
+	var isolatedNodes []int
 	for _, members := range components {
 		if len(members) == 1 {
-			u := members[0]
-			kind := nodes[u].subKind
-			if kind == "" {
-				kind = "fact"
-			}
-			isolatedByKind[kind] = append(isolatedByKind[kind], u)
+			isolatedNodes = append(isolatedNodes, members[0])
 			continue
 		}
 		if len(members) <= 5 {
@@ -641,22 +650,25 @@ func detectClusters(p deskColors, isRoot bool, nodes []simNode, edges []simEdge)
 		}
 	}
 
-	// Assign isolated groups cleanly.
-	for _, group := range isolatedByKind {
-		anchor := group[0]
-		for _, u := range group {
-			comm[u] = anchor
+	// Assign isolated nodes to one quiet peripheral group marked layer="ISOLATED".
+	isolatedAnchor := -1
+	if len(isolatedNodes) > 0 {
+		isolatedAnchor = isolatedNodes[0]
+		for _, u := range isolatedNodes {
+			comm[u] = isolatedAnchor
 		}
 	}
 
-	// Collect final clusters sorted deterministically.
+	// Collect final clusters sorted deterministically (connected multi-node clusters
+	// first, quiet isolated peripheral group last).
 	grouped := map[int][]int{}
 	for i := 0; i < n; i++ {
 		grouped[comm[i]] = append(grouped[comm[i]], i)
 	}
 	clusters := make([]simCluster, 0, len(grouped))
-	for _, members := range grouped {
+	for cidKey, members := range grouped {
 		sort.Ints(members)
+		isIso := cidKey == isolatedAnchor && nodes[members[0]].degree == 0
 		hub := members[0]
 		for _, idx := range members {
 			if nodes[idx].degree > nodes[hub].degree ||
@@ -665,27 +677,32 @@ func detectClusters(p deskColors, isRoot bool, nodes []simNode, edges []simEdge)
 			}
 		}
 		label := nodes[hub].label
-		if nodes[hub].degree == 0 && len(members) > 1 {
-			kind := nodes[hub].subKind
-			if kind == "" {
-				kind = "Notes"
-			} else {
-				label = stringsTitle(kind)
-			}
+		layerTag := "D"
+		if isIso {
+			label = "Unlinked"
+			layerTag = "ISOLATED"
 		}
 		clusters = append(clusters, simCluster{
 			label:    label,
 			hubIndex: hub,
-			layer:    "D",
+			layer:    layerTag,
 			members:  members,
 		})
 	}
 	sort.Slice(clusters, func(i, j int) bool {
+		// Isolated group always last.
+		isoI, isoJ := clusters[i].layer == "ISOLATED", clusters[j].layer == "ISOLATED"
+		if isoI != isoJ {
+			return !isoI
+		}
 		// Keep multi-node clusters before singletons, then preserve API recency
 		// order (lowest node index first) so recent entries stay at the top.
 		mi, mj := len(clusters[i].members) > 1, len(clusters[j].members) > 1
 		if mi != mj {
 			return mi
+		}
+		if len(clusters) > 8 && len(clusters[i].members) != len(clusters[j].members) {
+			return len(clusters[i].members) > len(clusters[j].members)
 		}
 		if clusters[i].members[0] != clusters[j].members[0] {
 			return clusters[i].members[0] < clusters[j].members[0]
@@ -694,7 +711,11 @@ func detectClusters(p deskColors, isRoot bool, nodes []simNode, edges []simEdge)
 	})
 	for cid := range clusters {
 		clusters[cid].id = cid
-		clusters[cid].color = clusterTintColor(p, cid)
+		if clusters[cid].layer == "ISOLATED" {
+			clusters[cid].color = p.Muted.Mix(p.Canvas, 0.35)
+		} else {
+			clusters[cid].color = clusterTintColor(p, cid)
+		}
 		for _, idx := range clusters[cid].members {
 			nodes[idx].cluster = cid
 		}
@@ -742,16 +763,46 @@ func (s *clusterGraphState) seedPositions(isRoot bool) {
 		return
 	}
 
-	k := len(s.clusters)
+	var connectedClusters []int
+	isoCluster := -1
+	for ci, cl := range s.clusters {
+		if cl.layer == "ISOLATED" {
+			isoCluster = ci
+		} else {
+			connectedClusters = append(connectedClusters, ci)
+		}
+	}
+
+	k := len(connectedClusters)
+	dense := n > 40
 	ringR := 0.0
 	if k > 1 {
-		ringR = math.Max(110, 72*math.Sqrt(float64(k))+24)
+		if dense {
+			ringR = math.Max(260, 140*math.Sqrt(float64(k))+70)
+		} else {
+			ringR = math.Max(110, 72*math.Sqrt(float64(k))+24)
+		}
 	}
 	const goldenAngle = 2.399963229728653
-	for ci, cl := range s.clusters {
-		theta := float64(ci)/float64(max(1, k))*2*math.Pi - math.Pi/2
-		cx := math.Cos(theta) * ringR
-		cy := math.Sin(theta) * ringR
+	maxExtent := ringR + 80
+	for orderIdx, ci := range connectedClusters {
+		cl := s.clusters[ci]
+		var cx, cy float64
+		if k <= 6 {
+			theta := float64(orderIdx)/float64(max(1, k))*2*math.Pi - math.Pi/2
+			cx = math.Cos(theta) * ringR
+			cy = math.Sin(theta) * ringR
+		} else {
+			// Phyllotaxis spiral spreads many clusters evenly across 2D space
+			// instead of jamming them all onto one crowded circle perimeter.
+			rad := ringR * math.Sqrt(float64(orderIdx+1)/float64(k)) * 1.18
+			theta := float64(orderIdx) * goldenAngle
+			cx = math.Cos(theta) * rad
+			cy = math.Sin(theta) * rad
+			if rad+90 > maxExtent {
+				maxExtent = rad + 90
+			}
+		}
 		localStep := 0
 		for _, idx := range cl.members {
 			if idx == cl.hubIndex {
@@ -762,8 +813,27 @@ func (s *clusterGraphState) seedPositions(isRoot bool) {
 			localStep++
 			ang := float64(localStep)*goldenAngle + float64(hashID(s.nodes[idx].id)&0xff)/255.0*0.4
 			r := 36.0 + 18.0*math.Sqrt(float64(localStep))
+			if dense {
+				r = 28.0 + 16.0*math.Sqrt(float64(localStep))
+			}
 			s.nodes[idx].x = cx + math.Cos(ang)*r
 			s.nodes[idx].y = cy + math.Sin(ang)*r
+		}
+	}
+
+	// Place unlinked/isolated nodes neatly along a calm peripheral outer halo
+	// right outside the connected clusters without over-expanding the viewport.
+	if isoCluster >= 0 {
+		cl := s.clusters[isoCluster]
+		outerR := maxExtent + 36
+		if k == 0 {
+			outerR = math.Max(110, 26*math.Sqrt(float64(len(cl.members))))
+		}
+		for j, idx := range cl.members {
+			ang := -math.Pi/2 + float64(j)/float64(max(1, len(cl.members)))*2*math.Pi
+			r := outerR + float64(j%2)*20.0
+			s.nodes[idx].x = math.Cos(ang) * r
+			s.nodes[idx].y = math.Sin(ang) * r
 		}
 	}
 }
@@ -803,6 +873,7 @@ func (s *clusterGraphState) stepSimulation() {
 		return
 	}
 	alpha := s.simAlpha
+	dense := n > 40
 	s.updateClusterGeometry()
 
 	// 1. Link springs: tight inside a cluster, looser across clusters.
@@ -816,12 +887,20 @@ func (s *clusterGraphState) stepSimulation() {
 		}
 		target := 60.0
 		strength := 0.24
+		if dense {
+			target = 74.0
+			strength = 0.20
+		}
 		if !s.isRoot {
 			target = 150.0
 			strength = 0.18
 		} else if e.interCluster {
 			target = 165.0
 			strength = 0.065
+			if dense {
+				target = 220.0
+				strength = 0.045
+			}
 		}
 		force := (dist - target) / dist * strength * alpha
 		fx, fy := dx*force, dy*force
@@ -835,11 +914,11 @@ func (s *clusterGraphState) stepSimulation() {
 		}
 	}
 
-	// 2. Community cohesion force (pulls cluster members gently toward cluster centroid).
+	// 2. Community cohesion force (pulls connected cluster members gently toward cluster centroid).
 	if s.isRoot && len(s.clusters) > 1 {
 		for ci := range s.clusters {
 			cl := &s.clusters[ci]
-			if len(cl.members) <= 1 {
+			if len(cl.members) <= 1 || cl.layer == "ISOLATED" {
 				continue
 			}
 			for _, idx := range cl.members {
@@ -856,21 +935,31 @@ func (s *clusterGraphState) stepSimulation() {
 			}
 		}
 
-		// 3. Inter-cluster separation keeps distinct cluster envelopes non-overlapping.
+		// 3. Inter-cluster separation keeps distinct connected cluster envelopes non-overlapping.
+		sepPad := 54.0
+		if dense {
+			sepPad = 116.0
+		}
 		for i := 0; i < len(s.clusters); i++ {
+			if s.clusters[i].layer == "ISOLATED" {
+				continue
+			}
 			for j := i + 1; j < len(s.clusters); j++ {
+				if s.clusters[j].layer == "ISOLATED" {
+					continue
+				}
 				ca := &s.clusters[i]
 				cb := &s.clusters[j]
 				dx, dy := cb.cx-ca.cx, cb.cy-ca.cy
 				dist := math.Hypot(dx, dy)
-				minSep := ca.radius + cb.radius + 54.0
+				minSep := ca.radius + cb.radius + sepPad
 				if dist >= minSep {
 					continue
 				}
 				if dist < 1e-3 {
 					dx, dy, dist = 1, 0, 1
 				}
-				push := (minSep - dist) / dist * 0.08 * alpha
+				push := (minSep - dist) / dist * 0.085 * alpha
 				px, py := dx*push, dy*push
 				for _, idx := range ca.members {
 					if !s.nodes[idx].pinned {
@@ -890,10 +979,15 @@ func (s *clusterGraphState) stepSimulation() {
 
 	// 4. Node charge repulsion & soft collision.
 	charge := 260.0
+	maxDist := 360.0
+	minR := 34.0
 	if !s.isRoot {
 		charge = 320.0
+	} else if dense {
+		charge = 380.0
+		maxDist = 480.0
+		minR = 28.0
 	}
-	const maxDist = 360.0
 	for i := 0; i < n; i++ {
 		for j := i + 1; j < n; j++ {
 			a := &s.nodes[i]
@@ -907,12 +1001,10 @@ func (s *clusterGraphState) stepSimulation() {
 			ux, uy := dx/dist, dy/dist
 			f := (charge / (d2 + 48.0)) * alpha * 10.0
 			if a.cluster != b.cluster {
-				f *= 1.15
+				f *= 1.18
 			}
-			// Soft collision circle so nodes & labels always have breathing room.
-			minR := 34.0
 			if dist < minR {
-				f += (minR - dist) * 0.25 * alpha
+				f += (minR - dist) * 0.28 * alpha
 			}
 			fx, fy := ux*f, uy*f
 			if !a.pinned {
@@ -934,8 +1026,12 @@ func (s *clusterGraphState) stepSimulation() {
 			nd.vx, nd.vy = 0, 0
 			continue
 		}
-		nd.vx += -nd.x * 0.022 * alpha
-		nd.vy += -nd.y * 0.022 * alpha
+		grav := 0.022
+		if dense && nd.degree == 0 {
+			grav = 0.008 // Keep isolated nodes gently on the outer halo
+		}
+		nd.vx += -nd.x * grav * alpha
+		nd.vy += -nd.y * grav * alpha
 		nd.vx *= damping
 		nd.vy *= damping
 		nd.x += nd.vx
@@ -980,6 +1076,10 @@ func (s *clusterGraphState) assign3DZ(isRoot bool) {
 	}
 
 	k := len(s.clusters)
+	zSpread := 82.0
+	if n > 40 {
+		zSpread = 148.0
+	}
 	seed := make([]float64, n)
 	for ci, cl := range s.clusters {
 		// Alternate elevation tiers so adjacent clusters contrast cleanly in 3D depth.
@@ -989,7 +1089,7 @@ func (s *clusterGraphState) assign3DZ(isRoot bool) {
 			if ci%2 == 1 {
 				frac = -frac * 0.72
 			}
-			tier = frac * 82.0
+			tier = frac * zSpread
 		}
 		for _, idx := range cl.members {
 			jitter := (float64(hashID("z:"+s.nodes[idx].id)&0xffff)/65535.0*2.0 - 1.0) * 18.0
@@ -1020,7 +1120,7 @@ func (s *clusterGraphState) assign3DZ(isRoot bool) {
 		copy(cur, next)
 	}
 	for i := 0; i < n; i++ {
-		s.nodes[i].z = clampF(cur[i], -115, 115)
+		s.nodes[i].z = clampF(cur[i], -165, 165)
 	}
 	s.updateClusterGeometry()
 }
@@ -1037,11 +1137,20 @@ func (s *clusterGraphState) applyStyling(
 	for ci := range s.clusters {
 		cl := &s.clusters[ci]
 		if route.root() {
-			cl.color = clusterTintColor(p, ci)
+			if cl.layer == "ISOLATED" {
+				cl.color = p.Muted.Mix(p.Canvas, 0.35)
+			} else {
+				cl.color = clusterTintColor(p, ci)
+			}
 		} else {
 			cl.color = projectionLayerColor(p, cl.layer)
 		}
 	}
+
+	// On clustered Diary graphs, community owns node color so topic clusters
+	// stay vividly distinguishable even when every node shares SubKind="fact".
+	colorByCluster := route.root() && len(s.clusters) > 1
+	dense := len(s.nodes) > 40
 
 	for i := range s.nodes {
 		nd := &s.nodes[i]
@@ -1052,10 +1161,33 @@ func (s *clusterGraphState) applyStyling(
 		baseCol, baseSize := diaryNodeStyleForRoute(p, route, store.GraphNode{
 			ID: nd.id, Layer: nd.layer, SubKind: nd.subKind,
 		}, false)
+		if colorByCluster && nd.cluster >= 0 && nd.cluster < len(s.clusters) {
+			cl := s.clusters[nd.cluster]
+			if cl.layer == "ISOLATED" {
+				baseCol = p.Muted.Mix(p.Canvas, 0.38)
+			} else if nd.isHub || nd.degree >= 4 {
+				baseCol = cl.color
+			} else {
+				baseCol = cl.color.Mix(p.Canvas, 0.14)
+			}
+		}
 		nd.baseColor = baseCol
 
 		size := baseSize
-		if len(s.nodes) > 3 {
+		if dense {
+			switch {
+			case nd.degree == 0:
+				size = 7.5
+			case nd.degree >= 6:
+				size = 19
+			case nd.degree >= 4:
+				size = 15.5
+			case nd.degree >= 2:
+				size = 11.5
+			default:
+				size = 9.0
+			}
+		} else if len(s.nodes) > 3 {
 			switch {
 			case nd.degree >= 4:
 				size = 19
@@ -1072,13 +1204,13 @@ func (s *clusterGraphState) applyStyling(
 		labelCol := p.Ink
 		if nd.selected {
 			fill = p.Ink
-			size = max(size+3, 20)
+			size = max(size+3, 18)
 		} else if nd.dimmed {
-			fill = baseCol.Mix(p.Canvas, 0.58)
-			size = max(10.5, size*0.78)
+			fill = baseCol.Mix(p.Canvas, 0.62)
+			size = max(6.5, size*0.78)
 			labelCol = p.Muted.Alpha(0.55)
 		} else if nd.highlighted {
-			size = max(size, 17)
+			size = max(size, 15)
 		}
 
 		nd.fillColor = fill
@@ -1098,7 +1230,7 @@ func (s *clusterGraphState) applyStyling(
 			label = fmt.Sprintf("%s  %d", cl.label, len(cl.members))
 		}
 		if cl.fittedLabel == "" || cl.labelWidth == 0 {
-			cl.fittedLabel, cl.labelWidth = fitGraphLabel(c, label, 180, geClusterSize, 500)
+			cl.fittedLabel, cl.labelWidth = fitGraphLabel(c, label, 168, geClusterSize, 500)
 		}
 	}
 
@@ -1112,28 +1244,41 @@ func (s *clusterGraphState) applyStyling(
 		col := p.Muted
 		width := float32(1.2)
 		opacity := float32(0.36)
+		if dense {
+			width = 1.0
+			opacity = 0.24
+		}
 		if e.propagatesClosure {
 			col = p.LayerD
-			width = 1.4
-			opacity = 0.48
+			width = 1.35
+			opacity = 0.44
+			if dense {
+				width = 1.1
+				opacity = 0.28
+			}
 		} else if e.crossLayer {
 			col = p.LayerE
 			width = 1.45
 			opacity = 0.55
 		} else if !e.interCluster && route.root() && src.cluster >= 0 && src.cluster < len(s.clusters) {
-			col = s.clusters[src.cluster].color.Mix(p.Muted, 0.45)
-			opacity = 0.44
+			col = s.clusters[src.cluster].color.Mix(p.Muted, 0.30)
+			opacity = 0.42
+			if dense {
+				opacity = 0.28
+			}
+		} else if e.interCluster && dense {
+			opacity = 0.16
 		}
 
 		if e.highlighted {
 			width = 2.0
-			opacity = 0.84
+			opacity = 0.86
 			if e.propagatesClosure || src.selected || dst.selected {
 				col = p.Ink
 			}
 		} else if e.dimmed {
-			width = 1.0
-			opacity = 0.12
+			width = 0.9
+			opacity = 0.08
 		} else if len(s.nodes) <= 2 {
 			width = 1.5
 			opacity = 0.58
@@ -1532,16 +1677,25 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 	ox, oy := float64(r.X), float64(r.Y)
 	canvasBg := p.Canvas.Mix(p.Sidebar, 0.55)
 
-	// 1. Cluster envelopes (only when there are multiple clusters or a multi-node cluster).
+	// 1. Cluster envelopes (major connected communities only; never wrap the isolated outer halo).
+	placedLabels := make([]ui.Rect, 0, len(s.clusters)+16)
+	clusterTitleDrawn := map[int]bool{}
 	if s.isRoot && len(s.clusters) > 1 {
+		minMembers := 2
+		maxHulls := len(s.clusters)
+		if len(s.nodes) > 40 {
+			minMembers = 4
+			maxHulls = 9
+		}
+		drawnHulls := 0
 		for ci := range s.clusters {
 			cl := &s.clusters[ci]
-			if len(cl.members) < 2 {
+			if cl.layer == "ISOLATED" || len(cl.members) < minMembers {
 				continue
 			}
-			pts := make([]vec2, 0, len(cl.members))
 			activeCluster := false
 			dimCluster := true
+			pts := make([]vec2, 0, len(cl.members))
 			for _, idx := range cl.members {
 				sp := s.screenPts[idx]
 				pts = append(pts, vec2{x: sp.sx + ox, y: sp.sy + oy})
@@ -1552,7 +1706,11 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 					dimCluster = false
 				}
 			}
-			pad := clampF(26*s.zoom, 20, 42)
+			if !activeCluster && drawnHulls >= maxHulls {
+				continue
+			}
+			drawnHulls++
+			pad := clampF(22*s.zoom, 16, 36)
 			hull := convexHull2D(pts)
 			path := buildRoundedHullPath(hull, pad)
 			if path == nil {
@@ -1574,7 +1732,7 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 			pt.FillPath(path, cl.color.Alpha(fillA))
 			pt.StrokePath(path, 1, cl.color.Alpha(strokeA))
 
-			// Quiet cluster label centered above the top of the envelope.
+			// Quiet cluster label centered above the top of the envelope (collision-checked!).
 			minY := math.Inf(1)
 			sumX := 0.0
 			for _, v := range hull {
@@ -1586,16 +1744,32 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 			topX := sumX / float64(len(hull))
 			topY := minY - pad - 15
 			if cl.fittedLabel != "" && topY > oy+44 {
-				labelCol := cl.color.Mix(p.Muted, 0.35)
-				if dimCluster {
-					labelCol = p.Muted.Alpha(0.45)
+				lx := float32(topX) - cl.labelWidth/2
+				ly := float32(topY)
+				box := ui.Rect{X: lx - 8, Y: ly - 4, W: cl.labelWidth + 16, H: geClusterSize + 10}
+				collides := false
+				if !activeCluster {
+					for _, other := range placedLabels {
+						if rectsOverlap(box, other) {
+							collides = true
+							break
+						}
+					}
 				}
-				pt.RichText(float32(topX)-cl.labelWidth/2, float32(topY), 0, ui.Span{
-					Text:   cl.fittedLabel,
-					Size:   geClusterSize,
-					Weight: 500,
-					Color:  labelCol,
-				})
+				if !collides {
+					placedLabels = append(placedLabels, box)
+					clusterTitleDrawn[ci] = true
+					labelCol := cl.color.Mix(p.Muted, 0.30)
+					if dimCluster {
+						labelCol = p.Muted.Alpha(0.45)
+					}
+					pt.RichText(lx, ly, 0, ui.Span{
+						Text:   cl.fittedLabel,
+						Size:   geClusterSize,
+						Weight: 500,
+						Color:  labelCol,
+					})
+				}
 			}
 		}
 	}
@@ -1647,8 +1821,8 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 		drawSunbeamNode(pt, cx, cy, rad, nd.fillColor, p.Ink, canvasBg, nd.selected, i == s.hovered, 0)
 	}
 
-	// 4. Priority-decluttered labels.
-	s.paintDeclutteredLabels(pt, r, p)
+	// 4. Priority-decluttered labels (sharing collision boxes with cluster titles!).
+	s.paintDeclutteredLabels(pt, r, p, placedLabels, clusterTitleDrawn)
 }
 
 func (s *clusterGraphState) projectionPlateBounds() (halfX, halfY, midX, midY float64) {
@@ -1683,6 +1857,8 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 	midX, midY := (minX+maxX)/2, (minY+maxY)/2
 
 	// 1. Sunbeam 3D Reference Geometry:
+	var placed3DLabels []ui.Rect
+	drawn3DClusters := map[int]bool{}
 	if !s.isRoot {
 		// Draw stratified SMASH layer planes (M0 bottom -> E middle -> D top).
 		halfX, halfY, pmx, pmy := s.projectionPlateBounds()
@@ -1746,9 +1922,23 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 		}
 
 		// Contact shadow halos on ground plane + projected 3D cluster rings + drop stems.
-		for ci := range s.clusters {
+		// Sort clusters front-to-back so foreground 3D cluster titles win collisions.
+		clusterOrder := make([]int, len(s.clusters))
+		for i := range clusterOrder {
+			clusterOrder[i] = i
+		}
+		sort.Slice(clusterOrder, func(a, b int) bool {
+			pa := s.projectPoint(s.clusters[clusterOrder[a]].cx, s.clusters[clusterOrder[a]].cy, s.clusters[clusterOrder[a]].cz)
+			pb := s.projectPoint(s.clusters[clusterOrder[b]].cx, s.clusters[clusterOrder[b]].cy, s.clusters[clusterOrder[b]].cz)
+			return pa.camZ < pb.camZ
+		})
+		min3DMembers := 2
+		if len(s.nodes) > 40 {
+			min3DMembers = 4
+		}
+		for _, ci := range clusterOrder {
 			cl := &s.clusters[ci]
-			if len(cl.members) < 2 {
+			if cl.layer == "ISOLATED" || len(cl.members) < min3DMembers {
 				continue
 			}
 			activeCluster := false
@@ -1789,16 +1979,32 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 				}
 			}
 			if cl.fittedLabel != "" && topY-16 > oy+44 {
-				labelCol := cl.color.Mix(p.Muted, 0.35)
-				if dimCluster {
-					labelCol = p.Muted.Alpha(0.42)
+				lx := float32(topX) - cl.labelWidth/2
+				ly := float32(topY) - 16
+				box := ui.Rect{X: lx - 8, Y: ly - 4, W: cl.labelWidth + 16, H: geClusterSize + 10}
+				collides := false
+				if !activeCluster {
+					for _, other := range placed3DLabels {
+						if rectsOverlap(box, other) {
+							collides = true
+							break
+						}
+					}
 				}
-				pt.RichText(float32(topX)-cl.labelWidth/2, float32(topY)-16, 0, ui.Span{
-					Text:   cl.fittedLabel,
-					Size:   geClusterSize,
-					Weight: 500,
-					Color:  labelCol,
-				})
+				if !collides {
+					placed3DLabels = append(placed3DLabels, box)
+					drawn3DClusters[ci] = true
+					labelCol := cl.color.Mix(p.Muted, 0.30)
+					if dimCluster {
+						labelCol = p.Muted.Alpha(0.42)
+					}
+					pt.RichText(lx, ly, 0, ui.Span{
+						Text:   cl.fittedLabel,
+						Size:   geClusterSize,
+						Weight: 500,
+						Color:  labelCol,
+					})
+				}
 			}
 
 			// Sunbeam contact halo on the ground plane beneath the cluster.
@@ -1870,7 +2076,7 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 	}
 
 	// 4. Priority-decluttered labels (foreground nodes win collisions).
-	s.paintDeclutteredLabels(pt, r, p)
+	s.paintDeclutteredLabels(pt, r, p, placed3DLabels, drawn3DClusters)
 }
 
 // drawSegment draws an arbitrary-angle crisp line segment directly on the GPU
@@ -1940,7 +2146,7 @@ func drawSunbeamNode(pt *ui.Painter, cx, cy, rad float64, fill, ink, canvasBg ui
 	}, float32(rad))
 }
 
-func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p deskColors) {
+func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p deskColors, reserved []ui.Rect, clusterTitled map[int]bool) {
 	ox, oy := float64(r.X), float64(r.Y)
 	w, h := float64(r.W), float64(r.H)
 
@@ -1980,17 +2186,32 @@ func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p 
 		return s.nodes[cands[a].idx].id < s.nodes[cands[b].idx].id
 	})
 
-	placed := make([]ui.Rect, 0, len(cands))
+	denseOverview := len(s.nodes) > 40 && s.zoom < 0.95
+	placed := make([]ui.Rect, 0, len(reserved)+len(cands))
+	placed = append(placed, reserved...)
 	for _, cand := range cands {
 		nd := s.nodes[cand.idx]
 		sp := s.screenPts[cand.idx]
 		if sp.sx < -80 || sp.sx > w+80 || sp.sy < 24 || sp.sy > h-24 {
 			continue
 		}
+		if denseOverview && !cand.force && !nd.highlighted {
+			// Say it once: on dense overview, cluster titles already name each
+			// major hub, and unlinked/small nodes stay clean until hover or zoom.
+			if nd.degree == 0 || (nd.isHub && clusterTitled[nd.cluster]) || nd.degree < 4 {
+				continue
+			}
+		}
 		rad := s.nodeScreenRadius(cand.idx)
 		lx := float32(sp.sx+ox) - nd.fittedWidth/2
 		ly := float32(sp.sy + oy + rad + geLabelGap)
-		box := ui.Rect{X: lx - 4, Y: ly - 2, W: nd.fittedWidth + 8, H: geLabelSize + 6}
+		padX := float32(4)
+		padY := float32(2)
+		if denseOverview {
+			padX = 10
+			padY = 6
+		}
+		box := ui.Rect{X: lx - padX, Y: ly - padY, W: nd.fittedWidth + 2*padX, H: geLabelSize + 2*padY + 4}
 
 		if !cand.force {
 			if nd.dimmed && len(s.nodes) > 12 {

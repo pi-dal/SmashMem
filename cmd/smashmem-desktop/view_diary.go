@@ -574,6 +574,11 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 		}
 		row.Background(bg).Children(func() {
 			color, _ := diaryNodeStyleForRoute(p, route, n, n.ID == sel.ID)
+			if n.ID != sel.ID {
+				if cc, ok := state.NodeColor(n.ID); ok {
+					color = cc
+				}
+			}
 			ui.Box(c).Size(8, 8).Radius(4).Margin(5, 0, 0, 0).Shrink(0).Background(color)
 			ui.Column(c).MinWidth(0).Grow(1).Gap(2).Children(func() {
 				ui.Text(c, n.Label).FontSize(14).FontWeight(500).LineHeight(1.35).TextColor(p.Ink)

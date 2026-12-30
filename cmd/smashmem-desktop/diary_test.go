@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -504,6 +505,105 @@ func TestReActExecutionHypergraphView(t *testing.T) {
 	tt.Frame()
 	savePNG(t, dir, "merged-focused-one-session-dark.png", tt)
 	checkSurface(t, tt, "merged-focused-one-session-dark", true)
+}
+
+func TestDense200FactDiaryGraphColorsAndSpacing(t *testing.T) {
+	a := newApplication("")
+	a.page = pageGraph
+	a.history[a.historyIndex].graph = graphLocation{scope: "diary"}
+
+	// Mirror the user's live DB shape: 200 Layer-D nodes where ALL nodes share
+	// SubKind="fact", 160 connected across 8 topic clusters + 40 isolated nodes,
+	// connected via Feynman inferred edges.
+	topics := []string{
+		"SMASH closure", "Sunbeam UI", "Pi importer", "Magpie LLM",
+		"Notarization", "PostgreSQL 16", "Write guard", "BEAM eval",
+	}
+	var nodes []store.GraphNode
+	var edges []store.GraphEdge
+	for c, topic := range topics {
+		hubID := fmt.Sprintf("D:hub-%d", c)
+		nodes = append(nodes, store.GraphNode{
+			ID: hubID, RawID: fmt.Sprintf("hub-%d", c), Layer: "D", SubKind: "fact",
+			Label: topic, Subtitle: "rev 1 distill", Status: "visible",
+			Properties: map[string]any{"anchor": fmt.Sprintf("hub-%d@1#e1", c)},
+		})
+		for m := 1; m < 20; m++ {
+			id := fmt.Sprintf("D:c%d-m%d", c, m)
+			nodes = append(nodes, store.GraphNode{
+				ID: id, RawID: fmt.Sprintf("c%d-m%d", c, m), Layer: "D", SubKind: "fact",
+				Label: fmt.Sprintf("%s note %d", topic, m), Subtitle: "rev 1 distill", Status: "visible",
+				Properties: map[string]any{"anchor": fmt.Sprintf("c%d-m%d@1#e1", c, m)},
+			})
+			target := hubID
+			if m > 6 && m%3 == 0 {
+				target = fmt.Sprintf("D:c%d-m%d", c, m-3)
+			}
+			edges = append(edges, store.GraphEdge{
+				Source: id, Target: target, Kind: "supplements", Origin: "inferred",
+			})
+		}
+		if c > 0 {
+			edges = append(edges, store.GraphEdge{
+				Source: hubID, Target: fmt.Sprintf("D:hub-%d", (c-1)%len(topics)), Kind: "related", Origin: "inferred",
+			})
+		}
+	}
+	for i := 0; i < 40; i++ {
+		id := fmt.Sprintf("D:iso-%d", i)
+		nodes = append(nodes, store.GraphNode{
+			ID: id, RawID: fmt.Sprintf("iso-%d", i), Layer: "D", SubKind: "fact",
+			Label: fmt.Sprintf("Standalone note %d", i), Subtitle: "rev 1 distill", Status: "visible",
+		})
+	}
+	a.graphData = store.ThreeLayerGraph{
+		Layers: []string{"D"},
+		Counts: map[string]int{"D": len(nodes)},
+		Nodes:  nodes,
+		Edges:  edges,
+	}
+
+	tt := ui.NewTester(a.view, 1280, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+
+	// Verify distinct community colors exist even when 100% of nodes have SubKind="fact".
+	distinct := map[ui.Color]bool{}
+	for c := range topics {
+		if col, ok := a.diaryState.NodeColor(fmt.Sprintf("D:hub-%d", c)); ok {
+			distinct[col] = true
+		}
+	}
+	if len(distinct) < 6 {
+		t.Fatalf("expected >=6 distinct cluster colors across 8 fact hubs, got %d", len(distinct))
+	}
+
+	dir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+	savePNG(t, dir, "dense-200-2d-light.png", tt)
+	checkSurface(t, tt, "dense-200-2d-light", false)
+
+	tt.SetDark(true)
+	tt.Frame()
+	savePNG(t, dir, "dense-200-2d-dark.png", tt)
+	checkSurface(t, tt, "dense-200-2d-dark", true)
+
+	if err := tt.Click("3D"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+	savePNG(t, dir, "dense-200-3d-dark.png", tt)
+	checkSurface(t, tt, "dense-200-3d-dark", true)
+
+	if err := tt.Click("2D"); err != nil {
+		t.Fatal(err)
+	}
+	a.inspectNode("D:hub-0")
+	tt.SetDark(false)
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+	savePNG(t, dir, "dense-200-selected-light.png", tt)
 }
 
 func TestFocusedEvidenceChecksActualProjection(t *testing.T) {
