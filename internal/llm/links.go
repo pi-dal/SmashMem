@@ -56,7 +56,7 @@ func (svc *Service) SuggestLinks(ctx context.Context, doc string) ([]store.Propo
 		}
 	}
 
-	candidates, err := svc.store.ListMemories(ctx, "", "", "", 60)
+	candidates, err := svc.selectLinkCandidates(ctx, src)
 	if err != nil {
 		return nil, err
 	}
@@ -623,4 +623,248 @@ func limitStrings(ss []string, n int) []string {
 		}
 	}
 	return out
+}
+
+var ftsLexemeRe = regexp.MustCompile(`[a-z0-9]{3,32}`)
+
+// buildLinkFTSQuery builds a safe PostgreSQL 'simple' OR tsquery from the source memory's
+// highest-signal technical identifiers and distinctive alphanumeric terms.
+func buildLinkFTSQuery(src store.Memory) string {
+	srcText := linkEvidenceText(src)
+	seen := map[string]bool{}
+	var terms []string
+	add := func(tok string) {
+		tok = strings.ToLower(strings.TrimSpace(tok))
+		if len(tok) < 3 || len(tok) > 32 || commonStopwords[tok] || seen[tok] {
+			return
+		}
+		seen[tok] = true
+		terms = append(terms, tok)
+	}
+
+	// 1. Prioritize components of technical identifiers (e.g. wal_archiving, inventory-db).
+	idents := extractTechnicalIdents(srcText)
+	identList := make([]string, 0, len(idents))
+	for id := range idents {
+		identList = append(identList, id)
+	}
+	sort.Slice(identList, func(i, j int) bool {
+		if len(identList[i]) != len(identList[j]) {
+			return len(identList[i]) > len(identList[j])
+		}
+		return identList[i] < identList[j]
+	})
+	for _, id := range identList {
+		for _, part := range ftsLexemeRe.FindAllString(strings.ToLower(id), -1) {
+			add(part)
+			if len(terms) >= 8 {
+				break
+			}
+		}
+		if len(terms) >= 8 {
+			break
+		}
+	}
+
+	// 2. Fill remaining slots (up to 12) with longest distinctive alphanumeric tokens.
+	var extra []string
+	extraSeen := map[string]bool{}
+	for _, tok := range ftsLexemeRe.FindAllString(strings.ToLower(srcText), -1) {
+		if len(tok) < 4 || commonStopwords[tok] || seen[tok] || extraSeen[tok] {
+			continue
+		}
+		extraSeen[tok] = true
+		extra = append(extra, tok)
+	}
+	sort.Slice(extra, func(i, j int) bool {
+		if len(extra[i]) != len(extra[j]) {
+			return len(extra[i]) > len(extra[j])
+		}
+		return extra[i] < extra[j]
+	})
+	for _, tok := range extra {
+		if len(terms) >= 12 {
+			break
+		}
+		add(tok)
+	}
+	if len(terms) == 0 {
+		return ""
+	}
+	return strings.Join(terms, " | ")
+}
+
+func (svc *Service) resolveMemoryWorkspace(ctx context.Context, src store.Memory) string {
+	if src.ThreadID != "" {
+		var ws string
+		if err := svc.store.DB().QueryRow(ctx,
+			`SELECT workspace FROM sm_threads WHERE scope=$1 AND thread_id=$2 AND workspace <> '' LIMIT 1`,
+			svc.store.Scope(), src.ThreadID).Scan(&ws); err == nil && strings.TrimSpace(ws) != "" {
+			return strings.TrimSpace(ws)
+		}
+	}
+	var ws string
+	_ = svc.store.DB().QueryRow(ctx, `
+		SELECT t.workspace
+		FROM pm_entry_manifest em
+		JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
+		JOIN sm_threads t ON t.scope=p.scope AND t.source_id=p.source_id
+		WHERE em.scope=$1 AND em.doc_id=$2 AND em.revision=$3 AND em.eid=$4 AND t.workspace <> ''
+		LIMIT 1`, svc.store.Scope(), src.Doc, src.Revision, src.EID).Scan(&ws)
+	return strings.TrimSpace(ws)
+}
+
+// selectLinkCandidates combines three complementary pools — GIN full-text OR search across full history,
+// same-workspace project neighbors, and recent global fallback — then re-ranks locally by technical
+// identifier and bilingual (ASCII + CJK bigram) token overlap.
+func (svc *Service) selectLinkCandidates(ctx context.Context, src store.Memory) ([]store.Memory, error) {
+	const (
+		ftsLimit       = 35
+		workspaceLimit = 25
+		recentLimit    = 20
+		maxCandidates  = 36
+	)
+
+	byDoc := map[string]store.Memory{}
+	ftsHits := map[string]bool{}
+	wsHits := map[string]bool{}
+
+	addDoc := func(docID string, markFTS, markWS bool) {
+		if docID == "" || docID == src.Doc {
+			return
+		}
+		if markFTS {
+			ftsHits[docID] = true
+		}
+		if markWS {
+			wsHits[docID] = true
+		}
+		if _, exists := byDoc[docID]; exists {
+			return
+		}
+		m, err := svc.store.GetMemory(ctx, docID, 0, "e1")
+		if err != nil || !m.Visible || m.Status != "active" || strings.TrimSpace(m.Body) == "" {
+			return
+		}
+		byDoc[docID] = m
+	}
+
+	// Pool 1: Cross-time GIN FTS OR query over pm_entries.body_tsv.
+	if tsq := buildLinkFTSQuery(src); tsq != "" {
+		rows, err := svc.store.DB().Query(ctx, `
+			SELECT d.doc_id
+			FROM pm_documents d
+			JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+			WHERE d.scope=$1
+			  AND d.doc_id <> $2
+			  AND e.status='active'
+			  AND e.body_tsv @@ to_tsquery('simple', $3)
+			  AND pm_entry_reason($1, e.doc_id, e.revision, e.eid) IS NULL
+			ORDER BY ts_rank_cd(e.body_tsv, to_tsquery('simple', $3)) DESC, d.doc_id DESC
+			LIMIT $4`, svc.store.Scope(), src.Doc, tsq, ftsLimit)
+		if err == nil {
+			var docIDs []string
+			for rows.Next() {
+				var id string
+				if rows.Scan(&id) == nil {
+					docIDs = append(docIDs, id)
+				}
+			}
+			rows.Close()
+			for _, id := range docIDs {
+				addDoc(id, true, false)
+			}
+		}
+	}
+
+	// Pool 2: Same-workspace neighbors (captures CJK/project-scoped history even without shared ASCII FTS lexemes).
+	if ws := svc.resolveMemoryWorkspace(ctx, src); ws != "" {
+		rows, err := svc.store.DB().Query(ctx, `
+			SELECT d.doc_id
+			FROM pm_documents d
+			JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+			JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
+			JOIN sm_threads t ON t.scope=mm.scope AND t.thread_id=mm.thread_id
+			WHERE d.scope=$1
+			  AND d.doc_id <> $2
+			  AND e.status='active'
+			  AND t.workspace=$3
+			  AND pm_entry_reason($1, e.doc_id, e.revision, e.eid) IS NULL
+			ORDER BY mm.created_at DESC, d.doc_id DESC
+			LIMIT $4`, svc.store.Scope(), src.Doc, ws, workspaceLimit)
+		if err == nil {
+			var docIDs []string
+			for rows.Next() {
+				var id string
+				if rows.Scan(&id) == nil {
+					docIDs = append(docIDs, id)
+				}
+			}
+			rows.Close()
+			for _, id := range docIDs {
+				addDoc(id, false, true)
+			}
+		}
+	}
+
+	// Pool 3: Recent global fallback.
+	recent, err := svc.store.ListMemories(ctx, "", "", "", recentLimit)
+	if err != nil {
+		if len(byDoc) == 0 {
+			return nil, err
+		}
+	} else {
+		for _, m := range recent {
+			if m.Doc == "" || m.Doc == src.Doc || !m.Visible || m.Status != "active" || strings.TrimSpace(m.Body) == "" {
+				continue
+			}
+			if _, exists := byDoc[m.Doc]; !exists {
+				byDoc[m.Doc] = m
+			}
+		}
+	}
+
+	if len(byDoc) == 0 {
+		return nil, nil
+	}
+
+	// Re-rank merged candidates locally by technical identifier + bilingual token overlap.
+	srcText := linkEvidenceText(src)
+	srcToks := tokenSet(contentTokens(srcText))
+	srcIdents := extractTechnicalIdents(srcText)
+
+	type scoredCand struct {
+		mem   store.Memory
+		score int
+	}
+	scored := make([]scoredCand, 0, len(byDoc))
+	for _, m := range byDoc {
+		dstText := linkEvidenceText(m)
+		sc := setOverlapCount(srcIdents, extractTechnicalIdents(dstText))*6 +
+			setOverlapCount(srcToks, tokenSet(contentTokens(dstText)))*2
+		if wsHits[m.Doc] {
+			sc += 3
+		}
+		if ftsHits[m.Doc] {
+			sc += 2
+		}
+		scored = append(scored, scoredCand{mem: m, score: sc})
+	}
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		if !scored[i].mem.CreatedAt.Equal(scored[j].mem.CreatedAt) {
+			return scored[i].mem.CreatedAt.After(scored[j].mem.CreatedAt)
+		}
+		return scored[i].mem.Doc > scored[j].mem.Doc
+	})
+	if len(scored) > maxCandidates {
+		scored = scored[:maxCandidates]
+	}
+	out := make([]store.Memory, 0, len(scored))
+	for _, sc := range scored {
+		out = append(out, sc.mem)
+	}
+	return out, nil
 }
