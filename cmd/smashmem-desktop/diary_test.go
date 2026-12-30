@@ -248,6 +248,24 @@ func TestReActExecutionHypergraphView(t *testing.T) {
 	a.reactSelectedID = "H:he2"
 	tt.Frame()
 	savePNG(t, dir, "session-react-hyperedge-selected.png", tt)
+
+	// Select Tool Call A:c2 to verify structured arguments + paired output jump.
+	a.reactSelectedID = "A:c2"
+	tt.Frame()
+	if !tt.HasText("Arguments") || !tt.HasText("View output") || !tt.HasText("theme.go") {
+		t.Fatalf("missing structured tool call inspector: %v", tt.Texts())
+	}
+	savePNG(t, dir, "session-react-tool-selected.png", tt)
+
+	// Click "View output" to jump straight to paired Turn Result A:r2.
+	if err := tt.Click("View output"); err != nil {
+		t.Fatalf("click View output: %v", err)
+	}
+	tt.Frame()
+	if a.reactSelectedID != "A:r2" || !tt.HasText("Output · ok") || !tt.HasText("View tool call") {
+		t.Fatalf("did not open paired output detail: id=%q texts=%v", a.reactSelectedID, tt.Texts())
+	}
+	savePNG(t, dir, "session-react-output-selected.png", tt)
 	a.reactSelectedID = ""
 
 	tt.SetDark(true)

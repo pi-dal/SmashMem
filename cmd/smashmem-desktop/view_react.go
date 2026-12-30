@@ -88,9 +88,33 @@ func reactRetentionLabel(reason string) string {
 		return "Pruned · read-only"
 	case "pruned_boilerplate":
 		return "Pruned · boilerplate"
+	case "control_plane_meta":
+		return "Control-plane meta"
+	case "rewound_branch":
+		return "Rewound branch"
 	default:
 		return reason
 	}
+}
+
+func reactStatusSummary(rg store.ReActGraph, memoryMode bool) string {
+	var stats string
+	if memoryMode {
+		stats = fmt.Sprintf("%d\u00A0retained  ·  %d\u00A0pruned", rg.Stats.Retained, rg.Stats.Pruned)
+	} else {
+		stats = fmt.Sprintf("Steps %d–%d of %d  ·  %d\u00A0LLM", rg.WindowStart, rg.WindowEnd, rg.TotalSteps, rg.Stats.Hyperedges)
+	}
+	if rg.Stats.Inactive > 0 {
+		stats += fmt.Sprintf("  ·  %d\u00A0rewound", rg.Stats.Inactive)
+	}
+	if rg.Stats.Delegations > 0 {
+		unit := "subagents"
+		if rg.Stats.Delegations == 1 {
+			unit = "subagent"
+		}
+		stats += fmt.Sprintf("  ·  %d\u00A0%s", rg.Stats.Delegations, unit)
+	}
+	return stats
 }
 
 func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
@@ -119,18 +143,23 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 		})
 
 		// Quiet borderless status caption (Sunbeam: say it once, no box clutter).
-		var stats string
-		if memoryMode {
-			stats = fmt.Sprintf("%d\u00A0retained  ·  %d\u00A0pruned", rg.Stats.Retained, rg.Stats.Pruned)
-		} else {
-			stats = fmt.Sprintf("Steps %d–%d of %d  ·  %d\u00A0LLM", rg.WindowStart, rg.WindowEnd, rg.TotalSteps, rg.Stats.Hyperedges)
-		}
+		stats := reactStatusSummary(rg, memoryMode)
 		if hid := state.Hovered(); hid != "" {
 			for _, nd := range rg.Nodes {
 				if nd.ID == hid {
-					if nd.Body != "" {
-						stats = fmt.Sprintf("#%d %s · %s", nd.Step, nd.Title, firstSingleLine(nd.Body, 48))
-					} else {
+					switch nd.Kind {
+					case "tool_call":
+						stats = fmt.Sprintf("#%d %s · %s", nd.Step, nd.Title, formatToolSummary(nd.ToolName, nd.Body))
+					case "turn_result":
+						sum, meta, isErr := summarizeOutput(nd.Body, 44)
+						if isErr {
+							stats = fmt.Sprintf("#%d Error · %s (%s)", nd.Step, sum, meta)
+						} else {
+							stats = fmt.Sprintf("#%d Output · %s (%s)", nd.Step, sum, meta)
+						}
+					case "query", "message":
+						stats = fmt.Sprintf("#%d %s · %s", nd.Step, nd.Title, cleanMarkdownPreview(nd.Body, 52))
+					default:
 						stats = fmt.Sprintf("%s · %s", nd.Title, nd.Subtitle)
 					}
 					break
@@ -216,6 +245,9 @@ func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 		default:
 			w, h = 216, 86
 		}
+		if nd.Kind != "hyperedge" && (nd.BranchState == "inactive" || nd.IsMeta || nd.ChildSessionID != "") {
+			h += 22
+		}
 		data.Nodes = append(data.Nodes, flow.Node{
 			ID:     nd.ID,
 			Label:  nd.Title,
@@ -243,6 +275,28 @@ func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 				if selected {
 					bg, border = p.Selected, p.Ink
 				}
+				accent := reactNodeAccent(p, nd.Kind)
+				headerMeta := ""
+				preview := ""
+				isMonoPreview := false
+				switch nd.Kind {
+				case "tool_call":
+					preview = formatToolSummary(nd.ToolName, nd.Body)
+					isMonoPreview = true
+				case "turn_result":
+					sum, meta, isErr := summarizeOutput(nd.Body, 96)
+					preview = sum
+					headerMeta = meta
+					isMonoPreview = true
+					if isErr {
+						accent = p.Danger
+					}
+				default:
+					preview = cleanMarkdownPreview(nd.Body, 110)
+				}
+				if preview == "" {
+					preview = nd.Subtitle
+				}
 				ui.Column(c).Fill().Radius(12).Padding(10, 12).Gap(5).Clip().
 					Background(bg).Border(1, border).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
@@ -253,18 +307,35 @@ func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 								ui.Text(c, "D").Font("JetBrains Mono").FontSize(11).FontWeight(600).TextColor(p.Ink).SingleLine()
 							})
 						}
-						if nd.Step > 0 {
+						if headerMeta != "" {
+							ui.Text(c, headerMeta).Font("JetBrains Mono").FontSize(11).TextColor(p.Muted).SingleLine().Shrink(0)
+						} else if nd.Step > 0 {
 							ui.Text(c, fmt.Sprintf("#%d", nd.Step)).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine().Shrink(0)
 						}
 					})
-					preview := strings.TrimSpace(nd.Body)
-					if preview == "" {
-						preview = nd.Subtitle
-					}
-					if nd.Kind == "tool_call" {
+					if isMonoPreview {
 						ui.Text(c, preview).Font("JetBrains Mono").FontSize(12).LineHeight(1.35).MaxLines(2).Ellipsis("…").TextColor(p.Muted)
 					} else {
 						ui.Text(c, preview).FontSize(12).LineHeight(1.35).MaxLines(2).Ellipsis("…").TextColor(p.Muted)
+					}
+					if nd.BranchState == "inactive" || nd.IsMeta || nd.ChildSessionID != "" {
+						ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(4).Children(func() {
+							if nd.BranchState == "inactive" {
+								ui.Row(c).Height(16).Padding(0, 6).Radius(8).Center().Background(p.Well).Border(1, p.Warn.Alpha(0.45)).Shrink(0).Children(func() {
+									ui.Text(c, "Rewound branch").FontSize(10.5).FontWeight(500).TextColor(p.Warn).SingleLine()
+								})
+							}
+							if nd.IsMeta {
+								ui.Row(c).Height(16).Padding(0, 6).Radius(8).Center().Background(p.Well).Border(1, p.Border).Shrink(0).Children(func() {
+									ui.Text(c, "Control-plane meta").FontSize(10.5).FontWeight(500).TextColor(p.Muted).SingleLine()
+								})
+							}
+							if nd.ChildSessionID != "" {
+								ui.Row(c).Height(16).Padding(0, 6).Radius(8).Center().Background(p.Selected).Shrink(0).Children(func() {
+									ui.Text(c, "Subagent").FontSize(10.5).FontWeight(500).TextColor(p.Ink).SingleLine()
+								})
+							}
+						})
 					}
 				})
 			},
@@ -291,6 +362,8 @@ func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 			col, width = p.Ink.Alpha(0.82), 1.65
 		case "history_anchor":
 			col, width, dashed = p.Muted, 1.3, true
+		case "delegation":
+			col, width, dashed = p.Link, 1.7, true
 		}
 		if hasSel {
 			if e.Source == a.reactSelectedID || e.Target == a.reactSelectedID {
@@ -329,12 +402,7 @@ func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 			}
 		})
 
-		var stats string
-		if memoryMode {
-			stats = fmt.Sprintf("%d\u00A0retained  ·  %d\u00A0pruned", rg.Stats.Retained, rg.Stats.Pruned)
-		} else {
-			stats = fmt.Sprintf("Steps %d–%d of %d  ·  %d\u00A0LLM", rg.WindowStart, rg.WindowEnd, rg.TotalSteps, rg.Stats.Hyperedges)
-		}
+		stats := reactStatusSummary(rg, memoryMode)
 		ui.Text(c, stats).Absolute().Bottom(18).Left(18).PassThrough().FontSize(12).TextColor(p.Muted).SingleLine()
 
 		hud := ui.Row(c.Key("react-detail-hud")).Absolute().Bottom(12).Right(12).AlignItems(ui.Center).Padding(6).Gap(6)
@@ -488,6 +556,8 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 	memoryMode := a.isMemoryFilterGraph()
 	var sel store.ReActNode
 	byArtifact := map[string]store.ReActNode{}
+	pairedReturn := map[string]string{}
+	pairedCall := map[string]string{}
 	for _, nd := range rg.Nodes {
 		if nd.ArtifactID != "" {
 			byArtifact[nd.ArtifactID] = nd
@@ -496,20 +566,48 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 			sel = nd
 		}
 	}
+	for _, e := range rg.Edges {
+		if e.Kind == "function" {
+			pairedReturn[e.Source] = e.Target
+			pairedCall[e.Target] = e.Source
+		}
+	}
 
 	if sel.ID != "" {
 		// Group 1: Selected node identity
 		ui.Column(c).FillWidth().Gap(6).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 				accent := reactNodeAccent(p, sel.Kind)
+				kindText := reactKindLabel(sel.Kind)
+				if sel.Kind == "turn_result" {
+					if _, _, isErr := summarizeOutput(sel.Body, 48); isErr {
+						accent = p.Danger
+						kindText = "Output · error"
+					} else {
+						kindText = "Output · ok"
+					}
+				}
 				ui.Row(c).Height(24).Padding(0, 9).Radius(12).AlignItems(ui.Center).Gap(6).Background(p.Well).Shrink(0).Children(func() {
 					ui.Box(c).Size(7, 7).Radius(4).Background(accent).Shrink(0)
-					ui.Text(c, reactKindLabel(sel.Kind)).FontSize(12).FontWeight(500).TextColor(p.Ink).SingleLine()
+					ui.Text(c, kindText).FontSize(12).FontWeight(500).TextColor(p.Ink).SingleLine()
 				})
 				ui.Spacer(c)
 				quietButton(c, p, lucide.List(), "Session", func() { a.reactSelectedID = "" })
 			})
 			ui.Text(c, sel.Title).FontSize(20).FontWeight(500).LetterSpacing(-0.2).LineHeight(1.25).TextColor(p.Ink).Margin(4, 0, 0, 0)
+			if sel.BranchState == "inactive" || sel.IsMeta || sel.ChildSessionID != "" {
+				ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(6).Children(func() {
+					if sel.BranchState == "inactive" {
+						softTag(c, p, "warn", "Rewound branch")
+					}
+					if sel.IsMeta {
+						sunbeam.Badge(c, "Control-plane meta").Background(p.Well).TextColor(p.Ink).Shrink(0)
+					}
+					if sel.ChildSessionID != "" {
+						sunbeam.Badge(c, "Subagent").Background(p.Well).TextColor(p.Ink).Shrink(0)
+					}
+				})
+			}
 			sub := sel.Subtitle
 			if sel.RetentionReason != "" {
 				if sub != "" {
@@ -522,13 +620,30 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 			}
 		})
 
-		// Group 2: Primary navigation
-		if rg.Thread.ThreadID != "" {
+		// Group 2: Primary navigation & paired Function jump
+		if rg.Thread.ThreadID != "" || pairedReturn[sel.ID] != "" || pairedCall[sel.ID] != "" || sel.ChildSessionID != "" {
 			ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-				primaryButton(c, p, "Open conversation", func() {
-					th := rg.Thread
-					a.navigate(location{page: pageThreads, thread: &th})
-				})
+				if retID := pairedReturn[sel.ID]; retID != "" {
+					primaryButton(c, p, "View output", func() { a.reactSelectedID = retID })
+				} else if callID := pairedCall[sel.ID]; callID != "" {
+					primaryButton(c, p, "View tool call", func() { a.reactSelectedID = callID })
+				} else if rg.Thread.ThreadID != "" {
+					primaryButton(c, p, "Open conversation", func() {
+						th := rg.Thread
+						a.navigate(location{page: pageThreads, thread: &th})
+					})
+				}
+				if sel.ChildSessionID != "" {
+					quietButton(c, p, lucide.ArrowUpRight(), "Open subagent session", func() {
+						a.openReActSession(a.activeGraphTab(), sel.ChildSessionID, 0)
+					})
+				}
+				if (pairedReturn[sel.ID] != "" || pairedCall[sel.ID] != "") && rg.Thread.ThreadID != "" {
+					quietButton(c, p, lucide.MessagesSquare(), "Conversation", func() {
+						th := rg.Thread
+						a.navigate(location{page: pageThreads, thread: &th})
+					})
+				}
 				if sel.ArtifactID != "" && rg.Thread.SessionID != "" {
 					quietButton(c, p, lucide.GitGraph(), "Trace to M0", func() {
 						a.openGraphNode(store.ExecutionNodeID(rg.Thread.SessionID, sel.ArtifactID))
@@ -557,8 +672,9 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 			})
 		}
 
-		// Group 3: Payload or Hyperedge Vis(m) -> Out(m)
-		if sel.Kind == "hyperedge" {
+		// Group 3: Richly rendered payload / structured args / collapsible output / Vis(m)->Out(m)
+		switch {
+		case sel.Kind == "hyperedge":
 			ui.Column(c).FillWidth().Padding(12, 14).Gap(10).Radius(12).Background(p.Well).Children(func() {
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
 					ui.Text(c, fmt.Sprintf("Visible context Vis(m) · %d", len(sel.VisIDs))).FontSize(12).FontWeight(500).TextColor(p.Muted)
@@ -570,7 +686,7 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 						vid := vid
 						label := vid
 						if nd, ok := byArtifact[vid]; ok {
-							label = fmt.Sprintf("#%d %s · %s", nd.Step, nd.Title, firstSingleLine(nd.Body, 36))
+							label = fmt.Sprintf("#%d %s", nd.Step, reactTraceSnippet(nd))
 						}
 						row := ui.Row(c.Key("vis-"+vid)).FillWidth().Padding(4, 6).Radius(6).Cursor(ui.CursorPointer).OnClick(func() {
 							a.reactSelectedID = "A:" + vid
@@ -589,7 +705,7 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 						oid := oid
 						label := oid
 						if nd, ok := byArtifact[oid]; ok {
-							label = fmt.Sprintf("#%d %s · %s", nd.Step, nd.Title, firstSingleLine(nd.Body, 34))
+							label = fmt.Sprintf("#%d %s", nd.Step, reactTraceSnippet(nd))
 						}
 						row := ui.Row(c.Key("out-"+oid)).FillWidth().Padding(6, 8).Radius(8).Cursor(ui.CursorPointer).OnClick(func() {
 							a.reactSelectedID = "A:" + oid
@@ -603,25 +719,124 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 					}
 				})
 			})
-		} else if sel.Body != "" {
-			ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(12).Background(p.Well).Children(func() {
-				body := sel.Body
-				if len(body) > 1200 {
-					body = body[:1200] + "…"
+
+		case sel.Kind == "tool_call" && sel.Body != "":
+			pairs, parsed := parseToolCallArgs(sel.ToolName, sel.Body)
+			expanded := a.expandedTools[sel.ID]
+			ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(12).Background(p.Well).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "Arguments").FontSize(12).FontWeight(500).TextColor(p.Muted)
+					ui.Spacer(c)
+					if parsed {
+						toggleLbl := "Raw"
+						if expanded {
+							toggleLbl = "Formatted"
+						}
+						ui.Text(c, toggleLbl).FontSize(12).TextColor(p.Muted).Cursor(ui.CursorPointer).OnClick(func() {
+							a.expandedTools[sel.ID] = !a.expandedTools[sel.ID]
+						})
+					}
+				})
+				if parsed && !expanded {
+					for _, kv := range pairs {
+						val, trunc := previewOutputLines(kv[1], 6, 360)
+						if trunc {
+							val += "…"
+						}
+						ui.Column(c).FillWidth().Gap(2).Children(func() {
+							ui.Text(c, kv[0]).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted)
+							ui.Text(c, val).Font("JetBrains Mono").FontSize(12).LineHeight(1.4).TextColor(p.Ink).Selectable()
+						})
+					}
+				} else {
+					raw := sel.Body
+					if len(raw) > 4000 {
+						raw = raw[:4000] + "\n…"
+					}
+					ui.Text(c, raw).Font("JetBrains Mono").FontSize(12).LineHeight(1.45).TextColor(p.Ink).Selectable()
 				}
-				if sel.Kind == "tool_call" {
-					ui.Text(c, body).Font("JetBrains Mono").FontSize(12).LineHeight(1.45).TextColor(p.Ink).Selectable()
+			})
+
+		case sel.Kind == "turn_result":
+			_, meta, isErr := summarizeOutput(sel.Body, 80)
+			expanded := a.expandedTools[sel.ID]
+			shown, truncated := previewOutputLines(sel.Body, 12, 640)
+			if expanded {
+				shown = strings.TrimSpace(sel.Body)
+				if len(shown) > 16000 {
+					shown = shown[:16000] + "\n… (truncated at 16 KiB)"
+				}
+			}
+			ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(12).Background(p.Well).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					label := "Output"
+					col := p.Muted
+					if isErr {
+						label = "Error output"
+						col = p.Danger
+					}
+					ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(col)
+					ui.Spacer(c)
+					ui.Text(c, meta).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted)
+				})
+				if shown == "" {
+					ui.Text(c, "(empty output)").Font("JetBrains Mono").FontSize(12).TextColor(p.Muted)
+				} else {
+					ui.Text(c, shown).Font("JetBrains Mono").FontSize(12).LineHeight(1.45).TextColor(p.Ink).Selectable()
+				}
+				if truncated || expanded {
+					btnLabel := "Show full output"
+					if expanded {
+						btnLabel = "Collapse output"
+					}
+					ui.Row(c).Children(func() {
+						quietButton(c, p, nil, btnLabel, func() {
+							a.expandedTools[sel.ID] = !a.expandedTools[sel.ID]
+						})
+					})
+				}
+			})
+
+		case sel.Body != "":
+			expanded := a.expandedTools[sel.ID]
+			body, truncated := previewOutputLines(sel.Body, 16, 900)
+			if expanded {
+				body = sel.Body
+				if len(body) > 12000 {
+					body = body[:12000] + "\n…"
+				}
+			}
+			ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(12).Background(p.Well).Children(func() {
+				if sel.Kind == "message" {
+					renderMarkdown(c, p, body)
 				} else {
 					ui.Text(c, body).FontSize(13).LineHeight(1.5).TextColor(p.Ink).Selectable()
+				}
+				if truncated || expanded {
+					btnLabel := "Show full"
+					if expanded {
+						btnLabel = "Show less"
+					}
+					ui.Row(c).Children(func() {
+						quietButton(c, p, nil, btnLabel, func() {
+							a.expandedTools[sel.ID] = !a.expandedTools[sel.ID]
+						})
+					})
 				}
 			})
 		}
 
 		// Group 4: M0 Provenance anchor
-		if sel.ProjectionID != "" || sel.ArtifactID != "" || sel.Digest != "" {
+		if sel.ProjectionID != "" || sel.ArtifactID != "" || sel.Digest != "" || sel.ChildSessionID != "" || sel.BranchState == "inactive" {
 			ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(12).Background(p.Well).Children(func() {
 				inspectorMetaRow(c, p, "Artifact", sel.ArtifactID)
 				inspectorMetaRow(c, p, "Projection", sel.ProjectionID)
+				if sel.BranchState == "inactive" {
+					inspectorMetaRow(c, p, "Branch state", "inactive (rewound)")
+				}
+				if sel.ChildSessionID != "" {
+					inspectorMetaRow(c, p, "Child session", sel.ChildSessionID)
+				}
 				if sel.ByteEnd > sel.ByteStart {
 					inspectorMetaRow(c, p, "Byte span", fmt.Sprintf("Bytes %d–%d", sel.ByteStart, sel.ByteEnd))
 				}
@@ -633,7 +848,7 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 		return
 	}
 
-	// Lean, uncluttered overview: current session + recent sessions list.
+	// Overview: current session + Execution Trace / Sessions switcher.
 	if rg.Thread.ThreadID != "" {
 		ui.Column(c).FillWidth().Gap(6).Children(func() {
 			ui.Text(c, rg.Thread.Title).FontSize(18).FontWeight(500).LineHeight(1.3).TextColor(p.Ink)
@@ -646,6 +861,16 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 			} else {
 				meta += fmt.Sprintf(" · %d steps", rg.TotalSteps)
 			}
+			if rg.Stats.Inactive > 0 {
+				meta += fmt.Sprintf(" · %d rewound", rg.Stats.Inactive)
+			}
+			if rg.Stats.Delegations > 0 {
+				unit := "subagents"
+				if rg.Stats.Delegations == 1 {
+					unit = "subagent"
+				}
+				meta += fmt.Sprintf(" · %d %s", rg.Stats.Delegations, unit)
+			}
 			ui.Text(c, meta).FontSize(13).TextColor(p.Muted)
 		})
 
@@ -655,42 +880,145 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 				a.navigate(location{page: pageThreads, thread: &th})
 			})
 			quietButton(c, p, lucide.Sparkles(), "Distill", func() {
-				a.requestProposals("/api/v1/threads/" + url.PathEscape(rg.Thread.ThreadID) + "/distill")
+				a.requestProposals("/api/v1/llm/distill/" + url.PathEscape(rg.Thread.ThreadID))
 			})
 		})
 	}
 
-	if len(rg.RecentThreads) > 0 {
-		ui.Column(c).FillWidth().Gap(8).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				sectionTitle(c, p, "Sessions").FontSize(17)
-				ui.Spacer(c)
-				ui.Text(c, fmt.Sprint(len(rg.RecentThreads))).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted)
-			})
-			ui.Column(c).FillWidth().Gap(3).Children(func() {
-				for _, th := range rg.RecentThreads {
-					th := th
-					active := th.ThreadID == rg.Thread.ThreadID
-					bg := ui.Transparent
-					if active {
-						bg = p.Selected
-					}
-					row := ui.Row(c.Key("rt-"+th.ThreadID)).FillWidth().AlignItems(ui.Start).Padding(8, 10).Radius(10).Gap(10).
-						Focusable().Cursor(ui.CursorPointer).OnClick(func() {
-						a.openReActSession(a.activeGraphTab(), th.ThreadID, 0)
-					})
-					if !active && (row.Hovered() || row.FocusVisible()) {
-						bg = p.Well
-					}
-					row.Background(bg).Children(func() {
-						ui.Box(c).Size(7, 7).Radius(4).Margin(6, 0, 0, 0).Shrink(0).Background(diaryKindColor(p, "M0", th.SourceKind))
-						ui.Column(c).MinWidth(0).Grow(1).Gap(2).Children(func() {
-							ui.Text(c, th.Title).FontSize(13.5).FontWeight(500).LineHeight(1.35).MaxLines(2).Ellipsis("…").TextColor(p.Ink)
-							ui.Text(c, fmt.Sprintf("%s · %d\u00A0steps", th.SourceKind, th.ArtifactCount)).FontSize(12).TextColor(p.Muted)
-						})
-					})
+	showSessions := a.reactInspectorTab == "sessions" || len(rg.Nodes) == 0
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
+		pillTab(c, p, "Trace", !showSessions, func() { a.reactInspectorTab = "trace" })
+		if len(rg.RecentThreads) > 0 {
+			pillTab(c, p, fmt.Sprintf("Sessions (%d)", len(rg.RecentThreads)), showSessions, func() { a.reactInspectorTab = "sessions" })
+		}
+	})
+
+	if !showSessions {
+		hidePruned := memoryMode && !a.reactShowPruned
+		ui.Column(c).FillWidth().Gap(3).Children(func() {
+			for _, nd := range rg.Nodes {
+				if nd.Kind == "hyperedge" || (hidePruned && !nd.Retained) {
+					continue
 				}
-			})
+				nd := nd
+				muted := memoryMode && !nd.Retained
+				accent := reactNodeAccent(p, nd.Kind)
+				if nd.Kind == "turn_result" {
+					if _, _, isErr := summarizeOutput(nd.Body, 40); isErr {
+						accent = p.Danger
+					}
+				}
+				if muted {
+					accent = accent.Alpha(0.35)
+				}
+				row := ui.Row(c.Key("tr-"+nd.ID)).FillWidth().AlignItems(ui.Start).Padding(8, 10).Radius(10).Gap(9).
+					Focusable().Cursor(ui.CursorPointer).OnClick(func() { a.reactSelectedID = nd.ID })
+				if row.Hovered() || row.FocusVisible() {
+					row.Background(p.Well)
+				}
+				row.Children(func() {
+					ui.Box(c).Size(7, 7).Radius(4).Margin(6, 0, 0, 0).Shrink(0).Background(accent)
+					ui.Column(c).MinWidth(0).Grow(1).Gap(2).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+							titleCol := p.Ink
+							if muted {
+								titleCol = p.Muted
+							}
+							ui.Text(c, nd.Title).FontSize(13).FontWeight(500).TextColor(titleCol).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+							if nd.Step > 0 {
+								ui.Text(c, fmt.Sprintf("#%d", nd.Step)).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).Shrink(0)
+							}
+						})
+						sub := reactTraceSubline(nd)
+						var flags []string
+						if nd.BranchState == "inactive" {
+							flags = append(flags, "Rewound branch")
+						}
+						if nd.IsMeta {
+							flags = append(flags, "Control-plane meta")
+						}
+						if nd.ChildSessionID != "" {
+							flags = append(flags, "Subagent")
+						}
+						if len(flags) > 0 {
+							prefix := strings.Join(flags, " · ")
+							if sub != "" {
+								sub = prefix + " · " + sub
+							} else {
+								sub = prefix
+							}
+						}
+						if sub != "" {
+							ui.Text(c, sub).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…")
+						}
+					})
+				})
+			}
 		})
+		return
+	}
+
+	if len(rg.RecentThreads) > 0 {
+		ui.Column(c).FillWidth().Gap(3).Children(func() {
+			for _, th := range rg.RecentThreads {
+				th := th
+				active := th.ThreadID == rg.Thread.ThreadID
+				bg := ui.Transparent
+				if active {
+					bg = p.Selected
+				}
+				row := ui.Row(c.Key("rt-"+th.ThreadID)).FillWidth().AlignItems(ui.Start).Padding(8, 10).Radius(10).Gap(10).
+					Focusable().Cursor(ui.CursorPointer).OnClick(func() {
+					a.reactInspectorTab = "trace"
+					a.openReActSession(a.activeGraphTab(), th.ThreadID, 0)
+				})
+				if !active && (row.Hovered() || row.FocusVisible()) {
+					bg = p.Well
+				}
+				row.Background(bg).Children(func() {
+					ui.Box(c).Size(7, 7).Radius(4).Margin(6, 0, 0, 0).Shrink(0).Background(diaryKindColor(p, "M0", th.SourceKind))
+					ui.Column(c).MinWidth(0).Grow(1).Gap(2).Children(func() {
+						ui.Text(c, th.Title).FontSize(13.5).FontWeight(500).LineHeight(1.35).MaxLines(2).Ellipsis("…").TextColor(p.Ink)
+						ui.Text(c, fmt.Sprintf("%s · %d\u00A0steps", th.SourceKind, th.ArtifactCount)).FontSize(12).TextColor(p.Muted)
+					})
+				})
+			}
+		})
+	}
+}
+
+func reactTraceSnippet(nd store.ReActNode) string {
+	switch nd.Kind {
+	case "tool_call":
+		if arg := formatToolArgShort(nd.ToolName, nd.Body, 28); arg != "" {
+			return nd.Title + " · " + arg
+		}
+		return nd.Title
+	case "turn_result":
+		sum, _, isErr := summarizeOutput(nd.Body, 32)
+		if isErr {
+			return "ERR · " + sum
+		}
+		return "Result · " + sum
+	default:
+		if sn := cleanMarkdownPreview(nd.Body, 36); sn != "" {
+			return nd.Title + " · " + sn
+		}
+		return nd.Title
+	}
+}
+
+func reactTraceSubline(nd store.ReActNode) string {
+	switch nd.Kind {
+	case "tool_call":
+		return formatToolSummary(nd.ToolName, nd.Body)
+	case "turn_result":
+		sum, meta, isErr := summarizeOutput(nd.Body, 48)
+		if isErr {
+			return "ERR · " + sum + " (" + meta + ")"
+		}
+		return sum + " · " + meta
+	default:
+		return cleanMarkdownPreview(nd.Body, 64)
 	}
 }

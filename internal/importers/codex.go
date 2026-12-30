@@ -131,10 +131,11 @@ func (a *CodexAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) (
 				if strings.TrimSpace(text) != "" {
 					step++
 					sess.Turns = append(sess.Turns, Turn{
-						Step: step,
-						Role: role,
-						Kind: pgstore.HGMessage,
-						Body: text,
+						Step:   step,
+						Role:   role,
+						Kind:   pgstore.HGMessage,
+						Body:   text,
+						IsMeta: role == "user" && isControlPlaneMetaText(text),
 					})
 				}
 			case "function_call":

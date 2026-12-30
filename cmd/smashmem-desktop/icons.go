@@ -47,6 +47,14 @@ var iconAgyAgent = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/sv
   <path d="M8.5 14.5c2.2-1.2 4.8-1.2 7 0"/>
 </svg>`))
 
+var iconAtifAgent = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="6" cy="6" r="2.5"/>
+  <circle cx="18" cy="8" r="2.5"/>
+  <circle cx="12" cy="18.5" r="2.5"/>
+  <path d="M6 8.5v2a4 4 0 0 0 4 4h2v1.5"/>
+  <path d="M18 10.5v.5a3.5 3.5 0 0 1-3.5 3.5H12"/>
+</svg>`))
+
 var iconMagpie = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
   <path d="M16 7h.01"/>
   <path d="M3.4 18H12a8 8 0 0 0 8-8V7a4 4 0 0 0-7.28-2.3L2 20"/>
@@ -66,6 +74,8 @@ func connectorIcon(key string) *ui.SVG {
 		return iconClaudeAgent
 	case "agy":
 		return iconAgyAgent
+	case "atif":
+		return iconAtifAgent
 	default:
 		return smashBrandSVG
 	}

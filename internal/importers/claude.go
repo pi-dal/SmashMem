@@ -111,13 +111,16 @@ func (a *ClaudeAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) 
 			if strings.HasPrefix(text, "<system-reminder>") {
 				continue
 			}
+			isMetaRec, _ := rec["isMeta"].(bool)
+			isMeta := isMetaRec || (role == "user" && isControlPlaneMetaText(text))
 			if strings.TrimSpace(text) != "" {
 				step++
 				sess.Turns = append(sess.Turns, Turn{
-					Step: step,
-					Role: role,
-					Kind: pgstore.HGMessage,
-					Body: text,
+					Step:   step,
+					Role:   role,
+					Kind:   pgstore.HGMessage,
+					Body:   text,
+					IsMeta: isMeta,
 				})
 			}
 			for _, tc := range toolCalls {

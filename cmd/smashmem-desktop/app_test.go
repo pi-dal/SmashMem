@@ -1316,3 +1316,194 @@ func TestBootLoadingScreenLifecycle(t *testing.T) {
 		t.Fatal("Continue offline did not dismiss boot screen")
 	}
 }
+
+func TestSMASH46DesktopFeatures(t *testing.T) {
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "desktop-s46")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	raw := []byte("[decision] Keep closure SQL read-only via smash_closure_reader.\n")
+	if err := s.PG().PutSource(ctx, s.Scope(), "src-atif-demo", raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{
+		ID: "proj-atif-1", Source: "src-atif-demo", Start: 0, End: len(raw), Body: string(raw),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddMemory(ctx, store.AddMemoryInput{
+		Doc: "mem-s46", Title: "Closure SQL Read Only", Body: "Keep closure SQL read-only via smash_closure_reader.",
+		UnitType: "decision", Labels: []string{"smash46"}, ProjectionID: "proj-atif-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertThread(ctx, store.Thread{
+		ThreadID: "atif:parent-1", SourceKind: "atif", SourceID: "src-atif-demo", SessionID: "sess-atif-parent",
+		Title: "Harbor ATIF parent trajectory", Workspace: "/projects/SmashMem", TurnCount: 3, ArtifactCount: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.HomeDir = t.TempDir()
+	cfg.Sources.AtifDir = "~/.harbor/trajectories"
+	imp := importers.NewManager(s, cfg.Sources)
+	llmSvc := llm.New(s, cfg.LLM)
+	httpSrv := api.New(cfg, s, imp, llmSvc, "16.15")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	a := newApplication(ts.URL)
+	tt := ui.NewTester(a.view, 1040, 680)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	a.refreshAll()
+	waitCondition(t, tt, func() bool { return a.online })
+
+	// 1. ATIF connector & Threads filter render cleanly in light & dark at 1040x680.
+	a.selectPage(pageSettings)
+	a.settingsTab = settingsConnectors
+	a.connectorTab = "AI Tools"
+	waitCondition(t, tt, func() bool { return a.cfgView.APIAddr != "" })
+	for _, dark := range []bool{false, true} {
+		tt.SetDark(dark)
+		tt.SetSize(1040, 680)
+		tt.Frame()
+		checkSurface(t, tt, fmt.Sprintf("s46-connectors-dark=%v", dark), dark)
+		if !tt.HasText("Harbor ATIF-v1.8") || !tt.HasText("ATIF JSON / Tree-JSONL") {
+			t.Fatalf("dark=%v missing ATIF connector row: %v", dark, tt.Texts())
+		}
+	}
+
+	a.selectPage(pageThreads)
+	waitCondition(t, tt, func() bool { return len(a.threads) >= 1 })
+	for _, dark := range []bool{false, true} {
+		tt.SetDark(dark)
+		tt.SetSize(1040, 680)
+		tt.Frame()
+		checkSurface(t, tt, fmt.Sprintf("s46-threads-dark=%v", dark), dark)
+	}
+	if err := tt.Click("All"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("ATIF") {
+		t.Fatalf("missing ATIF filter option in Threads menu: %v", tt.Texts())
+	}
+	if err := tt.Click("ATIF"); err != nil {
+		t.Fatal(err)
+	}
+	waitCondition(t, tt, func() bool { return a.threadFilter == "atif" && !a.threadLoading && len(a.threads) == 1 })
+	if !tt.HasText("Harbor ATIF parent trajectory") {
+		t.Fatalf("ATIF filter did not show seeded ATIF thread: %v", tt.Texts())
+	}
+
+	// 2. ReAct Inspector shows accessible badges and "Open subagent session" jump.
+	a.navigate(location{page: pageGraph, graph: graphLocation{scope: "session", reactThread: "atif:parent-1"}})
+	a.graphRequest++ // cancel in-flight fetch so synthetic fixture isn't overwritten
+	a.graphLoading = false
+	a.graphFailed = false
+	a.reactGraph = store.ReActGraph{
+		Mode: "session",
+		Thread: store.Thread{
+			ThreadID: "atif:parent-1", SourceKind: "atif", SessionID: "sess-atif-parent",
+			Title: "Harbor ATIF parent trajectory", Workspace: "/projects/SmashMem",
+		},
+		TotalSteps:  3,
+		WindowStart: 1,
+		WindowEnd:   3,
+		Stats:       store.ReActStats{Artifacts: 3, Hyperedges: 1, Inactive: 1, Delegations: 1},
+		Nodes: []store.ReActNode{
+			{
+				ID: "A:meta", ArtifactID: "meta", Kind: "message", Step: 1, Title: "System Preamble",
+				Body: "Control plane note", IsMeta: true, Retained: false, RetentionReason: "control_plane_meta",
+			},
+			{
+				ID: "A:rewound", ArtifactID: "rewound", Kind: "tool_call", Step: 2, Title: "bash",
+				ToolName: "bash", Body: `{"cmd":"rm -rf tmp"}`, BranchState: "inactive", Retained: false, RetentionReason: "rewound_branch",
+			},
+			{
+				ID: "A:deleg", ArtifactID: "deleg", Kind: "tool_call", Step: 3, Title: "delegate",
+				ToolName: "delegate", Body: `{"task":"verify leaf"}`, ChildSessionID: "sess-atif-child", Retained: true, RetentionReason: "action_evidence",
+			},
+		},
+	}
+	a.reactSelectedID = "A:rewound"
+	for _, dark := range []bool{false, true} {
+		tt.SetDark(dark)
+		tt.SetSize(1040, 680)
+		tt.Frame()
+		checkSurface(t, tt, fmt.Sprintf("s46-react-rewound-dark=%v", dark), dark)
+		if !tt.HasText("Rewound branch") {
+			t.Fatalf("dark=%v missing 'Rewound branch' text badge: %v", dark, tt.Texts())
+		}
+	}
+	a.graphDetailed = true
+	tt.Frame()
+	if !tt.HasText("Rewound branch") || !tt.HasText("Control-plane meta") || !tt.HasText("Subagent") {
+		t.Fatalf("detailed ReAct cards missing provenance text badges: %v", tt.Texts())
+	}
+	a.graphDetailed = false
+
+	a.reactSelectedID = "A:deleg"
+	tt.Frame()
+	if !tt.HasText("Subagent") || !tt.HasText("Open subagent session") {
+		t.Fatalf("missing subagent badge/button: %v", tt.Texts())
+	}
+	if err := tt.Click("Open subagent session"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if got := a.graphLocation().reactThread; got != "sess-atif-child" {
+		t.Fatalf("Open subagent session navigated to %q, want %q", got, "sess-atif-child")
+	}
+
+	// 3. Closure SQL runner executes valid SQL and rejects unsafe comma-join SQL cleanly.
+	a.selectPage(pageAPI)
+	waitCondition(t, tt, func() bool { return len(a.endpoints) >= 20 })
+	a.closureSQLInput = "SELECT doc_id, revision, eid, left(body, 60) AS preview FROM v_active_d LIMIT 5"
+	tt.Frame()
+	if err := tt.Click("Run SQL"); err != nil {
+		t.Fatal(err)
+	}
+	waitCondition(t, tt, func() bool { return !a.closureSQLRunning && (a.closureSQLOutput != "" || a.closureSQLError != "") })
+	if a.closureSQLError != "" {
+		t.Fatalf("valid Closure SQL failed: %s", a.closureSQLError)
+	}
+	if !strings.Contains(a.closureSQLOutput, "mem-s46") || !tt.HasText("Read-only result") || !tt.HasText("REPEATABLE READ READ ONLY · smash_closure_reader") {
+		t.Fatalf("unexpected Closure SQL output: %q texts=%v", a.closureSQLOutput, tt.Texts())
+	}
+	for _, dark := range []bool{false, true} {
+		tt.SetDark(dark)
+		tt.Frame()
+		checkSurface(t, tt, fmt.Sprintf("s46-closure-sql-ok-dark=%v", dark), dark)
+	}
+
+	a.closureSQLInput = "SELECT * FROM v_active_d, pm_entries LIMIT 1"
+	tt.Frame()
+	if err := tt.Click("Run SQL"); err != nil {
+		t.Fatal(err)
+	}
+	waitCondition(t, tt, func() bool { return !a.closureSQLRunning && (a.closureSQLOutput != "" || a.closureSQLError != "") })
+	if a.closureSQLError == "" || !strings.Contains(a.closureSQLError, "HTTP 400") || !tt.HasText("Rejected") {
+		t.Fatalf("unsafe comma-join SQL should return HTTP 400 rejection, got err=%q out=%q", a.closureSQLError, a.closureSQLOutput)
+	}
+	for _, dark := range []bool{false, true} {
+		tt.SetDark(dark)
+		tt.Frame()
+		checkSurface(t, tt, fmt.Sprintf("s46-closure-sql-err-dark=%v", dark), dark)
+	}
+}

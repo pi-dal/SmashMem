@@ -51,3 +51,49 @@ func TestEnsureSavedCreatesAndPreservesConfigInHome(t *testing.T) {
 		t.Fatalf("expected saved values preserved, got %+v", reloaded)
 	}
 }
+
+func TestAtifDirDefaultAndEnvOverride(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SMASHMEM_HOME", home)
+	t.Setenv("SMASHMEM_ATIF_DIR", "")
+
+	def := config.Default()
+	want := filepath.Join(home, "atif")
+	if def.Sources.AtifDir != want {
+		t.Fatalf("Default().Sources.AtifDir = %q, want %q", def.Sources.AtifDir, want)
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Sources.AtifDir != want {
+		t.Fatalf("Load().Sources.AtifDir = %q, want %q", cfg.Sources.AtifDir, want)
+	}
+
+	// Empty atif_dir in config.json must fall back to <home_dir>/atif.
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"home_dir":"`+home+`","sources":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load fallback: %v", err)
+	}
+	if cfg2.Sources.AtifDir != want {
+		t.Fatalf("Load() empty atif_dir = %q, want %q", cfg2.Sources.AtifDir, want)
+	}
+
+	// SMASHMEM_ATIF_DIR overrides config.json and default.
+	override := filepath.Join(t.TempDir(), "custom-atif")
+	t.Setenv("SMASHMEM_ATIF_DIR", override)
+	cfg3, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load override: %v", err)
+	}
+	if cfg3.Sources.AtifDir != override {
+		t.Fatalf("Load() SMASHMEM_ATIF_DIR = %q, want %q", cfg3.Sources.AtifDir, override)
+	}
+}

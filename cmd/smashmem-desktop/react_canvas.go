@@ -144,6 +144,11 @@ func (s *reactCanvasState) sync(
 		nd.selected = nd.data.ID == selectedID
 		nd.hovered = i == s.hovered
 		nd.color = reactNodeAccent(p, nd.data.Kind)
+		if nd.data.Kind == "turn_result" {
+			if _, _, isErr := summarizeOutput(nd.data.Body, 24); isErr {
+				nd.color = p.Danger
+			}
+		}
 		switch nd.data.Kind {
 		case "hyperedge":
 			nd.radius = 6.0
@@ -157,7 +162,7 @@ func (s *reactCanvasState) sync(
 
 		lbl := reactShortCanvasLabel(nd.data)
 		if nd.measuredFor != lbl {
-			nd.shortLabel, nd.labelWidth = fitGraphLabel(c, lbl, 112, 12, 500)
+			nd.shortLabel, nd.labelWidth = fitGraphLabel(c, lbl, 146, 12, 500)
 			nd.measuredFor = lbl
 		}
 	}
@@ -168,15 +173,32 @@ func reactShortCanvasLabel(n store.ReActNode) string {
 	case "hyperedge":
 		return n.Title
 	case "query":
+		if sn := cleanMarkdownPreview(n.Body, 18); sn != "" {
+			return sn
+		}
 		return "Query"
 	case "tool_call":
-		if n.ToolName != "" {
-			return n.ToolName
+		name := n.ToolName
+		if name == "" {
+			name = "Tool"
 		}
-		return "Tool"
+		if arg := formatToolArgShort(name, n.Body, 16); arg != "" {
+			return name + " " + arg
+		}
+		return name
 	case "turn_result":
+		sum, _, isErr := summarizeOutput(n.Body, 18)
+		if isErr {
+			return "ERR · " + firstSingleLine(sum, 14)
+		}
+		if sum != "" && sum != "Empty output" {
+			return sum
+		}
 		return "Result"
 	case "message":
+		if sn := cleanMarkdownPreview(n.Body, 18); sn != "" {
+			return sn
+		}
 		return "Message"
 	case "checkpoint":
 		return "Checkpoint"
@@ -364,7 +386,7 @@ func (s *reactCanvasState) fitCamera(immediate bool) {
 	s.zoom, s.panX, s.panY = savedZ, savedPX, savedPY
 	s.yaw, s.pitch = savedYaw, savedPitch
 
-	availW := math.Max(120, s.width-132)
+	availW := math.Max(120, s.width-184)
 	availH := math.Max(120, s.height-164)
 	spanW := math.Max(100, maxX-minX)
 	spanH := math.Max(100, maxY-minY)
@@ -901,8 +923,8 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			// Tucked cleanly inward toward the hollow center, well clear of the ○ ring.
 			lx = float32(cx-ux*(rad+20)) - nd.labelWidth/2
 			ly = float32(cy-uy*(rad+20)) - 6
-		} else if math.Abs(ux) > 0.65 {
-			// Left or right flank of the circle: align cleanly outside the rim.
+		} else if math.Abs(ux) > 0.72 && math.Abs(uy) < 0.25 {
+			// Pure left or right flank of the circle: align outside the rim.
 			if ux > 0 {
 				lx = float32(cx + rad + 8)
 			} else {
@@ -910,13 +932,19 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			}
 			ly = float32(cy - 6.5)
 		} else {
-			// Top or bottom of the circle: centered outside the rim.
+			// Upper or lower arc: centered neatly above or below the node.
 			lx = float32(cx) - nd.labelWidth/2
 			if uy < 0 {
 				ly = float32(cy - rad - 18)
 			} else {
-				ly = float32(cy + rad + 6)
+				ly = float32(cy + rad + 7)
 			}
+		}
+		// Keep every thumbnail label comfortably inside the canvas frame.
+		minLX := float32(ox + 12)
+		maxLX := float32(ox+float64(r.W)-12) - nd.labelWidth
+		if maxLX >= minLX {
+			lx = max(minLX, min(maxLX, lx))
 		}
 
 		box := ui.Rect{X: lx - 4, Y: ly - 2, W: nd.labelWidth + 8, H: 16}

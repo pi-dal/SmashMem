@@ -27,7 +27,7 @@ func RegisteredEndpoints() []EndpointDoc {
 
 		{"GET", "/api/v1/memories", "memories", "List or SearchFTS Layer-D memories with pre-LIMIT Visible_T filtering"},
 		{"POST", "/api/v1/memories", "memories", "Add an M0-anchored Layer-D memory"},
-		{"POST", "/api/v1/memories/inline-context", "memories", "Pack Step-0 inline memories atomically with SelectInlineEntries, changepoint re-verification, and conjunctive coverage receipts"},
+		{"POST", "/api/v1/memories/inline-context", "memories", "Pack Step-0 inline memories atomically with SelectInlineEntries, optional delta_spine (<= 3.2 KiB compact frontier), changepoint re-verification, and conjunctive coverage receipts"},
 		{"POST", "/api/v1/feedback", "memories", "Record validated recall FeedbackEvent outcomes for low-yield draft demotion"},
 		{"GET", "/api/v1/memories/{doc}", "memories", "Get full Layer-D memory detail and projections"},
 		{"GET", "/api/v1/memories/{doc}/history", "memories", "Get immutable EVOLVES revision chain"},
@@ -35,15 +35,19 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"POST", "/api/v1/memories/{doc}/compact-supplements", "memories", "Compact an oversized active supplements chain into an O(1) frontier entry preserving union M0 provenance"},
 		{"DELETE", "/api/v1/memories/{doc}", "memories", "Withdraw a Layer-D memory (append-only)"},
 
-		{"GET", "/api/v1/threads", "threads", "List agent sessions by source and q with limit, offset and filtered total"},
+		{"GET", "/api/v1/threads", "threads", "List agent sessions by source (pi, codex, claude, agy, atif) and q with limit, offset and filtered total"},
 		{"GET", "/api/v1/threads/{id}", "threads", "Inspect thread metadata and ordered Layer-E execution hypergraph artifacts"},
-		{"POST", "/api/v1/import", "threads", "Trigger incremental import for pi, codex, claude, agy, or all"},
+		{"GET", "/api/v1/threads/{id}/contrasts", "threads", "Extract $0 deterministic Vis(m) contrasts from rewound/inactive session branches"},
+		{"POST", "/api/v1/m0/search", "threads", "Pre-LIMIT gated cursor-paged M0 FTS or timeline scan with excerpt vs verbatim disclosure receipt"},
+		{"POST", "/api/v1/import", "threads", "Trigger incremental import for pi, codex, claude, agy, atif, or all"},
 		{"GET", "/api/v1/adapters", "threads", "List registered extensible SessionAdapters"},
 
 		{"GET", "/api/v1/graph/layers", "three-layer-graph", "Query M0 / E / D + overlays. visible_d=1 filters Diary before limiting. Optional focus prioritizes a node ID, including E:<session>/<artifact>"},
 		{"GET", "/api/v1/graph/sessions", "three-layer-graph", "Query SMASH $0 deterministic cross-session directory graph (D_det) grouped by workspace clusters and gated by M0 visibility"},
 		{"GET", "/api/v1/graph/react", "three-layer-graph", "Query SMASH Layer-E ReAct execution hypergraph (Query, LLM hyperedge h_m, parallel Tool Calls, Function edges, Turn Results, and Checkpoints)"},
 		{"POST", "/api/v1/graph/closure", "three-layer-graph", "Compute SMASH all-or-nothing closure Cl_T(S) and fail-closed withheld reasons"},
+		{"POST", "/api/v1/graph/closure-sql", "three-layer-graph", "Execute read-only least-privilege SQL over v_active_d and v_visible_m0 (REPEATABLE READ READ ONLY)"},
+		{"POST", "/api/v1/graph/backtrace", "three-layer-graph", "Hierarchical cross-compaction and cross-subagent fail-closed E-layer backtrace (returns 409 on withheld evidence)"},
 		{"GET", "/api/v1/graph/overlays", "three-layer-graph", "List extensible Graph Overlays"},
 		{"POST", "/api/v1/graph/overlays", "three-layer-graph", "Create or toggle a Graph Overlay"},
 		{"POST", "/api/v1/graph/overlays/{overlay_id}/nodes", "three-layer-graph", "Upsert an anchored Overlay node"},
@@ -51,7 +55,7 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"POST", "/api/v1/graph/edge-types", "three-layer-graph", "Register a custom Edge Type with closure propagation toggle"},
 		{"POST", "/api/v1/graph/ext-links", "three-layer-graph", "Create a cross-layer or custom extension link"},
 		{"GET", "/api/v1/graph/analyzers", "three-layer-graph", "List registered Graph Analyzers"},
-		{"POST", "/api/v1/graph/analyzers/{name}/run", "three-layer-graph", "Execute a Graph Analyzer (backtrace, blast_radius, drift_audit)"},
+		{"POST", "/api/v1/graph/analyzers/{name}/run", "three-layer-graph", "Execute a Graph Analyzer (backtrace, blast_radius, drift_audit, rewound_contrasts)"},
 
 		{"POST", "/api/v1/guard/check", "guard", "Run SMASH deterministic tool-boundary write guard (pledge-guard)"},
 
@@ -80,13 +84,15 @@ func OpenAPISpec(baseURL string) map[string]any {
 			paths[ep.Path] = map[string]any{}
 		}
 		m := lowerMethod(ep.Method)
-		paths[ep.Path][m] = map[string]any{
+		op := map[string]any{
 			"tags":    []string{ep.Tag},
 			"summary": ep.Summary,
 			"responses": map[string]any{
 				"200": map[string]any{"description": "OK"},
 			},
 		}
+		enrichOpenAPIOperation(ep.Method, ep.Path, op)
+		paths[ep.Path][m] = op
 	}
 	return map[string]any{
 		"openapi": "3.1.0",
@@ -97,6 +103,79 @@ func OpenAPISpec(baseURL string) map[string]any {
 		},
 		"servers": []map[string]any{{"url": baseURL}},
 		"paths":   paths,
+	}
+}
+
+func enrichOpenAPIOperation(method, path string, op map[string]any) {
+	sourceEnum := []string{"pi", "codex", "claude", "agy", "atif"}
+	importSourceEnum := []string{"all", "pi", "codex", "claude", "agy", "atif"}
+	jsonBody := func(props map[string]any, req ...string) map[string]any {
+		schema := map[string]any{"type": "object", "properties": props}
+		if len(req) > 0 {
+			schema["required"] = req
+		}
+		return map[string]any{
+			"content": map[string]any{
+				"application/json": map[string]any{"schema": schema},
+			},
+		}
+	}
+	responses := op["responses"].(map[string]any)
+	switch method + " " + path {
+	case "POST /api/v1/memories/inline-context":
+		op["requestBody"] = jsonBody(map[string]any{
+			"query":                       map[string]any{"type": "string"},
+			"byte_budget":                 map[string]any{"type": "integer"},
+			"independent_only":            map[string]any{"type": "boolean"},
+			"delta_spine":                 map[string]any{"type": "boolean", "description": "Use <= 3.2 KiB Delta-Spine compact Step-0 frontier"},
+			"min_deliveries_for_demotion": map[string]any{"type": "integer"},
+		})
+	case "POST /api/v1/import":
+		op["requestBody"] = jsonBody(map[string]any{
+			"source": map[string]any{"type": "string", "enum": importSourceEnum},
+			"limit":  map[string]any{"type": "integer"},
+		})
+	case "GET /api/v1/threads":
+		op["parameters"] = []map[string]any{
+			{"name": "source", "in": "query", "schema": map[string]any{"type": "string", "enum": sourceEnum}},
+			{"name": "q", "in": "query", "schema": map[string]any{"type": "string"}},
+			{"name": "limit", "in": "query", "schema": map[string]any{"type": "integer"}},
+			{"name": "offset", "in": "query", "schema": map[string]any{"type": "integer"}},
+		}
+	case "GET /api/v1/threads/{id}/contrasts":
+		op["parameters"] = []map[string]any{
+			{"name": "id", "in": "path", "required": true, "schema": map[string]any{"type": "string"}},
+		}
+		responses["404"] = map[string]any{"description": "Thread not found"}
+	case "POST /api/v1/m0/search":
+		op["requestBody"] = jsonBody(map[string]any{
+			"query":            map[string]any{"type": "string"},
+			"from_seq":         map[string]any{"type": "integer"},
+			"to_seq":           map[string]any{"type": "integer"},
+			"limit":            map[string]any{"type": "integer"},
+			"cursor":           map[string]any{"type": "string"},
+			"include_meta":     map[string]any{"type": "boolean"},
+			"include_inactive": map[string]any{"type": "boolean"},
+			"exclude_source_id": map[string]any{"type": "string"},
+			"disclosure_mode":  map[string]any{"type": "string", "enum": []string{"excerpt", "verbatim"}},
+			"excerpt_bytes":    map[string]any{"type": "integer"},
+		})
+		responses["400"] = map[string]any{"description": "Invalid cursor or search parameters"}
+	case "POST /api/v1/graph/closure-sql":
+		op["requestBody"] = jsonBody(map[string]any{
+			"sql": map[string]any{"type": "string", "description": "Read-only SELECT query over v_active_d and v_visible_m0"},
+		}, "sql")
+		responses["400"] = map[string]any{"description": "Unsafe, disallowed, or empty closure SQL"}
+	case "POST /api/v1/graph/backtrace":
+		op["requestBody"] = jsonBody(map[string]any{
+			"session_id":           map[string]any{"type": "string"},
+			"output_artifact_id":   map[string]any{"type": "string"},
+			"query_entities":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"byte_budget":          map[string]any{"type": "integer", "default": 24576},
+			"max_delegation_depth": map[string]any{"type": "integer", "default": 4},
+		}, "session_id", "output_artifact_id")
+		responses["400"] = map[string]any{"description": "Missing session_id or output_artifact_id"}
+		responses["409"] = map[string]any{"description": "Fail-closed: evidence withheld, delegation cycle, or checkpoint integrity mismatch (zero leaked bytes)"}
 	}
 }
 

@@ -236,6 +236,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
 			LEFT JOIN sm_threads t ON t.scope=a.scope AND t.session_id=a.session_id AND t.source_id=p.source_id
 			WHERE a.scope=$1 AND ($3='' OR strpos(lower(concat_ws(' ',a.artifact_id,a.body,a.session_id,a.kind)),$3)>0)
+				AND COALESCE(p.is_meta, false) = false
 			ORDER BY (a.session_id=$4 AND a.artifact_id=$5) DESC,
 				COALESCE('M0:'||p.source_id=$6,false) DESC,
 				(a.projection_id IN (SELECT em.projection_id FROM pm_entry_manifest em
@@ -308,11 +309,11 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				AND (
 					t.source_id IS NOT NULL
 					OR 'M0:'||s.source_id = $4
-					OR s.source_id !~ '^src-(pi|codex|claude|agy)-.+-[0-9a-f]{8}$'
+					OR s.source_id !~ '^src-(pi|codex|claude|agy|atif)-.+-[0-9a-f]{8}$'
 					OR EXISTS (
 						SELECT 1 FROM pm_projections p
 						JOIN pm_entry_manifest em ON em.scope=p.scope AND em.projection_id=p.projection_id
-						WHERE p.scope=s.scope AND p.source_id=s.source_id
+						WHERE p.scope=s.scope AND p.source_id=s.source_id AND NOT p.is_meta
 					)
 					OR NOT EXISTS (
 						SELECT 1 FROM sm_threads t2
@@ -487,6 +488,20 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			}
 			hrows.Close()
 		}
+		drows, err := s.db.Query(ctx, `
+			SELECT parent_session_id, parent_call_id, parent_return_id, child_session_id, child_terminal_id
+			FROM pm_hg_delegations
+			WHERE scope=$1 AND (parent_call_id=ANY($2) OR parent_return_id=ANY($2) OR child_terminal_id=ANY($2))`, s.scope, eRawIDs)
+		if err == nil {
+			for drows.Next() {
+				var ps, pc, pr, cs, ct string
+				if drows.Scan(&ps, &pc, &pr, &cs, &ct) == nil {
+					addEdge(ExecutionNodeID(ps, pc), ExecutionNodeID(cs, ct), "delegation", false, false, "#6d4aff")
+					addEdge(ExecutionNodeID(cs, ct), ExecutionNodeID(ps, pr), "delegation", false, false, "#6d4aff")
+				}
+			}
+			drows.Close()
+		}
 	}
 
 	// 7. Cross-Layer Provenance Edges: D -> E -> M0 and D -> M0
@@ -576,6 +591,8 @@ func inferSourceKindFromID(srcID string) string {
 		return "claude"
 	case strings.HasPrefix(srcID, "src-agy-"):
 		return "agy"
+	case strings.HasPrefix(srcID, "src-atif-"):
+		return "atif"
 	case strings.HasPrefix(srcID, "src-mem-"):
 		return "memory"
 	default:
@@ -603,6 +620,8 @@ func workspaceClusterName(ws, kind string) string {
 		return "Claude Code"
 	case "agy":
 		return "Antigravity"
+	case "atif":
+		return "Harbor ATIF"
 	default:
 		return "Workspace"
 	}

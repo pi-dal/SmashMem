@@ -60,6 +60,8 @@ func diaryKindColor(p deskColors, layer, subKind string) ui.Color {
 			return p.Ok
 		case "agy":
 			return p.LayerE.Mix(p.Ok, 0.45)
+		case "atif":
+			return p.Danger.Mix(p.LayerE, 0.35)
 		default:
 			return p.Ok
 		}
@@ -448,7 +450,7 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 								a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: thread, Title: sel.Label}})
 							})
 							quietButton(c, p, lucide.Sparkles(), "Distill", func() {
-								a.requestProposals("/api/v1/threads/" + url.PathEscape(thread) + "/distill")
+								a.requestProposals("/api/v1/llm/distill/" + url.PathEscape(thread))
 							})
 						}
 					}
@@ -520,6 +522,8 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 					title = "Backtrace"
 				case "blast_radius":
 					title = "Impact"
+				case "rewound_contrasts":
+					title = "Contrasts"
 				}
 				ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(12).Background(p.Well).Border(1, p.Border).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {

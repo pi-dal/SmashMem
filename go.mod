@@ -54,6 +54,6 @@ require (
 )
 
 replace (
-	github.com/buildsense-ai/pledge-mem/core => ../SMASH/core
-	github.com/buildsense-ai/pledge-mem/pgstore => ../SMASH/pgstore
+	github.com/buildsense-ai/pledge-mem/core => ../SMASH/.worktrees/issue-46/core
+	github.com/buildsense-ai/pledge-mem/pgstore => ../SMASH/.worktrees/issue-46/pgstore
 )

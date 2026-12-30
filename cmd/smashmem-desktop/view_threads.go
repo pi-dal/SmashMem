@@ -26,7 +26,7 @@ func (a *application) threadDirectory(c *ui.Context, p deskColors) {
 						ui.Text(c, "No matching threads").FontSize(15).TextColor(p.Ink)
 						quietButton(c, p, nil, "Clear filters", func() { a.threadFilter, a.threadListSearch = "", ""; a.showThreadPage(0) })
 					default:
-						ui.Text(c, "Import sessions from pi, Codex, Claude Code or Antigravity to see them here.").FontSize(14).TextColor(p.Muted)
+						ui.Text(c, "Import sessions from pi, Codex, Claude Code, Antigravity or ATIF to see them here.").FontSize(14).TextColor(p.Muted)
 					}
 				})
 				return
@@ -46,15 +46,18 @@ func (a *application) threadDirectory(c *ui.Context, p deskColors) {
 func (a *application) threadToolbar(c *ui.Context, p deskColors) {
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Margin(0, 0, 20, 0).Children(func() {
 		label := a.threadFilter
-		if label == "" {
+		switch label {
+		case "":
 			label = "All"
+		case "atif":
+			label = "ATIF"
 		}
 		filter := ui.Row(c.Key("thread-source")).Padding(7, 12).Radius(16).Background(p.Well).Gap(6).AlignItems(ui.Center).Focusable().Cursor(ui.CursorPointer).Children(func() {
 			ui.Text(c, label).FontSize(14).FontWeight(500).TextColor(p.Ink)
 			components.Icon(c, lucide.ChevronDown()).Size(12, 12).TextColor(p.Muted)
 		})
 		components.MenuButton(c, filter, func(m *components.Menu) {
-			for _, src := range []struct{ key, name string }{{"", "All"}, {"pi", "pi"}, {"codex", "Codex"}, {"claude", "Claude Code"}, {"agy", "Antigravity"}} {
+			for _, src := range []struct{ key, name string }{{"", "All"}, {"pi", "pi"}, {"codex", "Codex"}, {"claude", "Claude Code"}, {"agy", "Antigravity"}, {"atif", "ATIF"}} {
 				if m.Item(src.name).Checked(a.threadFilter == src.key).Chosen() {
 					a.threadFilter = src.key
 					a.showThreadPage(0)

@@ -18,26 +18,31 @@ type pairedToolExec struct {
 	toolName string
 }
 
-// tryBuildContrastiveProposals inspects Layer-E FnEdges for authentic failed -> succeeded tool pairs
-// on the same tool/operation. Only when an explicit pair exists does it invoke pgstore.ContrastBacktrace
-// and core/knowledge.BuildContrastiveLearningDraft (zero fabricated inputs).
+// tryBuildContrastiveProposals extracts $0 rewound-branch contrasts via ThreadRewoundContrasts
+// and inspects Layer-E FnEdges for authentic failed -> succeeded tool pairs on the same
+// tool/operation (excluding control-plane meta and inactive steps).
 func (svc *Service) tryBuildContrastiveProposals(
 	ctx context.Context,
 	t store.Thread,
 	arts []pgstore.HGArtifact,
 	allSteps []distillStep,
 	projMeta map[string]store.ProjectionMeta,
+	excludedProjs map[string]bool,
 	existing *[]memoryFingerprint,
 ) ([]validatedProposal, error) {
-	fnEdges, err := svc.store.ThreadFnEdges(ctx, t.SessionID)
-	if err != nil || len(fnEdges) < 2 {
-		return nil, nil
-	}
-
 	artByID := make(map[string]pgstore.HGArtifact, len(arts))
 	for _, a := range arts {
 		artByID[a.ID] = a
 	}
+
+	var out []validatedProposal
+	out = append(out, svc.tryBuildRewoundBranchContrastProposals(ctx, t, artByID, projMeta, excludedProjs, existing)...)
+
+	fnEdges, err := svc.store.ThreadFnEdges(ctx, t.SessionID)
+	if err != nil || len(fnEdges) < 2 {
+		return out, nil
+	}
+
 	stepByArtID := make(map[string]distillStep, len(allSteps))
 	for _, ds := range allSteps {
 		stepByArtID[ds.artifact.ID] = ds
@@ -70,7 +75,7 @@ func (svc *Service) tryBuildContrastiveProposals(
 
 	// Authentic applicability check: require both an explicit failed execution AND an explicit succeeded execution!
 	if len(failedCalls) == 0 || len(succeededCalls) == 0 {
-		return nil, nil
+		return out, nil
 	}
 
 	type matchedPair struct {
@@ -93,7 +98,7 @@ func (svc *Service) tryBuildContrastiveProposals(
 		}
 	}
 	if len(pairs) == 0 {
-		return nil, nil
+		return out, nil
 	}
 
 	dayDate := t.UpdatedAt.UTC().Format("2006-01-02")
@@ -110,8 +115,6 @@ func (svc *Service) tryBuildContrastiveProposals(
 		Timezone: "UTC",
 	}
 	sessOpaque := toOpaqueKnowledgeID(t.SessionID, 64)
-
-	var out []validatedProposal
 
 	for _, pair := range pairs {
 		diff, btErr := svc.store.PG().ContrastBacktrace(ctx, svc.store.Scope(), t.SessionID, pair.ok.callArt.ID, pair.fail.callArt.ID, 16*1024)
@@ -266,6 +269,94 @@ func (svc *Service) tryBuildContrastiveProposals(
 		})
 	}
 	return out, nil
+}
+
+// tryBuildRewoundBranchContrastProposals queries $0 deterministic Vis(m) contrasts from
+// rewound/inactive session branches and converts valid drafts into grounded proposals.
+func (svc *Service) tryBuildRewoundBranchContrastProposals(
+	ctx context.Context,
+	t store.Thread,
+	artByID map[string]pgstore.HGArtifact,
+	projMeta map[string]store.ProjectionMeta,
+	excludedProjs map[string]bool,
+	existing *[]memoryFingerprint,
+) []validatedProposal {
+	items, err := svc.store.ThreadRewoundContrasts(ctx, t.ThreadID)
+	if err != nil || len(items) == 0 {
+		return nil
+	}
+
+	var out []validatedProposal
+	for _, item := range items {
+		if item.Draft.Entry.Status != knowledge.EntryStatusDraft {
+			continue
+		}
+		if knowledge.ValidateWriteRequest(item.Draft.WriteRequest) != nil {
+			continue
+		}
+
+		// Collect M0 projections from active outputs first, then added/inactive/removed branch artifacts.
+		var manifest []string
+		seenProj := map[string]bool{}
+		primaryProj := ""
+		appendArts := func(ids []string, allowPrimary bool) {
+			for _, aid := range ids {
+				art, ok := artByID[aid]
+				if !ok || art.ProjectionID == "" || seenProj[art.ProjectionID] {
+					continue
+				}
+				if _, hasMeta := projMeta[art.ProjectionID]; !hasMeta {
+					continue
+				}
+				seenProj[art.ProjectionID] = true
+				manifest = append(manifest, art.ProjectionID)
+				if allowPrimary && primaryProj == "" && !excludedProjs[art.ProjectionID] {
+					primaryProj = art.ProjectionID
+				}
+			}
+		}
+		appendArts(item.ActiveOutIDs, true)
+		appendArts(item.AddedVisIDs, true)
+		appendArts(item.InactiveOutIDs, false)
+		appendArts(item.RemovedVisIDs, false)
+
+		// Anchor fallback: if no referenced artifact had an M0 projection, do not emit an unanchored proposal.
+		if len(manifest) == 0 {
+			continue
+		}
+		if primaryProj == "" {
+			primaryProj = manifest[0]
+		}
+		sort.Strings(manifest)
+		for i, pid := range manifest {
+			if pid == primaryProj {
+				manifest[0], manifest[i] = pid, manifest[0]
+				break
+			}
+		}
+
+		title := sanitizeLocalPaths(item.Draft.Entry.Title, t.Workspace, t.SourcePath)
+		body := sanitizeLocalPaths(item.Draft.Entry.Text, t.Workspace, t.SourcePath)
+		if title == "" || body == "" {
+			continue
+		}
+		fp := buildFingerprint(title, body)
+		if isDuplicateFingerprint(fp, *existing) {
+			continue
+		}
+		*existing = append(*existing, fp)
+
+		labels := filterProposalLabels(append(append([]string(nil), item.Draft.Entry.Tags...), "rewound-branch"))
+		out = append(out, validatedProposal{
+			title:        title,
+			body:         body,
+			unitType:     "learning",
+			labels:       labels,
+			projectionID: manifest[0],
+			manifest:     manifest,
+		})
+	}
+	return out
 }
 
 func extractCallToolName(body string) string {

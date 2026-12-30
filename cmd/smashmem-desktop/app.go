@@ -152,6 +152,7 @@ type application struct {
 	detailCameraKey                        string
 	graphDetailed                          bool
 	reactSelectedID                        string
+	reactInspectorTab                      string
 	reactShowPruned                        bool
 	reactFailed                            bool
 	registry                               store.ThreeLayerGraph
@@ -203,15 +204,20 @@ type application struct {
 	guardChecking             bool
 
 	// API Inspector
-	endpoints    []api.EndpointDoc
-	auditLogs    []store.APIAuditEntry
-	apiSearch    string
-	apiTagFilter string
-	apiPathInput string
-	apiBodyInput string
-	apiMethod    string
-	apiResponse  string
-	apiRequest   uint64
+	endpoints         []api.EndpointDoc
+	auditLogs         []store.APIAuditEntry
+	apiSearch         string
+	apiTagFilter      string
+	apiPathInput      string
+	apiBodyInput      string
+	apiMethod         string
+	apiResponse       string
+	apiRequest        uint64
+	closureSQLInput   string
+	closureSQLOutput  string
+	closureSQLError   string
+	closureSQLRunning bool
+	closureSQLRequest uint64
 
 	// Settings & Connectors & Cross-Device Sync
 	cfgView        config.Config
@@ -260,6 +266,7 @@ func newApplication(apiURL string) *application {
 		guardArgInput:   "cluster=db1",
 		guardIdentInput: "cluster",
 		apiPathInput:    "/status",
+		closureSQLInput: "SELECT doc_id, revision, eid, left(body, 120) AS preview FROM v_active_d LIMIT 10",
 	}
 }
 
@@ -419,6 +426,7 @@ func (a *application) moveTo(index int) {
 	a.jobsOpen = false
 	a.expandedJob = ""
 	a.resetAPIResponse()
+	a.resetClosureSQL()
 	a.noticeMsg = ""
 	a.contextReview = dest.contextReview
 	a.refreshCurrentPage()
@@ -944,6 +952,101 @@ func (a *application) runGuardCheckAction() {
 func (a *application) resetAPIResponse() {
 	a.apiRequest++
 	a.apiResponse = ""
+}
+
+func (a *application) resetClosureSQL() {
+	a.closureSQLRequest++
+	a.closureSQLOutput = ""
+	a.closureSQLError = ""
+	a.closureSQLRunning = false
+}
+
+func (a *application) runClosureSQL() {
+	a.closureSQLRequest++
+	reqID := a.closureSQLRequest
+	q := strings.TrimSpace(a.closureSQLInput)
+	a.closureSQLOutput = ""
+	a.closureSQLError = ""
+	if q == "" {
+		a.closureSQLRunning = false
+		a.closureSQLError = "Enter a read-only SELECT query over v_active_d or v_visible_m0."
+		return
+	}
+	a.closureSQLRunning = true
+	go func() {
+		rawReq, err := json.Marshal(map[string]any{"sql": q})
+		if err != nil {
+			a.post(func() {
+				if reqID != a.closureSQLRequest {
+					return
+				}
+				a.closureSQLRunning = false
+				a.closureSQLError = err.Error()
+			})
+			return
+		}
+		req, err := http.NewRequest(http.MethodPost, a.apiURL+"/api/v1/graph/closure-sql", bytes.NewReader(rawReq))
+		if err != nil {
+			a.post(func() {
+				if reqID != a.closureSQLRequest {
+					return
+				}
+				a.closureSQLRunning = false
+				a.closureSQLError = err.Error()
+			})
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := a.client.Do(req)
+		if err != nil {
+			a.post(func() {
+				if reqID != a.closureSQLRequest {
+					return
+				}
+				a.closureSQLRunning = false
+				a.closureSQLError = err.Error()
+			})
+			return
+		}
+		defer resp.Body.Close()
+		rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		a.post(func() {
+			if reqID != a.closureSQLRequest {
+				return
+			}
+			a.closureSQLRunning = false
+			if resp.StatusCode >= 300 {
+				msg := strings.TrimSpace(string(rawResp))
+				if msg == "" {
+					msg = http.StatusText(resp.StatusCode)
+				}
+				a.closureSQLError = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)
+				return
+			}
+			var res struct {
+				Rows     []map[string]any `json:"rows"`
+				RowCount int              `json:"row_count"`
+			}
+			if err := json.Unmarshal(rawResp, &res); err != nil {
+				a.closureSQLOutput = string(rawResp)
+				return
+			}
+			if len(res.Rows) == 0 {
+				a.closureSQLOutput = fmt.Sprintf("0 rows returned\n[]")
+				return
+			}
+			pretty, err := json.MarshalIndent(res.Rows, "", "  ")
+			if err != nil {
+				a.closureSQLOutput = string(rawResp)
+				return
+			}
+			rowWord := "rows"
+			if res.RowCount == 1 {
+				rowWord = "row"
+			}
+			a.closureSQLOutput = fmt.Sprintf("%d %s returned\n%s", res.RowCount, rowWord, string(pretty))
+		})
+	}()
 }
 
 func (a *application) sendAPIInspectorRequest() {

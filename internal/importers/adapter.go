@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/buildsense-ai/pledge-mem/core/tracelift"
 	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/fsnotify/fsnotify"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -45,8 +46,21 @@ type Turn struct {
 	FirstKeptEntryID string // Compaction checkpoint firstKeptEntryId
 	FromEntryID      string // Branch summary origin entry ID
 	TokensBefore     int    // Compaction checkpoint tokensBefore
+	IsMeta           bool   // Control-plane / system / meta wrapper injection -> pm_projections.is_meta
+	BranchState      string // "" or "active" -> pgstore.BranchActive; "inactive" -> pgstore.BranchInactive
 	Timestamp        time.Time
 	Entities         []string
+}
+
+// DelegationSpec records a subagent delegation edge from a parent tool call/return
+// to a child session trajectory persisted in pm_hg_delegations.
+type DelegationSpec struct {
+	ParentCallArtifactID   string // Optional explicit parent tool_call artifact ID
+	ParentCallID           string // Optional raw tool call ID (resolved during persistence)
+	ParentReturnArtifactID string // Optional explicit parent tool_return artifact ID
+	ChildSessionRef        string // Child trajectory path, source key, or session ID
+	ChildTrajectoryPath    string // Optional resolved trajectory file path (e.g. from ATIF subagent_trajectory_ref)
+	ChildTerminalID        string // Optional; if empty, resolved to child session's last active output artifact
 }
 
 // ContextEditSpec records an append-only Pi context_edit operation affecting subsequent Vis(m).
@@ -61,15 +75,17 @@ type ContextEditSpec struct {
 // NormalizedSession is the canonical intermediate representation written into SMASH M0 + E + sm_threads.
 type NormalizedSession struct {
 	ThreadID     string
-	SourceKind   string // pi | codex | claude | agy | custom
+	SourceKind   string // pi | codex | claude | agy | atif | custom
 	SourcePath   string
 	Title        string
 	Workspace    string
 	StartedAt    time.Time
 	UpdatedAt    time.Time
-	RawBody      []byte            // Verbatim raw source bytes (e.g. Pi JSONL) or lossless canonical UTF-8 transcript in pm_sources (M0)
-	Turns        []Turn            // Projected into pm_projections (M0) + pm_hg_artifacts/hyperedges/checkpoints (E)
-	ContextEdits []ContextEditSpec // Optional append-only context edits affecting subsequent Vis(m)
+	RawBody      []byte                      // Verbatim raw source bytes (e.g. Pi JSONL / ATIF) or lossless canonical UTF-8 transcript in pm_sources (M0)
+	Turns        []Turn                      // Projected into pm_projections (M0) + pm_hg_artifacts/hyperedges/checkpoints (E)
+	ContextEdits []ContextEditSpec           // Optional append-only context edits affecting subsequent Vis(m)
+	Delegations  []DelegationSpec            // Optional subagent delegation edges persisted into pm_hg_delegations
+	Lifted       *tracelift.LiftedTrajectory // Optional lossless 1:1 tracelift payload (ATIF-v1.x / Tree-JSONL)
 	Metadata     map[string]any
 }
 
@@ -116,7 +132,7 @@ type Manager struct {
 	stopCh   chan struct{}
 }
 
-// NewManager creates a Manager pre-registered with pi, codex, claude, and agy adapters.
+// NewManager creates a Manager pre-registered with pi, codex, claude, agy, and atif adapters.
 func NewManager(s *store.Store, srcCfg config.SourcesConfig) *Manager {
 	m := &Manager{
 		store: s,
@@ -125,6 +141,7 @@ func NewManager(s *store.Store, srcCfg config.SourcesConfig) *Manager {
 			"codex":  srcCfg.CodexDir,
 			"claude": srcCfg.ClaudeDir,
 			"agy":    srcCfg.AgyDir,
+			"atif":   srcCfg.AtifDir,
 		},
 		excludeWorkspaces: append([]string(nil), srcCfg.ExcludeWorkspaces...),
 		adapters:          map[string]SessionAdapter{},
@@ -133,6 +150,7 @@ func NewManager(s *store.Store, srcCfg config.SourcesConfig) *Manager {
 	m.Register(NewCodexAdapter(srcCfg.CodexDir))
 	m.Register(NewClaudeAdapter(srcCfg.ClaudeDir))
 	m.Register(NewAgyAdapter(srcCfg.AgyDir))
+	m.Register(NewATIFAdapter(srcCfg.AtifDir))
 	return m
 }
 
@@ -180,6 +198,9 @@ func (m *Manager) Import(ctx context.Context, sourceKind string, limitPerSource 
 	}
 	m.mu.RUnlock()
 
+	refMap := map[string]delegationTarget{}
+	var pendingDelegations []pendingDelegationBatch
+
 	for _, a := range targets {
 		dir := m.dirs[a.Name()]
 		if dir == "" {
@@ -223,7 +244,8 @@ func (m *Manager) Import(ctx context.Context, sourceKind string, limitPerSource 
 				}
 				continue
 			}
-			if sess == nil || len(sess.Turns) == 0 {
+			hasLifted := sess != nil && sess.Lifted != nil && len(sess.Lifted.Projections) > 0
+			if sess == nil || (len(sess.Turns) == 0 && !hasLifted) {
 				rep.Skipped++
 				_ = m.store.PutSyncCursor(ctx, store.SyncCursor{
 					SourceKind: a.Name(), SourceKey: it.SourceKey, MtimeNs: it.MtimeNs, ByteSize: it.ByteSize,
@@ -235,8 +257,11 @@ func (m *Manager) Import(ctx context.Context, sourceKind string, limitPerSource 
 				continue
 			}
 			// Build/preserve M0 source BEFORE computing content hash so appended turns never match an empty hash.
-			rawBody, _ := buildCanonicalTranscript(sess)
-			sess.RawBody = rawBody
+			rawBody := sess.RawBody
+			if sess.Lifted == nil {
+				rawBody, _ = buildCanonicalTranscript(sess)
+				sess.RawBody = rawBody
+			}
 			hash := store.SHA256Hex(rawBody)
 			if exists && !legacyEmptyHash && cur.ContentHash == hash && hash != "" {
 				rep.Skipped++
@@ -246,7 +271,8 @@ func (m *Manager) Import(ctx context.Context, sourceKind string, limitPerSource 
 				continue
 			}
 			processedForSource++
-			if err := m.IngestSession(ctx, sess); err != nil {
+			ing, err := m.ingestSessionInternal(ctx, sess)
+			if err != nil {
 				if errors.Is(err, store.ErrSourceWithdrawn) {
 					rep.Skipped++
 					continue
@@ -256,6 +282,15 @@ func (m *Manager) Import(ctx context.Context, sourceKind string, limitPerSource 
 					rep.ErrorMsgs = append(rep.ErrorMsgs, fmt.Sprintf("%s ingest %s: %v", a.Name(), sess.ThreadID, err))
 				}
 				continue
+			}
+			registerDelegationRefs(refMap, it.SourceKey, sess, ing.sessionID, ing.lastActiveOutID)
+			if len(sess.Delegations) > 0 {
+				pendingDelegations = append(pendingDelegations, pendingDelegationBatch{
+					parentSessionID:  ing.sessionID,
+					delegations:      sess.Delegations,
+					callArtByCallKey: ing.callArtByCallKey,
+					returnByCallKey:  ing.returnByCallKey,
+				})
 			}
 			// Only advance cursor AFTER M0, E, and sm_threads have all succeeded.
 			_ = m.store.PutSyncCursor(ctx, store.SyncCursor{
@@ -268,6 +303,15 @@ func (m *Manager) Import(ctx context.Context, sourceKind string, limitPerSource 
 			})
 			rep.Imported++
 			rep.BySource[a.Name()]++
+		}
+	}
+	// Second-pass batch delegation resolution so parent -> child pm_hg_delegations link regardless of discovery order.
+	for _, pd := range pendingDelegations {
+		if err := m.persistDelegations(ctx, pd.parentSessionID, pd.delegations, pd.callArtByCallKey, pd.returnByCallKey, refMap); err != nil {
+			rep.Errors++
+			if len(rep.ErrorMsgs) < 20 {
+				rep.ErrorMsgs = append(rep.ErrorMsgs, fmt.Sprintf("delegation %s: %v", pd.parentSessionID, err))
+			}
 		}
 	}
 	rep.DurationMs = float64(time.Since(start).Milliseconds())
@@ -365,6 +409,8 @@ type plannedArtifact struct {
 	callID           string
 	toolName         string
 	isError          *bool
+	isMeta           bool
+	branchState      string
 	body             string
 	firstKeptEntryID string
 	fromEntryID      string
@@ -378,9 +424,67 @@ type plannedNode struct {
 	parentEntryID    string
 	hasExplicitTree  bool
 	kind             pgstore.HGKind // HGMessage/HGToolCall invocation batch, HGToolReturn, or HGCheckpoint
+	branchState      string
 	arts             []plannedArtifact
 	firstKeptEntryID string
 	fromEntryID      string
+}
+
+type delegationTarget struct {
+	sessionID       string
+	childTerminalID string
+}
+
+type pendingDelegationBatch struct {
+	parentSessionID  string
+	delegations      []DelegationSpec
+	callArtByCallKey map[string]string
+	returnByCallKey  map[string][]plannedArtifact
+}
+
+type ingestOutcome struct {
+	sessionID        string
+	lastActiveOutID  string
+	callArtByCallKey map[string]string
+	returnByCallKey  map[string][]plannedArtifact
+}
+
+func normalizeTurnBranchState(s string) string {
+	if strings.EqualFold(strings.TrimSpace(s), pgstore.BranchInactive) {
+		return pgstore.BranchInactive
+	}
+	return pgstore.BranchActive
+}
+
+func registerDelegationRefs(refMap map[string]delegationTarget, sourceKey string, sess *NormalizedSession, sessionID, terminalID string) {
+	if refMap == nil || sessionID == "" {
+		return
+	}
+	tgt := delegationTarget{sessionID: sessionID, childTerminalID: terminalID}
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			refMap[k] = tgt
+		}
+	}
+	add(sessionID)
+	if sourceKey != "" {
+		add(sourceKey)
+		add(filepath.Clean(sourceKey))
+		add(filepath.Base(sourceKey))
+	}
+	if sess != nil {
+		add(sess.ThreadID)
+		add(sess.SourceKind + ":" + sess.ThreadID)
+		if sess.SourcePath != "" {
+			add(sess.SourcePath)
+			add(filepath.Clean(sess.SourcePath))
+			add(filepath.Base(sess.SourcePath))
+		}
+		if sess.Lifted != nil && sess.Lifted.SessionID != "" {
+			add(sess.Lifted.SessionID)
+		}
+	}
 }
 
 type ToolOutcomeMeta struct {
@@ -392,10 +496,27 @@ type ToolOutcomeMeta struct {
 }
 
 // IngestSession writes a NormalizedSession into SMASH Layer M0 (pm_sources + pm_projections),
-// Layer E (pm_hg_artifacts + pm_hg_hyperedges + paired pm_hg_fn_edges + pm_hg_checkpoints), and companion sm_threads.
+// Layer E (pm_hg_artifacts + pm_hg_hyperedges + paired pm_hg_fn_edges + pm_hg_checkpoints + pm_hg_delegations),
+// and companion sm_threads.
 func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) error {
+	ing, err := m.ingestSessionInternal(ctx, sess)
+	if err != nil {
+		return err
+	}
+	if len(sess.Delegations) > 0 {
+		if err := m.persistDelegations(ctx, ing.sessionID, sess.Delegations, ing.callArtByCallKey, ing.returnByCallKey, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSession) (ingestOutcome, error) {
 	if sess == nil || sess.ThreadID == "" {
-		return fmt.Errorf("empty session")
+		return ingestOutcome{}, fmt.Errorf("empty session")
+	}
+	if sess.Lifted != nil {
+		return m.ingestLiftedSession(ctx, sess)
 	}
 	totalTurns := len(sess.Turns)
 	rawBody, spans := buildCanonicalTranscript(sess)
@@ -406,20 +527,20 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 
 	// Refuse to silently resurrect a withdrawn M0 source on ordinary re-ingestion.
 	if wd, err := m.store.IsSourceWithdrawn(ctx, baseSourceID); err != nil {
-		return fmt.Errorf("check withdrawn source %s: %w", baseSourceID, err)
+		return ingestOutcome{}, fmt.Errorf("check withdrawn source %s: %w", baseSourceID, err)
 	} else if wd {
-		return fmt.Errorf("%s: %w", baseSourceID, store.ErrSourceWithdrawn)
+		return ingestOutcome{}, fmt.Errorf("%s: %w", baseSourceID, store.ErrSourceWithdrawn)
 	}
 	previous, err := m.store.ThreadSourceID(ctx, sess.SourceKind+":"+sess.ThreadID)
 	if err != nil {
-		return err
+		return ingestOutcome{}, err
 	}
 	sourceID := baseSourceID
 	if previous != "" {
 		if wd, err := m.store.IsSourceWithdrawn(ctx, previous); err != nil {
-			return err
+			return ingestOutcome{}, err
 		} else if wd {
-			return fmt.Errorf("%s: %w", previous, store.ErrSourceWithdrawn)
+			return ingestOutcome{}, fmt.Errorf("%s: %w", previous, store.ErrSourceWithdrawn)
 		}
 		sourceID = baseSourceID + "-" + revSuffix
 	}
@@ -427,7 +548,7 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 
 	// 1. M0 source (immutable byte-anchored root).
 	if err := m.store.PG().PutSource(ctx, m.store.Scope(), sourceID, rawBody); err != nil {
-		return fmt.Errorf("PutSource %s: %w", sourceID, err)
+		return ingestOutcome{}, fmt.Errorf("PutSource %s: %w", sourceID, err)
 	}
 
 	// Group co-emitted invocation turns (same non-empty BatchID with Kind in {HGMessage, HGToolCall})
@@ -505,6 +626,8 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 					callID:          sp.turn.CallID,
 					toolName:        sp.turn.ToolName,
 					isError:         sp.turn.IsError,
+					isMeta:          sp.turn.IsMeta,
+					branchState:     normalizeTurnBranchState(sp.turn.BranchState),
 					body:            sp.turn.Body,
 				})
 				continue
@@ -514,6 +637,7 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 		step++
 		projID := fmt.Sprintf("proj-%s-%s-s%04d-00", sanThread, planSuffix, step)
 		artID := fmt.Sprintf("art-%s-%s-s%04d-00", sanThread, planSuffix, step)
+		bState := normalizeTurnBranchState(sp.turn.BranchState)
 		pa := plannedArtifact{
 			idx:              i,
 			step:             step,
@@ -529,6 +653,8 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 			callID:           sp.turn.CallID,
 			toolName:         sp.turn.ToolName,
 			isError:          sp.turn.IsError,
+			isMeta:           sp.turn.IsMeta,
+			branchState:      bState,
 			body:             sp.turn.Body,
 			firstKeptEntryID: sp.turn.FirstKeptEntryID,
 			fromEntryID:      sp.turn.FromEntryID,
@@ -541,6 +667,7 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 			parentEntryID:    parentID,
 			hasExplicitTree:  sp.turn.HasExplicitTree,
 			kind:             kind,
+			branchState:      bState,
 			arts:             []plannedArtifact{pa},
 			firstKeptEntryID: sp.turn.FirstKeptEntryID,
 			fromEntryID:      sp.turn.FromEntryID,
@@ -556,7 +683,7 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 		for _, pa := range nd.arts {
 			sp := spans[pa.idx]
 			if err := m.persistTurnProjections(ctx, sourceID, rawBody, pa, sp); err != nil {
-				return err
+				return ingestOutcome{}, err
 			}
 
 			ents := sp.turn.Entities
@@ -576,7 +703,7 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 				Entities:     entsSafe,
 				ProjectionID: pa.projID,
 			}); err != nil && !isUniqueViolation(err) {
-				return fmt.Errorf("PutArtifact %s: %w", pa.artID, err)
+				return ingestOutcome{}, fmt.Errorf("PutArtifact %s: %w", pa.artID, err)
 			}
 			totalArtifacts++
 
@@ -661,6 +788,7 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 	checkpointRev := 0
 	usedReturn := map[string]bool{}
 	var toolOutcomes []ToolOutcomeMeta
+	lastActiveOutID := ""
 
 	for idx, nd := range nodes {
 		anc := ancestorChain(idx)
@@ -689,7 +817,10 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 			seenRef := map[string]bool{}
 			for _, aIdx := range summarizedNodes {
 				for _, a := range nodes[aIdx].arts {
-					if a.step >= cpArt.step || seenRef[a.artID] {
+					if a.step >= cpArt.step || seenRef[a.artID] || a.isMeta {
+						continue
+					}
+					if nd.branchState == pgstore.BranchActive && a.branchState == pgstore.BranchInactive {
 						continue
 					}
 					seenRef[a.artID] = true
@@ -728,7 +859,7 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 				LastMessageRef:      lastRef,
 				FrontierRefs:        frontier,
 			}); err != nil && !isUniqueViolation(err) {
-				return fmt.Errorf("AppendCheckpoint %s: %w", ckptID, err)
+				return ingestOutcome{}, fmt.Errorf("AppendCheckpoint %s: %w", ckptID, err)
 			}
 			checkpointIDByNode[idx] = ckptID
 			continue
@@ -756,6 +887,7 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 		// Compute true visible set Vis(m) for this hyperedge:
 		// If a grounded compaction checkpoint exists on anc, active context starts at that latest checkpoint
 		// followed by kept entries [firstKeptEntryId..cp) and post-compaction entries (cp..nd), minus context_edit omissions.
+		// Vis(m) never includes IsMeta turns; active hyperedges never include inactive rewound-branch turns.
 		latestCPPos := -1
 		for pos := len(anc) - 1; pos >= 0; pos-- {
 			if _, ok := checkpointIDByNode[anc[pos]]; ok {
@@ -796,7 +928,10 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 				continue
 			}
 			for _, va := range vNode.arts {
-				if va.step >= nd.step || seenVis[va.artID] {
+				if va.step >= nd.step || seenVis[va.artID] || va.isMeta {
+					continue
+				}
+				if nd.branchState == pgstore.BranchActive && va.branchState == pgstore.BranchInactive {
 					continue
 				}
 				seenVis[va.artID] = true
@@ -811,6 +946,9 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 				continue
 			}
 			outIDs = append(outIDs, oa.artID)
+			if nd.branchState == pgstore.BranchActive {
+				lastActiveOutID = oa.artID
+			}
 			if oa.kind == pgstore.HGToolCall && oa.callID != "" {
 				for _, candRet := range returnByCallKey[oa.callID] {
 					if !usedReturn[candRet.artID] && candRet.step >= nd.step {
@@ -829,14 +967,15 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 		}
 
 		he := pgstore.Hyperedge{
-			ID:      fmt.Sprintf("he-%s-%s-%d", sanThread, planSuffix, nd.step),
-			Step:    nd.step,
-			Vis:     visIDs,
-			Out:     outIDs,
-			FnEdges: fnEdges,
+			ID:          fmt.Sprintf("he-%s-%s-%d", sanThread, planSuffix, nd.step),
+			Step:        nd.step,
+			BranchState: nd.branchState,
+			Vis:         visIDs,
+			Out:         outIDs,
+			FnEdges:     fnEdges,
 		}
 		if err := m.store.PG().AppendHyperedge(ctx, m.store.Scope(), sessionID, he); err != nil && !isUniqueViolation(err) {
-			return fmt.Errorf("AppendHyperedge %s: %w", he.ID, err)
+			return ingestOutcome{}, fmt.Errorf("AppendHyperedge %s: %w", he.ID, err)
 		}
 	}
 
@@ -851,7 +990,7 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 	title := strings.TrimSpace(sess.Title)
 	if title == "" {
 		for _, t := range sess.Turns {
-			if t.Role == "user" && strings.TrimSpace(t.Body) != "" {
+			if t.Role == "user" && !t.IsMeta && strings.TrimSpace(t.Body) != "" {
 				title = truncateText(strings.TrimSpace(t.Body), 72)
 				break
 			}
@@ -861,7 +1000,7 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 		title = sess.ThreadID
 	}
 
-	return m.store.UpsertThread(ctx, store.Thread{
+	if err := m.store.UpsertThread(ctx, store.Thread{
 		ThreadID:      sess.SourceKind + ":" + sess.ThreadID,
 		SourceKind:    sess.SourceKind,
 		SourceID:      sourceID,
@@ -874,7 +1013,504 @@ func (m *Manager) IngestSession(ctx context.Context, sess *NormalizedSession) er
 		StartedAt:     sess.StartedAt,
 		UpdatedAt:     sess.UpdatedAt,
 		Metadata:      sess.Metadata,
-	})
+	}); err != nil {
+		return ingestOutcome{}, err
+	}
+	return ingestOutcome{
+		sessionID:        sessionID,
+		lastActiveOutID:  lastActiveOutID,
+		callArtByCallKey: callArtByCallKey,
+		returnByCallKey:  returnByCallKey,
+	}, nil
+}
+
+// ingestLiftedSession persists a core/tracelift LiftedTrajectory 1:1 into SMASH M0 + E + sm_threads,
+// preserving exact [ByteStart, ByteEnd) SHA-256 spans, is_meta flags, active/inactive branch_state,
+// sibling-isolated hyperedges, paired fn_edges, and compaction checkpoints.
+func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSession) (ingestOutcome, error) {
+	lifted := sess.Lifted
+	rawBody := sess.RawBody
+	if err := tracelift.VerifyProjections(rawBody, lifted.Projections); err != nil {
+		return ingestOutcome{}, fmt.Errorf("VerifyProjections %s: %w", sess.ThreadID, err)
+	}
+
+	revSuffix := store.SHA256Hex(rawBody)[:8]
+	sanThread := sanitizeID(sess.ThreadID)
+	baseSourceID := "src-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID)
+
+	if wd, err := m.store.IsSourceWithdrawn(ctx, baseSourceID); err != nil {
+		return ingestOutcome{}, fmt.Errorf("check withdrawn source %s: %w", baseSourceID, err)
+	} else if wd {
+		return ingestOutcome{}, fmt.Errorf("%s: %w", baseSourceID, store.ErrSourceWithdrawn)
+	}
+	previous, err := m.store.ThreadSourceID(ctx, sess.SourceKind+":"+sess.ThreadID)
+	if err != nil {
+		return ingestOutcome{}, err
+	}
+	sourceID := baseSourceID
+	if previous != "" {
+		if wd, err := m.store.IsSourceWithdrawn(ctx, previous); err != nil {
+			return ingestOutcome{}, err
+		} else if wd {
+			return ingestOutcome{}, fmt.Errorf("%s: %w", previous, store.ErrSourceWithdrawn)
+		}
+		sourceID = baseSourceID + "-" + revSuffix
+	}
+	sessionID := "sess-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID) + "-" + revSuffix
+
+	if err := m.store.PG().PutSource(ctx, m.store.Scope(), sourceID, rawBody); err != nil {
+		return ingestOutcome{}, fmt.Errorf("PutSource %s: %w", sourceID, err)
+	}
+
+	// Namespace projection IDs per (thread, rev) because pm_projections PK is (scope, projection_id),
+	// preventing collisions across parent/child ATIF files that share step_id "1".
+	projIDMap := make(map[string]string, len(lifted.Projections))
+	projByOrigID := make(map[string]tracelift.LiftedProjection, len(lifted.Projections))
+	for _, lp := range lifted.Projections {
+		nsProj := fmt.Sprintf("proj-%s-%s-%s", sanThread, revSuffix, lp.ProjectionID)
+		if len(nsProj) > 120 {
+			nsProj = nsProj[:80] + "-" + store.SHA256Hex([]byte(nsProj))[:16]
+		}
+		projIDMap[lp.ProjectionID] = nsProj
+		projByOrigID[lp.ProjectionID] = lp
+
+		rawSlice := rawBody[lp.ByteStart:lp.ByteEnd]
+		body := pgTextSafe(lp.Body)
+		if len(rawSlice) > maxProjectionTSVBytes || hasLargeBase64Run(rawSlice, 8192) {
+			paStub := plannedArtifact{step: 0, role: "turn", body: body}
+			body = buildTSVSafeRootBody(rawSlice, paStub, "turn", maxProjectionTSVBytes/2)
+		}
+		p := pgstore.Projection{
+			ID:          nsProj,
+			Source:      sourceID,
+			Start:       lp.ByteStart,
+			End:         lp.ByteEnd,
+			Body:        body,
+			IsMeta:      lp.IsMeta,
+			BranchState: normalizeTurnBranchState(lp.BranchState),
+		}
+		sp := canonicalSpan{start: lp.ByteStart, end: lp.ByteEnd}
+		if err := m.putProjectionSafe(ctx, p, plannedArtifact{role: "turn", body: body}, rawBody, sp); err != nil {
+			return ingestOutcome{}, err
+		}
+	}
+
+	// Index hyperedges by Out artifact and checkpoints by summary artifact to compute causal step_idx.
+	heOutOwner := make(map[string]tracelift.LiftedHyperedge)
+	for _, he := range lifted.Hyperedges {
+		for _, oid := range he.Out {
+			heOutOwner[oid] = he
+		}
+	}
+	cpBySummary := make(map[string]tracelift.LiftedCheckpoint, len(lifted.Checkpoints))
+	for _, cp := range lifted.Checkpoints {
+		cpBySummary[cp.SummaryArtifactID] = cp
+	}
+	callOfReturn := make(map[string]string, len(lifted.FnEdges))
+	for _, fn := range lifted.FnEdges {
+		callOfReturn[fn.ReturnArtifactID] = fn.CallArtifactID
+	}
+
+	artByID := make(map[string]tracelift.LiftedArtifact, len(lifted.Artifacts))
+	artStep := make(map[string]int, len(lifted.Artifacts))
+	heStep := make(map[string]int, len(lifted.Hyperedges))
+	artBodySafe := make(map[string]string, len(lifted.Artifacts))
+	nextStep := 0
+
+	callArtByCallKey := map[string]string{}
+	returnByCallKey := map[string][]plannedArtifact{}
+
+	for _, la := range lifted.Artifacts {
+		artByID[la.ArtifactID] = la
+		var st int
+		if ownerHE, isOut := heOutOwner[la.ArtifactID]; isOut {
+			if existing, ok := heStep[ownerHE.HyperedgeID]; ok {
+				st = existing
+			} else {
+				minStep := nextStep + 1
+				for _, vid := range ownerHE.Vis {
+					if vs, ok := artStep[vid]; ok && vs >= minStep {
+						minStep = vs + 1
+					}
+				}
+				st = minStep
+				heStep[ownerHE.HyperedgeID] = st
+				nextStep = st
+			}
+		} else {
+			minStep := nextStep + 1
+			if cid, ok := callOfReturn[la.ArtifactID]; ok {
+				if cs, ok := artStep[cid]; ok && cs > minStep {
+					minStep = cs
+				}
+			}
+			if cp, ok := cpBySummary[la.ArtifactID]; ok {
+				if cp.LastMessageRef != "" {
+					if ls, ok := artStep[cp.LastMessageRef]; ok && ls >= minStep {
+						minStep = ls + 1
+					}
+				}
+				for _, f := range cp.FrontierRefs {
+					if fs, ok := artStep[f]; ok && fs >= minStep {
+						minStep = fs + 1
+					}
+				}
+			}
+			st = minStep
+			nextStep = st
+		}
+		artStep[la.ArtifactID] = st
+
+		kind := pgstore.HGMessage
+		switch la.Kind {
+		case tracelift.ArtifactToolCall:
+			kind = pgstore.HGToolCall
+		case tracelift.ArtifactToolReturn:
+			kind = pgstore.HGToolReturn
+		case tracelift.ArtifactCompactionSummary:
+			kind = pgstore.HGCheckpoint
+		case tracelift.ArtifactMeta:
+			kind = pgstore.HGMessage
+		}
+
+		bodySafe := pgTextSafe(la.Content)
+		artBodySafe[la.ArtifactID] = bodySafe
+		ents := deriveTurnEntities(la.ToolName, bodySafe)
+		entsSafe := make([]string, len(ents))
+		for i, e := range ents {
+			entsSafe[i] = pgTextSafe(e)
+		}
+
+		if err := m.store.PG().PutArtifact(ctx, m.store.Scope(), sessionID, pgstore.HGArtifact{
+			ID:           la.ArtifactID,
+			Kind:         kind,
+			Step:         st,
+			Body:         bodySafe,
+			Entities:     entsSafe,
+			ProjectionID: projIDMap[la.ProjectionID],
+		}); err != nil && !isUniqueViolation(err) {
+			return ingestOutcome{}, fmt.Errorf("PutArtifact %s: %w", la.ArtifactID, err)
+		}
+
+		if kind == pgstore.HGToolCall && la.ToolCallID != "" {
+			if _, exists := callArtByCallKey[la.ToolCallID]; !exists {
+				callArtByCallKey[la.ToolCallID] = la.ArtifactID
+			}
+		}
+		if kind == pgstore.HGToolReturn && la.ToolCallID != "" {
+			returnByCallKey[la.ToolCallID] = append(returnByCallKey[la.ToolCallID], plannedArtifact{
+				step:     st,
+				artID:    la.ArtifactID,
+				callID:   la.ToolCallID,
+				toolName: la.ToolName,
+			})
+		}
+	}
+
+	// Persist checkpoints with summary_sha256 computed over pm_hg_artifacts.body (matching pgstore.AppendCheckpoint).
+	ckptRev := 0
+	var prevCkptID string
+	for _, cp := range lifted.Checkpoints {
+		if cp.LastMessageRef == "" || cp.SummaryArtifactID == "" {
+			continue
+		}
+		sumArt, ok := artByID[cp.SummaryArtifactID]
+		if !ok {
+			continue
+		}
+		sumSt := artStep[cp.SummaryArtifactID]
+		lastSt, hasLast := artStep[cp.LastMessageRef]
+		if !hasLast || lastSt >= sumSt {
+			continue
+		}
+		var frontier []string
+		var subMat strings.Builder
+		for _, f := range cp.FrontierRefs {
+			if fs, exists := artStep[f]; exists && fs < sumSt {
+				frontier = append(frontier, f)
+				subMat.WriteString(projIDMap[artByID[f].ProjectionID])
+				subMat.WriteByte('\n')
+			}
+		}
+		ckptRev++
+		sumHash := sha256.Sum256([]byte(artBodySafe[sumArt.ArtifactID]))
+		covHash := sha256.Sum256([]byte(subMat.String()))
+		prevForThis := ""
+		if prevCkptID != "" && normalizeTurnBranchState(cp.BranchState) == pgstore.BranchActive {
+			prevForThis = prevCkptID
+		}
+		if err := m.store.PG().AppendCheckpoint(ctx, m.store.Scope(), sessionID, pgstore.Checkpoint{
+			ID:                  cp.CheckpointID,
+			Revision:            ckptRev,
+			PrevCheckpointID:    prevForThis,
+			SummaryArtifactID:   cp.SummaryArtifactID,
+			SummarySHA256:       sumHash[:],
+			CoveredSubgraphHash: covHash[:],
+			LastMessageRef:      cp.LastMessageRef,
+			FrontierRefs:        frontier,
+		}); err != nil && !isUniqueViolation(err) {
+			return ingestOutcome{}, fmt.Errorf("AppendCheckpoint %s: %w", cp.CheckpointID, err)
+		}
+		if normalizeTurnBranchState(cp.BranchState) == pgstore.BranchActive {
+			prevCkptID = cp.CheckpointID
+		}
+	}
+
+	// Group FnEdges by their owning call artifact ID.
+	fnByCall := make(map[string][]tracelift.LiftedFnEdge, len(lifted.FnEdges))
+	for _, fn := range lifted.FnEdges {
+		fnByCall[fn.CallArtifactID] = append(fnByCall[fn.CallArtifactID], fn)
+	}
+	usedCall := map[string]bool{}
+	usedReturn := map[string]bool{}
+	lastActiveOutID := ""
+
+	for _, he := range lifted.Hyperedges {
+		bState := normalizeTurnBranchState(he.BranchState)
+		st, ok := heStep[he.HyperedgeID]
+		if !ok || len(he.Out) == 0 {
+			continue
+		}
+
+		var visIDs []string
+		seenVis := map[string]bool{}
+		for _, vid := range he.Vis {
+			va, exists := artByID[vid]
+			if !exists || va.IsMeta || seenVis[vid] {
+				continue
+			}
+			if bState == pgstore.BranchActive && normalizeTurnBranchState(va.BranchState) == pgstore.BranchInactive {
+				continue
+			}
+			if artStep[vid] >= st {
+				continue
+			}
+			seenVis[vid] = true
+			visIDs = append(visIDs, vid)
+		}
+
+		var outIDs []string
+		var fnEdges []pgstore.FnEdge
+		for _, oid := range he.Out {
+			oa, exists := artByID[oid]
+			if !exists {
+				continue
+			}
+			if oa.Kind != tracelift.ArtifactMessage && oa.Kind != tracelift.ArtifactToolCall {
+				continue
+			}
+			if artStep[oid] != st {
+				continue
+			}
+			outIDs = append(outIDs, oid)
+			if bState == pgstore.BranchActive {
+				lastActiveOutID = oid
+			}
+			if oa.Kind == tracelift.ArtifactToolCall && !usedCall[oid] {
+				for _, fn := range fnByCall[oid] {
+					if usedReturn[fn.ReturnArtifactID] {
+						continue
+					}
+					if retSt, retExists := artStep[fn.ReturnArtifactID]; retExists && retSt >= st {
+						fnEdges = append(fnEdges, pgstore.FnEdge{
+							CallID:   oid,
+							ReturnID: fn.ReturnArtifactID,
+						})
+						usedCall[oid] = true
+						usedReturn[fn.ReturnArtifactID] = true
+						break
+					}
+				}
+			}
+		}
+		if len(outIDs) == 0 {
+			continue
+		}
+
+		if err := m.store.PG().AppendHyperedge(ctx, m.store.Scope(), sessionID, pgstore.Hyperedge{
+			ID:          he.HyperedgeID,
+			Step:        st,
+			BranchState: bState,
+			Vis:         visIDs,
+			Out:         outIDs,
+			FnEdges:     fnEdges,
+		}); err != nil && !isUniqueViolation(err) {
+			return ingestOutcome{}, fmt.Errorf("AppendHyperedge %s: %w", he.HyperedgeID, err)
+		}
+	}
+
+	if sess.Metadata == nil {
+		sess.Metadata = map[string]any{}
+	}
+	sess.Metadata["compaction_checkpoints"] = ckptRev
+
+	title := strings.TrimSpace(sess.Title)
+	if title == "" {
+		for _, la := range lifted.Artifacts {
+			if la.Role == "user" && !la.IsMeta && normalizeTurnBranchState(la.BranchState) == pgstore.BranchActive && strings.TrimSpace(la.Content) != "" {
+				title = truncateText(strings.TrimSpace(la.Content), 72)
+				break
+			}
+		}
+	}
+	if title == "" {
+		title = sess.ThreadID
+	}
+
+	if err := m.store.UpsertThread(ctx, store.Thread{
+		ThreadID:      sess.SourceKind + ":" + sess.ThreadID,
+		SourceKind:    sess.SourceKind,
+		SourceID:      sourceID,
+		SessionID:     sessionID,
+		Title:         title,
+		Workspace:     sess.Workspace,
+		SourcePath:    sess.SourcePath,
+		TurnCount:     len(lifted.Artifacts),
+		ArtifactCount: len(lifted.Artifacts),
+		StartedAt:     sess.StartedAt,
+		UpdatedAt:     sess.UpdatedAt,
+		Metadata:      sess.Metadata,
+	}); err != nil {
+		return ingestOutcome{}, err
+	}
+
+	return ingestOutcome{
+		sessionID:        sessionID,
+		lastActiveOutID:  lastActiveOutID,
+		callArtByCallKey: callArtByCallKey,
+		returnByCallKey:  returnByCallKey,
+	}, nil
+}
+
+// persistDelegations resolves DelegationSpec targets against refMap (in-batch) or pm_hg_artifacts / sm_threads
+// and calls pgstore.AppendDelegation idempotently.
+func (m *Manager) persistDelegations(
+	ctx context.Context,
+	parentSessionID string,
+	delegations []DelegationSpec,
+	callArtByCallKey map[string]string,
+	returnByCallKey map[string][]plannedArtifact,
+	refMap map[string]delegationTarget,
+) error {
+	for _, d := range delegations {
+		parentCallArtID := strings.TrimSpace(d.ParentCallArtifactID)
+		if parentCallArtID == "" && d.ParentCallID != "" {
+			parentCallArtID = callArtByCallKey[d.ParentCallID]
+		}
+		parentRetArtID := strings.TrimSpace(d.ParentReturnArtifactID)
+		if parentRetArtID == "" && d.ParentCallID != "" {
+			if rets := returnByCallKey[d.ParentCallID]; len(rets) > 0 {
+				parentRetArtID = rets[0].artID
+			}
+		}
+		if parentCallArtID == "" || parentRetArtID == "" {
+			continue
+		}
+
+		childSessID, childTermID := m.resolveDelegationTarget(ctx, d, refMap)
+		if childSessID == "" || childTermID == "" || childSessID == parentSessionID {
+			continue
+		}
+
+		err := m.store.PG().AppendDelegation(ctx, m.store.Scope(), pgstore.Delegation{
+			ParentSessionID: parentSessionID,
+			ParentCallID:    parentCallArtID,
+			ParentReturnID:  parentRetArtID,
+			ChildSessionID:  childSessID,
+			ChildTerminalID: childTermID,
+		})
+		if err != nil && !isUniqueViolation(err) {
+			return fmt.Errorf("AppendDelegation %s -> %s: %w", parentSessionID, childSessID, err)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) resolveDelegationTarget(ctx context.Context, d DelegationSpec, refMap map[string]delegationTarget) (childSessID, childTermID string) {
+	candidates := []string{
+		strings.TrimSpace(d.ChildSessionRef),
+		strings.TrimSpace(d.ChildTrajectoryPath),
+	}
+	if d.ChildTrajectoryPath != "" {
+		candidates = append(candidates, filepath.Clean(d.ChildTrajectoryPath), filepath.Base(d.ChildTrajectoryPath))
+	}
+
+	if refMap != nil {
+		for _, c := range candidates {
+			if c == "" {
+				continue
+			}
+			if tgt, ok := refMap[c]; ok && tgt.sessionID != "" {
+				childSessID = tgt.sessionID
+				childTermID = strings.TrimSpace(d.ChildTerminalID)
+				if childTermID == "" {
+					childTermID = tgt.childTerminalID
+				}
+				break
+			}
+		}
+	}
+
+	// Fallback: look up already-persisted child session in sm_threads or pm_hg_artifacts.
+	if childSessID == "" {
+		for _, c := range candidates {
+			if c == "" {
+				continue
+			}
+			var sid string
+			err := m.store.DB().QueryRow(ctx, `
+				SELECT session_id FROM sm_threads
+				WHERE scope = $1 AND (
+					session_id = $2
+					OR thread_id = $2
+					OR thread_id = 'atif:' || $2
+					OR source_path = $2
+					OR metadata->>'lifted_session_id' = $2
+				)
+				ORDER BY updated_at DESC LIMIT 1`,
+				m.store.Scope(), c).Scan(&sid)
+			if err == nil && sid != "" {
+				childSessID = sid
+				break
+			}
+			err = m.store.DB().QueryRow(ctx, `
+				SELECT session_id FROM pm_hg_artifacts
+				WHERE scope = $1 AND session_id = $2
+				LIMIT 1`,
+				m.store.Scope(), c).Scan(&sid)
+			if err == nil && sid != "" {
+				childSessID = sid
+				break
+			}
+		}
+	}
+	if childSessID == "" {
+		return "", ""
+	}
+	if childTermID == "" {
+		childTermID = strings.TrimSpace(d.ChildTerminalID)
+	}
+	if childTermID == "" {
+		// Resolve to child session's last active output artifact (pm_hg_out on active hyperedge).
+		_ = m.store.DB().QueryRow(ctx, `
+			SELECT a.artifact_id
+			FROM pm_hg_artifacts a
+			JOIN pm_hg_out o ON o.scope = a.scope AND o.session_id = a.session_id AND o.artifact_id = a.artifact_id
+			JOIN pm_hg_hyperedges h ON h.scope = o.scope AND h.session_id = o.session_id AND h.edge_id = o.edge_id
+			WHERE a.scope = $1 AND a.session_id = $2 AND h.branch_state = 'active'
+			ORDER BY a.step_idx DESC, a.artifact_id DESC
+			LIMIT 1`,
+			m.store.Scope(), childSessID).Scan(&childTermID)
+		if childTermID == "" {
+			_ = m.store.DB().QueryRow(ctx, `
+				SELECT artifact_id FROM pm_hg_artifacts
+				WHERE scope = $1 AND session_id = $2
+				ORDER BY step_idx DESC, artifact_id DESC
+				LIMIT 1`,
+				m.store.Scope(), childSessID).Scan(&childTermID)
+		}
+	}
+	return childSessID, childTermID
 }
 
 var entityTokenRe = regexp.MustCompile(`[A-Za-z0-9_./-]{3,64}`)
@@ -928,11 +1564,13 @@ func (m *Manager) persistTurnProjections(ctx context.Context, sourceID string, r
 
 	if len(rawSlice) <= maxProjectionTSVBytes && !hasGiantBase64 {
 		return m.putProjectionSafe(ctx, pgstore.Projection{
-			ID:     pa.projID,
-			Source: sourceID,
-			Start:  sp.start,
-			End:    sp.end,
-			Body:   string(rawSlice),
+			ID:          pa.projID,
+			Source:      sourceID,
+			Start:       sp.start,
+			End:         sp.end,
+			Body:        string(rawSlice),
+			IsMeta:      pa.isMeta,
+			BranchState: pa.branchState,
 		}, pa, rawBody, sp)
 	}
 
@@ -940,11 +1578,13 @@ func (m *Manager) persistTurnProjections(ctx context.Context, sourceID string, r
 	// 1. Root projection pins the ENTIRE raw byte window [sp.start, sp.end) with role-preserving metadata + head excerpt.
 	rootBody := buildTSVSafeRootBody(rawSlice, pa, pa.role, maxProjectionTSVBytes/2)
 	if err := m.putProjectionSafe(ctx, pgstore.Projection{
-		ID:     pa.projID,
-		Source: sourceID,
-		Start:  sp.start,
-		End:    sp.end,
-		Body:   rootBody,
+		ID:          pa.projID,
+		Source:      sourceID,
+		Start:       sp.start,
+		End:         sp.end,
+		Body:        rootBody,
+		IsMeta:      pa.isMeta,
+		BranchState: pa.branchState,
 	}, pa, rawBody, sp); err != nil {
 		return err
 	}
@@ -995,12 +1635,14 @@ func (m *Manager) persistTurnProjections(ctx context.Context, sourceID string, r
 		}
 
 		if err := m.putProjectionSafe(ctx, pgstore.Projection{
-			ID:     chunkProjID,
-			Source: sourceID,
-			Parent: pa.projID, // strictly depth 1 (< 16 limit in pm_projection_reason)
-			Start:  cStart,
-			End:    cEnd,
-			Body:   cBody,
+			ID:          chunkProjID,
+			Source:      sourceID,
+			Parent:      pa.projID, // strictly depth 1 (< 16 limit in pm_projection_reason)
+			Start:       cStart,
+			End:         cEnd,
+			Body:        cBody,
+			IsMeta:      pa.isMeta,
+			BranchState: pa.branchState,
 		}, pa, rawBody, sp); err != nil {
 			return err
 		}

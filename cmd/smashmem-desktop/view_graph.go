@@ -25,6 +25,8 @@ func (a *application) activeGraphHighlights() (map[string]bool, string) {
 			label = "Backtrace"
 		case "blast_radius":
 			label = "Impact"
+		case "rewound_contrasts":
+			label = "Contrasts"
 		}
 		return set, label
 	}
@@ -128,6 +130,7 @@ func (a *application) graphCanvasLegend(c *ui.Context, p deskColors, route graph
 				{"claude", "Claude", diaryKindColor(p, "M0", "claude")},
 				{"codex", "Codex", diaryKindColor(p, "M0", "codex")},
 				{"agy", "Antigravity", diaryKindColor(p, "M0", "agy")},
+				{"atif", "ATIF", diaryKindColor(p, "M0", "atif")},
 			} {
 				if present[spec.key] {
 					items = append(items, legendEntry{label: spec.label, color: spec.color})

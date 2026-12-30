@@ -173,10 +173,11 @@ func (a *AgyAdapter) parseConversationDB(ctx context.Context, dbPath string) ([]
 			if txt != "" {
 				stepSeq++
 				turns = append(turns, Turn{
-					Step: stepSeq,
-					Role: "user",
-					Kind: pgstore.HGMessage,
-					Body: txt,
+					Step:   stepSeq,
+					Role:   "user",
+					Kind:   pgstore.HGMessage,
+					Body:   txt,
+					IsMeta: isControlPlaneMetaText(txt),
 				})
 			}
 
@@ -292,10 +293,11 @@ func (a *AgyAdapter) parseFTSChunks(ctx context.Context, db *sql.DB, convID stri
 	turns := make([]Turn, 0, len(collected))
 	for i, ct := range collected {
 		turns = append(turns, Turn{
-			Step: i + 1,
-			Role: ct.role,
-			Kind: pgstore.HGMessage,
-			Body: ct.body,
+			Step:   i + 1,
+			Role:   ct.role,
+			Kind:   pgstore.HGMessage,
+			Body:   ct.body,
+			IsMeta: ct.role == "user" && isControlPlaneMetaText(ct.body),
 		})
 	}
 	return turns, rows.Err()

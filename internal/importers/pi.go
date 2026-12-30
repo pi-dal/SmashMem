@@ -272,6 +272,12 @@ func (a *PiAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) (*No
 				continue
 			}
 			lastTurnSig = sig
+			isHiddenCustom := false
+			if disp, ok := rec["display"].(bool); ok && !disp {
+				isHiddenCustom = true
+			}
+			ctLow := strings.ToLower(strings.TrimSpace(customType))
+			isMetaCustom := isHiddenCustom || ctLow == "inline-skill" || ctLow == "inline_skills" || isControlPlaneMetaText(text)
 			nodes = append(nodes, piRawNode{
 				entryID:         entryID,
 				parentID:        parentID,
@@ -285,6 +291,7 @@ func (a *PiAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) (*No
 					Body:            text,
 					RawStart:        trimStart,
 					RawEnd:          trimEnd,
+					IsMeta:          isMetaCustom,
 					Timestamp:       ts,
 				}},
 			})
@@ -402,6 +409,8 @@ func (a *PiAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) (*No
 					continue
 				}
 				lastTurnSig = sig
+				ctLow := strings.ToLower(strings.TrimSpace(customType))
+				isMetaHook := ctLow == "inline-skill" || ctLow == "inline_skills" || isControlPlaneMetaText(text)
 				nodes = append(nodes, piRawNode{
 					entryID:         entryID,
 					parentID:        parentID,
@@ -415,6 +424,7 @@ func (a *PiAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) (*No
 						Body:            text,
 						RawStart:        trimStart,
 						RawEnd:          trimEnd,
+						IsMeta:          isMetaHook,
 						Timestamp:       ts,
 					}},
 				})
@@ -457,6 +467,7 @@ func (a *PiAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) (*No
 
 				var entryTurns []Turn
 				if strings.TrimSpace(text) != "" {
+					isMetaMsg := normRole == "user" && isControlPlaneMetaText(text)
 					entryTurns = append(entryTurns, Turn{
 						EntryID:         entryID,
 						BatchID:         entryID,
@@ -466,6 +477,7 @@ func (a *PiAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) (*No
 						Body:            text,
 						RawStart:        trimStart,
 						RawEnd:          trimEnd,
+						IsMeta:          isMetaMsg,
 						Timestamp:       ts,
 					})
 				}

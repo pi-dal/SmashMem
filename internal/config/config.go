@@ -33,6 +33,7 @@ type SourcesConfig struct {
 	CodexDir          string   `json:"codex_dir"`
 	ClaudeDir         string   `json:"claude_dir"`
 	AgyDir            string   `json:"agy_dir"`
+	AtifDir           string   `json:"atif_dir,omitempty"`
 	WatchEnabled      bool     `json:"watch_enabled"`
 	ExcludeWorkspaces []string `json:"exclude_workspaces,omitempty"`
 }
@@ -116,6 +117,7 @@ func Default() Config {
 			CodexDir:     filepath.Join(userHome, ".codex", "sessions"),
 			ClaudeDir:    filepath.Join(userHome, ".claude", "projects"),
 			AgyDir:       filepath.Join(userHome, ".gemini", "antigravity-cli"),
+			AtifDir:      filepath.Join(home, "atif"),
 			WatchEnabled: true,
 		},
 		LLM: LLMConfig{
@@ -193,6 +195,12 @@ func Load() (Config, error) {
 	}
 	if cfg.Sources.AgyDir == "" {
 		cfg.Sources.AgyDir = filepath.Join(userHome, ".gemini", "antigravity-cli")
+	}
+	if cfg.Sources.AtifDir == "" {
+		cfg.Sources.AtifDir = filepath.Join(cfg.HomeDir, "atif")
+	}
+	if env := os.Getenv("SMASHMEM_ATIF_DIR"); env != "" {
+		cfg.Sources.AtifDir = env
 	}
 	if env := os.Getenv("SMASHMEM_DSN"); env != "" {
 		cfg.DSN = env

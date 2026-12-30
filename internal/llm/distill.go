@@ -141,12 +141,30 @@ func (svc *Service) DistillThread(ctx context.Context, threadID string) ([]store
 	if err != nil {
 		return nil, err
 	}
+	excludedProjs, inactiveArts, err := svc.loadExcludedDistillArtifacts(ctx, t.SourceID, t.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	hasCkptTable, err := svc.store.ThreadHasCheckpoints(ctx, t.SessionID)
 	if err != nil {
 		return nil, err
 	}
 
-	allSteps := classifyDistillSteps(t, arts, tsteps, projMeta)
+	activeArts := make([]pgstore.HGArtifact, 0, len(arts))
+	activeSteps := make([]store.ThreadStep, 0, len(tsteps))
+	for i, a := range arts {
+		if inactiveArts[a.ID] || (a.ProjectionID != "" && excludedProjs[a.ProjectionID]) {
+			continue
+		}
+		activeArts = append(activeArts, a)
+		if i < len(tsteps) {
+			activeSteps = append(activeSteps, tsteps[i])
+		} else {
+			activeSteps = append(activeSteps, store.ThreadStep{ID: a.ID, Step: a.Step, Kind: string(a.Kind), Body: a.Body, ProjectionID: a.ProjectionID})
+		}
+	}
+
+	allSteps := classifyDistillSteps(t, activeArts, activeSteps, projMeta)
 	window := cfg.ContextWindowTokens
 	if window <= 0 {
 		window = defaultDistillWindowTokens
@@ -191,8 +209,9 @@ func (svc *Service) DistillThread(ctx context.Context, threadID string) ([]store
 		return nil, err
 	}
 
-	// Authentic contrastive learning drafts (Goal 4): invoked ONLY when explicit failed+succeeded paired calls exist.
-	contrastiveValidated, _ := svc.tryBuildContrastiveProposals(ctx, t, arts, allSteps, projMeta, &existingFingerprints)
+	// Authentic contrastive learning drafts (Goal 4 + SMASH #47 rewound branches):
+	// tool-failure pairs come strictly from active/non-meta allSteps; rewound branch contrasts come from ThreadRewoundContrasts.
+	contrastiveValidated, _ := svc.tryBuildContrastiveProposals(ctx, t, arts, allSteps, projMeta, excludedProjs, &existingFingerprints)
 
 	actualMode := "offline-deterministic"
 	fallbackReason := ""
@@ -277,6 +296,60 @@ func (svc *Service) DistillThread(ctx context.Context, threadID string) ([]store
 		ErrorText: fallbackReason,
 	})
 	return created, nil
+}
+
+func (svc *Service) loadExcludedDistillArtifacts(ctx context.Context, sourceID, sessionID string) (excludedProjs map[string]bool, inactiveArts map[string]bool, err error) {
+	excludedProjs = map[string]bool{}
+	inactiveArts = map[string]bool{}
+	if sourceID != "" {
+		rows, qErr := svc.store.DB().Query(ctx, `
+			SELECT projection_id
+			FROM pm_projections
+			WHERE scope=$1 AND source_id=$2 AND (is_meta OR branch_state = 'inactive')`,
+			svc.store.Scope(), sourceID)
+		if qErr != nil {
+			return nil, nil, qErr
+		}
+		for rows.Next() {
+			var pid string
+			if scanErr := rows.Scan(&pid); scanErr != nil {
+				rows.Close()
+				return nil, nil, scanErr
+			}
+			excludedProjs[pid] = true
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			rows.Close()
+			return nil, nil, rowsErr
+		}
+		rows.Close()
+	}
+	if sessionID != "" {
+		rows, qErr := svc.store.DB().Query(ctx, `
+			SELECT o.artifact_id
+			FROM pm_hg_out o
+			JOIN pm_hg_hyperedges h
+			  ON h.scope = o.scope AND h.session_id = o.session_id AND h.edge_id = o.edge_id
+			WHERE o.scope=$1 AND o.session_id=$2 AND h.branch_state = 'inactive'`,
+			svc.store.Scope(), sessionID)
+		if qErr != nil {
+			return nil, nil, qErr
+		}
+		for rows.Next() {
+			var aid string
+			if scanErr := rows.Scan(&aid); scanErr != nil {
+				rows.Close()
+				return nil, nil, scanErr
+			}
+			inactiveArts[aid] = true
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			rows.Close()
+			return nil, nil, rowsErr
+		}
+		rows.Close()
+	}
+	return excludedProjs, inactiveArts, nil
 }
 
 func classifyDistillSteps(t store.Thread, arts []pgstore.HGArtifact, steps []store.ThreadStep, projMeta map[string]store.ProjectionMeta) []distillStep {

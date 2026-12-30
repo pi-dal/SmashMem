@@ -148,18 +148,27 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 							})
 
 						case "tool_call", "tool_return":
-							// Human-formatted collapsible tool strip (no ugly raw JSON in collapsed preview!)
+							// Human-formatted collapsible execution strip with smart summaries,
+							// line/byte metadata, error indicator, and structured expanded view.
 							expanded := a.expandedTools[st.ID]
-							roleLabel := "Tool Output"
-							dotColor := p.LayerM0
-							summary := firstSingleLine(st.Body, 86)
+							roleLabel := "Output"
+							dotColor := p.Ok
+							summary := ""
+							meta := ""
 							if st.Role == "tool_call" {
-								dotColor = p.LayerE
+								dotColor = p.Warn
 								roleLabel = st.ToolName
 								if roleLabel == "" {
 									roleLabel = "Tool"
 								}
 								summary = formatToolSummary(st.ToolName, st.Body)
+							} else {
+								var isErr bool
+								summary, meta, isErr = summarizeOutput(st.Body, 86)
+								if isErr {
+									dotColor = p.Danger
+									roleLabel = "Error"
+								}
 							}
 							chev := lucide.ChevronRight()
 							if expanded {
@@ -179,13 +188,36 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 											ui.Text(c, summary).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").Grow(1)
 										}
 									})
+									if meta != "" {
+										ui.Text(c, meta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).Shrink(0)
+									}
 									if anchorMeta != "" {
 										ui.Text(c, anchorMeta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).Shrink(0)
 									}
 								})
 								if expanded {
-									ui.Text(c, st.Body).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).Selectable().
-										Padding(8, 2, 2, 20).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border)
+									ui.Column(c).FillWidth().Gap(6).Padding(8, 2, 2, 20).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Children(func() {
+										if st.Role == "tool_call" {
+											if pairs, ok := parseToolCallArgs(st.ToolName, st.Body); ok {
+												for _, kv := range pairs {
+													val := kv[1]
+													if len(val) > 1200 {
+														val = val[:1200] + "…"
+													}
+													ui.Column(c).FillWidth().Gap(2).Children(func() {
+														ui.Text(c, kv[0]).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
+														ui.Text(c, val).Font("JetBrains Mono").FontSize(12).LineHeight(1.4).TextColor(p.Ink).Selectable()
+													})
+												}
+												return
+											}
+										}
+										body := st.Body
+										if len(body) > 16000 {
+											body = body[:16000] + "\n… (truncated at 16 KiB)"
+										}
+										ui.Text(c, body).Font("JetBrains Mono").FontSize(12).LineHeight(1.45).TextColor(p.Muted).Selectable()
+									})
 								}
 							})
 
@@ -428,6 +460,47 @@ func (a *application) viewAPIInspector(c *ui.Context, p deskColors) {
 					})
 				}
 
+				surface(c, p).Padding(18, 20).Gap(12).Children(func() {
+					ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+						ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+							ui.Text(c, "Closure SQL").FontSize(13.5).FontWeight(600).TextColor(p.Ink)
+							softTag(c, p, "neutral", "v_active_d / v_visible_m0")
+						})
+						ui.Text(c, "REPEATABLE READ READ ONLY · smash_closure_reader").Font("JetBrains Mono").FontSize(11.5).TextColor(p.Tertiary)
+					})
+					ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(8).Children(func() {
+						components.TextBox(c, &a.closureSQLInput, components.TextBoxOptions{}).
+							Label("Closure SQL query").Placeholder("SELECT ... FROM v_active_d LIMIT 10").MinWidth(220).Grow(1).OnChange(func() {
+							if a.closureSQLError != "" {
+								a.closureSQLError = ""
+							}
+						})
+						primaryButton(c, p, "Run SQL", a.runClosureSQL).Disabled(a.closureSQLRunning)
+					})
+					if a.closureSQLRunning {
+						ui.Text(c, "Running query…").FontSize(12).TextColor(p.Muted)
+					}
+					if a.closureSQLError != "" {
+						ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(12).
+							Background(p.ToolSurface).Border(1, p.Danger.Alpha(0.45)).Children(func() {
+							ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+								softTag(c, p, "danger", "Rejected")
+								ui.Text(c, "Query blocked by least-privilege closure SQL validator").FontSize(12).TextColor(p.Muted)
+							})
+							ui.Text(c, a.closureSQLError).Font("JetBrains Mono").FontSize(12).TextColor(p.Danger).Selectable()
+						})
+					} else if a.closureSQLOutput != "" {
+						ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(12).
+							Background(p.ToolSurface).Border(1, p.Border).Children(func() {
+							ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+								softTag(c, p, "ok", "Read-only result")
+								ui.Text(c, "REPEATABLE READ READ ONLY · smash_closure_reader").Font("JetBrains Mono").FontSize(11).TextColor(p.Tertiary)
+							})
+							ui.Text(c, a.closureSQLOutput).Font("JetBrains Mono").FontSize(12).LineHeight(1.45).TextColor(p.Ink).Selectable()
+						})
+					}
+				})
+
 				ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
 					ui.Row(c).FillWidth().Padding(14, 18).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, fmt.Sprintf("Request history (%d)", len(a.auditLogs))).FontSize(13.5).FontWeight(600).TextColor(p.Ink)
@@ -549,6 +622,7 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p deskColors) {
 		{"codex", "OpenAI Codex", "JSONL + zstd", a.cfgView.Sources.CodexDir, a.status.Stats.ThreadsBySource["codex"]},
 		{"claude", "Claude Code", "JSONL", a.cfgView.Sources.ClaudeDir, a.status.Stats.ThreadsBySource["claude"]},
 		{"agy", "Google Antigravity (agy)", "SQLite", a.cfgView.Sources.AgyDir, a.status.Stats.ThreadsBySource["agy"]},
+		{"atif", "Harbor ATIF-v1.8", "ATIF JSON / Tree-JSONL", a.cfgView.Sources.AtifDir, a.status.Stats.ThreadsBySource["atif"]},
 	}
 	q := strings.ToLower(strings.TrimSpace(a.connectorQuery))
 
@@ -564,8 +638,8 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p deskColors) {
 			}
 			ui.Column(c.Key("conn-"+r.key)).FillWidth().Padding(16, 18).Gap(10).
 				BorderWidth(topBorder, 0, 0, 0).BorderColor(p.Border).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+					ui.Row(c).AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
 						ui.Row(c).Size(26, 26).Radius(7).Background(p.Well).Border(1, p.Border).
 							AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
 							components.Icon(c, connectorIcon(r.key)).Size(15, 15).TextColor(p.Ink)
@@ -574,7 +648,7 @@ func (a *application) renderSettingsConnectors(c *ui.Context, p deskColors) {
 						softTag(c, p, "neutral", r.badge)
 						softTag(c, p, "ok", fmt.Sprintf("%d synced", r.count))
 					})
-					ui.Text(c, r.path).FontSize(12).TextColor(p.Tertiary).SingleLine().Ellipsis("…")
+					ui.Text(c, r.path).FontSize(12).TextColor(p.Tertiary).SingleLine().Ellipsis("…").MinWidth(0)
 				})
 				ui.Row(c).Gap(8).Children(func() {
 					quietButton(c, p, lucide.Download(), "Sync sessions", func() { a.runImport(r.key) })

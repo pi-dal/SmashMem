@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/jackc/pgx/v5"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/importers"
 	"github.com/pi-dal/smashmem/internal/llm"
@@ -154,6 +156,8 @@ func (s *Server) routes() {
 	// Threads & Session Importers (M0 + E)
 	s.mux.HandleFunc("GET /api/v1/threads", s.handleListThreads)
 	s.mux.HandleFunc("GET /api/v1/threads/{id}", s.handleGetThread)
+	s.mux.HandleFunc("GET /api/v1/threads/{id}/contrasts", s.handleThreadContrasts)
+	s.mux.HandleFunc("POST /api/v1/m0/search", s.handleSearchM0Paged)
 	s.mux.HandleFunc("POST /api/v1/import", s.handleImport)
 	s.mux.HandleFunc("GET /api/v1/adapters", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"adapters": s.store.ListAdapterInfo(), "watching": s.importers.IsWatching()})
@@ -164,6 +168,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/graph/sessions", s.handleSessionDirectoryGraph)
 	s.mux.HandleFunc("GET /api/v1/graph/react", s.handleReActGraph)
 	s.mux.HandleFunc("POST /api/v1/graph/closure", s.handleClosure)
+	s.mux.HandleFunc("POST /api/v1/graph/closure-sql", s.handleClosureSQL)
+	s.mux.HandleFunc("POST /api/v1/graph/backtrace", s.handleBacktraceSession)
 	s.mux.HandleFunc("GET /api/v1/graph/overlays", func(w http.ResponseWriter, r *http.Request) {
 		ovs, err := s.store.ListOverlays(r.Context())
 		if err != nil {
@@ -531,6 +537,37 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"thread": t, "artifacts": arts, "steps": steps})
 }
 
+func (s *Server) handleThreadContrasts(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	items, err := s.store.ThreadRewoundContrasts(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, store.ErrSessionUnavailable) {
+			writeErr(w, 404, err)
+			return
+		}
+		writeErr(w, 500, err)
+		return
+	}
+	if items == nil {
+		items = []store.RewoundContrastItem{}
+	}
+	writeJSON(w, 200, map[string]any{"thread_id": id, "contrasts": items})
+}
+
+func (s *Server) handleSearchM0Paged(w http.ResponseWriter, r *http.Request) {
+	var req store.M0SearchRequest
+	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, 400, err)
+		return
+	}
+	res, err := s.store.SearchM0Paged(r.Context(), req)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
 func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Source string `json:"source"`
@@ -623,6 +660,61 @@ func (s *Server) handleClosure(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, del)
+}
+
+func (s *Server) handleClosureSQL(w http.ResponseWriter, r *http.Request) {
+	var req store.ClosureSQLRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if strings.TrimSpace(req.SQL) == "" {
+		writeErr(w, 400, errors.New("sql is required"))
+		return
+	}
+	res, err := s.store.QueryClosureSQL(r.Context(), req.SQL)
+	if err != nil {
+		if errors.Is(err, pgstore.ErrUnsafeClosureSQL) {
+			writeErr(w, 400, err)
+			return
+		}
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) handleBacktraceSession(w http.ResponseWriter, r *http.Request) {
+	var req store.BacktraceRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	req.SessionID = strings.TrimSpace(req.SessionID)
+	req.OutputArtifactID = strings.TrimSpace(req.OutputArtifactID)
+	if req.SessionID == "" || req.OutputArtifactID == "" {
+		writeErr(w, 400, errors.New("session_id and output_artifact_id are required"))
+		return
+	}
+	res, err := s.store.BacktraceSession(r.Context(), req)
+	if err != nil {
+		var we *pgstore.WithheldError
+		if errors.As(err, &we) {
+			writeErr(w, 409, we)
+			return
+		}
+		if errors.Is(err, pgstore.ErrDelegationCycle) || errors.Is(err, pgstore.ErrCheckpointIntegrity) {
+			writeErr(w, 409, err)
+			return
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeErr(w, 404, err)
+			return
+		}
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, res)
 }
 
 func (s *Server) handleUpsertOverlay(w http.ResponseWriter, r *http.Request) {

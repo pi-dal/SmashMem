@@ -43,10 +43,13 @@ Commands:
   tui               Launch interactive terminal UI (auto-starts embedded PG16 if daemon offline)
   serve             Run smashmemd (managed PostgreSQL 16 + REST + /openapi.json + /docs + HTTP MCP)
   status            Show daemon health, PostgreSQL version, and 3-layer counts
-  doctor            Verify PostgreSQL, daemon reachability, and pi/codex/claude/agy paths
-  import            Import agent sessions (all|pi|codex|claude|agy)
+  doctor            Verify PostgreSQL, daemon reachability, and pi/codex/claude/agy/atif paths
+  import            Import agent sessions (all|pi|codex|claude|agy|atif)
   memories          Memory operations (list|search|add|show|history|link|withdraw)
   threads           Imported session operations (list|show)
+  m0-search         Pre-LIMIT gated cursor-paged M0 FTS / timeline scan
+  sql               Run read-only closure SQL over v_active_d and v_visible_m0
+  backtrace         Hierarchical cross-compaction / cross-subagent E-layer backtrace
   graph             Three-layer graph (layers|closure|backtrace|blast|drift|overlays|edge-types)
   guard             Run SMASH deterministic write guard (check)
   working-memory    Daily Working Memory briefing (show|refresh|set)
@@ -136,6 +139,12 @@ func main() {
 		runMemories(opts, rest)
 	case "threads", "t":
 		runThreads(opts, rest)
+	case "m0-search":
+		runM0Search(opts, rest)
+	case "sql":
+		runClosureSQL(opts, rest)
+	case "backtrace":
+		runBacktrace(opts, rest)
 	case "graph", "g":
 		runGraph(opts, rest)
 	case "guard":
@@ -204,6 +213,7 @@ func runDoctor(cfg config.Config, opts cliOpts) {
 			"codex":  pathExists(cfg.Sources.CodexDir),
 			"claude": pathExists(cfg.Sources.ClaudeDir),
 			"agy":    pathExists(cfg.Sources.AgyDir),
+			"atif":   pathExists(cfg.Sources.AtifDir),
 		},
 	}
 	if resp, err := callAPI(opts, http.MethodGet, "/status", nil); err == nil {
@@ -313,7 +323,7 @@ func runThreads(opts cliOpts, args []string) {
 	switch args[0] {
 	case "list":
 		fs := flag.NewFlagSet("threads list", flag.ExitOnError)
-		src := fs.String("source", "", "Filter pi|codex|claude|agy")
+		src := fs.String("source", "", "Filter pi|codex|claude|agy|atif")
 		q := fs.String("q", "", "Search query")
 		limit := fs.Int("limit", 30, "Limit")
 		_ = fs.Parse(args[1:])
@@ -327,6 +337,73 @@ func runThreads(opts cliOpts, args []string) {
 	default:
 		fatalf("unknown threads subcommand %q", args[0])
 	}
+}
+
+func runM0Search(opts cliOpts, args []string) {
+	fs := flag.NewFlagSet("m0-search", flag.ExitOnError)
+	verbatim := fs.Bool("verbatim", false, "Return verbatim M0 projection bodies instead of excerpts")
+	limit := fs.Int("limit", 20, "Page size limit")
+	cursor := fs.String("cursor", "", "Opaque pagination cursor")
+	excludeSource := fs.String("exclude-source", "", "Exclude a live self-session source ID")
+	includeMeta := fs.Bool("include-meta", false, "Include control-plane is_meta projections")
+	includeInactive := fs.Bool("include-inactive", false, "Include inactive rewound-branch projections")
+	fromSeq := fs.Int64("from-seq", 0, "Minimum sequence number")
+	toSeq := fs.Int64("to-seq", 0, "Maximum sequence number")
+	excerptBytes := fs.Int("excerpt-bytes", 0, "Excerpt byte cap (default 320)")
+	_ = fs.Parse(args)
+
+	mode := "excerpt"
+	if *verbatim {
+		mode = "verbatim"
+	}
+	req := store.M0SearchRequest{
+		Query:           strings.TrimSpace(strings.Join(fs.Args(), " ")),
+		FromSeq:         *fromSeq,
+		ToSeq:           *toSeq,
+		Limit:           *limit,
+		Cursor:          *cursor,
+		IncludeMeta:     *includeMeta,
+		IncludeInactive: *includeInactive,
+		ExcludeSourceID: *excludeSource,
+		DisclosureMode:  mode,
+		ExcerptBytes:    *excerptBytes,
+	}
+	printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/m0/search", req))
+}
+
+func runClosureSQL(opts cliOpts, args []string) {
+	if len(args) == 0 || strings.TrimSpace(strings.Join(args, " ")) == "" {
+		fatalf(`usage: smashmem sql "<SELECT ...>"`)
+	}
+	query := strings.TrimSpace(strings.Join(args, " "))
+	printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/graph/closure-sql", store.ClosureSQLRequest{SQL: query}))
+}
+
+func runBacktrace(opts cliOpts, args []string) {
+	fs := flag.NewFlagSet("backtrace", flag.ExitOnError)
+	budget := fs.Int("budget", 24576, "Byte budget for hierarchical backtrace")
+	depth := fs.Int("depth", 4, "Maximum subagent delegation depth")
+	entities := fs.String("entities", "", "Comma-separated query entities")
+	_ = fs.Parse(args)
+	pos := fs.Args()
+	if len(pos) < 2 {
+		fatalf("usage: smashmem backtrace <session_id> <output_artifact_id> [--budget 24576] [--depth 4]")
+	}
+	var entList []string
+	if *entities != "" {
+		for _, e := range strings.Split(*entities, ",") {
+			if e = strings.TrimSpace(e); e != "" {
+				entList = append(entList, e)
+			}
+		}
+	}
+	printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/graph/backtrace", store.BacktraceRequest{
+		SessionID:          pos[0],
+		OutputArtifactID:   pos[1],
+		QueryEntities:      entList,
+		ByteBudget:         *budget,
+		MaxDelegationDepth: *depth,
+	}))
 }
 
 func runGraph(opts cliOpts, args []string) {

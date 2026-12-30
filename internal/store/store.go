@@ -59,7 +59,8 @@ func (s *Store) DB() *pgxpool.Pool { return s.db }
 // Scope returns the active memory scope.
 func (s *Store) Scope() string { return s.scope }
 
-// Migrate runs SMASH/pgstore's immutable pm_* schema (idempotently) and SmashMem's sm_* companion schema.
+// Migrate runs SMASH/pgstore's immutable pm_* schema (idempotently, upgrading pre-#46 schemas in place)
+// and SmashMem's sm_* companion schema.
 func (s *Store) Migrate(ctx context.Context) error {
 	var pmExists bool
 	if err := s.db.QueryRow(ctx, `SELECT to_regclass('pm_sources') IS NOT NULL`).Scan(&pmExists); err != nil {
@@ -69,11 +70,53 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := s.pg.Migrate(ctx); err != nil {
 			return fmt.Errorf("migrate pm_* schema: %w", err)
 		}
+	} else {
+		if err := s.upgradePMSchema46(ctx); err != nil {
+			return fmt.Errorf("upgrade pm_* schema to #47: %w", err)
+		}
 	}
 	if _, err := s.db.Exec(ctx, smSchemaSQL); err != nil {
 		return fmt.Errorf("migrate sm_* schema: %w", err)
 	}
 	return s.seedBuiltinExtensions(ctx)
+}
+
+const pmUpgrade46SQL = `
+ALTER TABLE pm_projections ADD COLUMN IF NOT EXISTS is_meta boolean NOT NULL DEFAULT false;
+ALTER TABLE pm_projections ADD COLUMN IF NOT EXISTS branch_state text NOT NULL DEFAULT 'active' CHECK (branch_state IN ('active', 'inactive'));
+ALTER TABLE pm_hg_hyperedges ADD COLUMN IF NOT EXISTS branch_state text NOT NULL DEFAULT 'active' CHECK (branch_state IN ('active', 'inactive'));
+
+CREATE TABLE IF NOT EXISTS pm_hg_delegations (
+    scope             text NOT NULL,
+    parent_session_id text NOT NULL,
+    parent_call_id    text NOT NULL,
+    parent_return_id  text NOT NULL,
+    child_session_id  text NOT NULL,
+    child_terminal_id text NOT NULL,
+    PRIMARY KEY (scope, parent_session_id, parent_call_id, child_session_id),
+    FOREIGN KEY (scope, parent_session_id, parent_call_id) REFERENCES pm_hg_artifacts (scope, session_id, artifact_id),
+    FOREIGN KEY (scope, parent_session_id, parent_return_id) REFERENCES pm_hg_artifacts (scope, session_id, artifact_id),
+    FOREIGN KEY (scope, child_session_id, child_terminal_id) REFERENCES pm_hg_artifacts (scope, session_id, artifact_id)
+);
+CREATE INDEX IF NOT EXISTS pm_hg_delegations_return ON pm_hg_delegations (scope, parent_session_id, parent_return_id);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgname = 'pm_hg_delegations_immutable'
+          AND tgrelid = 'pm_hg_delegations'::regclass
+    ) THEN
+        CREATE TRIGGER pm_hg_delegations_immutable
+            BEFORE UPDATE OR DELETE ON pm_hg_delegations
+            FOR EACH ROW EXECUTE FUNCTION pm_reject_mutation();
+    END IF;
+END $$;
+`
+
+func (s *Store) upgradePMSchema46(ctx context.Context) error {
+	_, err := s.db.Exec(ctx, pmUpgrade46SQL)
+	return err
 }
 
 func (s *Store) seedBuiltinExtensions(ctx context.Context) error {
@@ -125,21 +168,23 @@ func NewID(prefix string) string {
 
 // Stats summarizes database counts across all three SMASH layers and companion tables.
 type Stats struct {
-	Scope             string         `json:"scope"`
-	SourcesM0         int            `json:"sources_m0"`
-	ProjectionsM0     int            `json:"projections_m0"`
-	HGArtifactsE      int            `json:"hg_artifacts_e"`
-	HGHyperedgesE     int            `json:"hg_hyperedges_e"`
-	MemoriesD         int            `json:"memories_d"`
-	ClosureVisibleD   int            `json:"closure_visible_d"`
-	LinksD            int            `json:"links_d"`
-	ExtLinks          int            `json:"ext_links"`
-	Threads           int            `json:"threads"`
-	ThreadsBySource   map[string]int `json:"threads_by_source"`
-	Overlays          int            `json:"overlays"`
-	OverlayNodes      int            `json:"overlay_nodes"`
-	PendingProposals  int            `json:"pending_proposals"`
-	WorkingMemoryDays int            `json:"working_memory_days"`
+	Scope               string         `json:"scope"`
+	SourcesM0           int            `json:"sources_m0"`
+	ProjectionsM0       int            `json:"projections_m0"`
+	ActiveProjectionsM0 int            `json:"active_projections_m0"`
+	HGArtifactsE        int            `json:"hg_artifacts_e"`
+	HGHyperedgesE       int            `json:"hg_hyperedges_e"`
+	DelegationsE        int            `json:"delegations_e"`
+	MemoriesD           int            `json:"memories_d"`
+	ClosureVisibleD     int            `json:"closure_visible_d"`
+	LinksD              int            `json:"links_d"`
+	ExtLinks            int            `json:"ext_links"`
+	Threads             int            `json:"threads"`
+	ThreadsBySource     map[string]int `json:"threads_by_source"`
+	Overlays            int            `json:"overlays"`
+	OverlayNodes        int            `json:"overlay_nodes"`
+	PendingProposals    int            `json:"pending_proposals"`
+	WorkingMemoryDays   int            `json:"working_memory_days"`
 }
 
 // Stats returns live counts across M0, E, D, overlays, threads, and proposals.
@@ -154,8 +199,10 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	}{
 		{`SELECT COUNT(*) FROM pm_sources WHERE scope=$1`, &st.SourcesM0},
 		{`SELECT COUNT(*) FROM pm_projections WHERE scope=$1`, &st.ProjectionsM0},
+		{`SELECT COUNT(*) FROM pm_projections WHERE scope=$1 AND NOT is_meta AND branch_state='active'`, &st.ActiveProjectionsM0},
 		{`SELECT COUNT(*) FROM pm_hg_artifacts WHERE scope=$1`, &st.HGArtifactsE},
 		{`SELECT COUNT(*) FROM pm_hg_hyperedges WHERE scope=$1`, &st.HGHyperedgesE},
+		{`SELECT COUNT(*) FROM pm_hg_delegations WHERE scope=$1`, &st.DelegationsE},
 		{`SELECT COUNT(*) FROM pm_documents d JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision WHERE d.scope=$1 AND e.status='active'`, &st.MemoriesD},
 		{`SELECT COUNT(*) FROM pm_links l JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision WHERE l.scope=$1`, &st.LinksD},
 		{`SELECT COUNT(*) FROM sm_ext_links WHERE scope=$1`, &st.ExtLinks},

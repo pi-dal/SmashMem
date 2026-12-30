@@ -289,11 +289,12 @@ func (s *Store) AddExtLink(ctx context.Context, l ExtLink) (ExtLink, error) {
 	return l, err
 }
 
-// Built-in Graph Analyzers: backtrace, blast_radius, drift_audit
+// Built-in Graph Analyzers: backtrace, blast_radius, drift_audit, rewound_contrasts
 func (s *Store) registerBuiltinAnalyzers() {
 	s.RegisterAnalyzer(backtraceAnalyzer{})
 	s.RegisterAnalyzer(blastRadiusAnalyzer{})
 	s.RegisterAnalyzer(driftAuditAnalyzer{})
+	s.RegisterAnalyzer(rewoundContrastsAnalyzer{})
 }
 
 type backtraceAnalyzer struct{}
@@ -329,6 +330,7 @@ func (backtraceAnalyzer) Run(ctx context.Context, s *Store, req AnalysisRequest)
 	}
 
 	var hgRes []pgstore.BacktraceResult
+	var hierRes []pgstore.HierarchicalBacktraceResult
 	projSet := map[string]bool{}
 	selected := map[string]map[string]bool{}
 	// A single entry may cite several outputs of the same long conversation.
@@ -336,12 +338,61 @@ func (backtraceAnalyzer) Run(ctx context.Context, s *Store, req AnalysisRequest)
 	// ranking. Bound that work separately from the 64 KiB delivery budget.
 	traceLimits := pgstore.DefaultGateLimits()
 	traceLimits.MaxCandidates = 4096
+	delegationBudget := 64 * 1024
+	if req.Depth < 0 {
+		return AnalysisResult{}, errors.New("depth must be non-negative")
+	}
+	maxDelDepth := req.Depth
+	if maxDelDepth == 0 {
+		maxDelDepth = defaultMaxDelegationDepth
+	}
 	for _, ca := range closureAnchors {
-		traces, err := s.pg.BacktraceFromEntry(ctx, s.scope, ca, 64*1024, traceLimits)
+		traces, err := s.pg.BacktraceFromEntry(ctx, s.scope, ca, delegationBudget, traceLimits)
 		if err != nil {
 			return AnalysisResult{}, err
 		}
 		hgRes = append(hgRes, traces...)
+
+		// Resolve the exact manifest projections for ca (matching pgstore.BacktraceFromEntry)
+		// so hierarchical delegation traversal never crosses into an unrelated session that
+		// happens to reuse the same artifact_id or edge_id.
+		var hasEntryManifest bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pm_entry_manifest WHERE scope=$1 AND doc_id=$2 AND revision=$3)`,
+			s.scope, ca.Doc, ca.Revision).Scan(&hasEntryManifest); err != nil {
+			return AnalysisResult{}, err
+		}
+		var projSQL string
+		var projArgs []any
+		if hasEntryManifest {
+			projSQL = `SELECT projection_id FROM pm_entry_manifest WHERE scope=$1 AND doc_id=$2 AND revision=$3 AND eid=$4 ORDER BY projection_id`
+			projArgs = []any{s.scope, ca.Doc, ca.Revision, ca.EID}
+		} else {
+			projSQL = `SELECT projection_id FROM pm_manifest WHERE scope=$1 AND doc_id=$2 AND revision=$3 ORDER BY projection_id`
+			projArgs = []any{s.scope, ca.Doc, ca.Revision}
+		}
+		pRows, err := s.db.Query(ctx, projSQL, projArgs...)
+		if err != nil {
+			return AnalysisResult{}, err
+		}
+		var caProjIDs []string
+		for pRows.Next() {
+			var pid string
+			if err := pRows.Scan(&pid); err != nil {
+				pRows.Close()
+				return AnalysisResult{}, err
+			}
+			caProjIDs = append(caProjIDs, pid)
+		}
+		pRows.Close()
+		if err := pRows.Err(); err != nil {
+			return AnalysisResult{}, err
+		}
+
+		type outputKey struct {
+			sessionID  string
+			artifactID string
+		}
+		seenOutput := map[outputKey]bool{}
 		for _, r := range traces {
 			for _, a := range r.Selected {
 				if a.ProjectionID == "" {
@@ -352,6 +403,78 @@ func (backtraceAnalyzer) Run(ctx context.Context, s *Store, req AnalysisRequest)
 					selected[a.ProjectionID] = map[string]bool{}
 				}
 				selected[a.ProjectionID][a.ID] = true
+			}
+			if r.OutputArtifactID == "" || len(caProjIDs) == 0 {
+				continue
+			}
+			// Match strictly on ca's manifest projections AND active producing edge_id
+			// (direct pm_hg_out or paired pm_hg_fn_edges return).
+			srows, err := s.db.Query(ctx, `
+				SELECT DISTINCT a.session_id
+				FROM pm_hg_artifacts a
+				WHERE a.scope = $1
+				  AND a.artifact_id = $2
+				  AND a.projection_id = ANY($3)
+				  AND (
+				      EXISTS (
+				          SELECT 1 FROM pm_hg_out o
+				          JOIN pm_hg_hyperedges h ON h.scope = o.scope AND h.session_id = o.session_id AND h.edge_id = o.edge_id
+				          WHERE o.scope = a.scope AND o.session_id = a.session_id AND o.artifact_id = a.artifact_id
+				            AND h.branch_state = 'active'
+				            AND ($4 = '' OR o.edge_id = $4)
+				      )
+				      OR EXISTS (
+				          SELECT 1 FROM pm_hg_fn_edges f
+				          JOIN pm_hg_out o ON o.scope = f.scope AND o.session_id = f.session_id AND o.artifact_id = f.call_id
+				          JOIN pm_hg_hyperedges h ON h.scope = o.scope AND h.session_id = o.session_id AND h.edge_id = o.edge_id
+				          WHERE f.scope = a.scope AND f.session_id = a.session_id AND f.return_id = a.artifact_id
+				            AND h.branch_state = 'active'
+				            AND ($4 = '' OR o.edge_id = $4)
+				      )
+				  )
+				ORDER BY a.session_id`, s.scope, r.OutputArtifactID, caProjIDs, r.ProducingEdgeID)
+			if err != nil {
+				return AnalysisResult{}, err
+			}
+			var sessions []string
+			for srows.Next() {
+				var sid string
+				if err := srows.Scan(&sid); err != nil {
+					srows.Close()
+					return AnalysisResult{}, err
+				}
+				sessions = append(sessions, sid)
+			}
+			srows.Close()
+			if err := srows.Err(); err != nil {
+				return AnalysisResult{}, err
+			}
+			for _, sid := range sessions {
+				ok := outputKey{sessionID: sid, artifactID: r.OutputArtifactID}
+				if seenOutput[ok] {
+					continue
+				}
+				seenOutput[ok] = true
+				hr, err := s.pg.BacktraceHierarchical(ctx, s.scope, sid, r.OutputArtifactID, nil, delegationBudget, maxDelDepth)
+				if err != nil {
+					var we *pgstore.WithheldError
+					if errors.As(err, &we) {
+						return AnalysisResult{}, ErrMemoryWithdrawn
+					}
+					return AnalysisResult{}, err
+				}
+				if len(hr.Children) > 0 {
+					hierRes = append(hierRes, hr)
+					for _, sa := range hr.Selected {
+						if sa.Artifact.ProjectionID != "" {
+							projSet[sa.Artifact.ProjectionID] = true
+							if selected[sa.Artifact.ProjectionID] == nil {
+								selected[sa.Artifact.ProjectionID] = map[string]bool{}
+							}
+							selected[sa.Artifact.ProjectionID][sa.Artifact.ID] = true
+						}
+					}
+				}
 			}
 		}
 	}
@@ -405,11 +528,12 @@ func (backtraceAnalyzer) Run(ctx context.Context, s *Store, req AnalysisRequest)
 		Summary:        fmt.Sprintf("Backtraced %s across %d closure nodes, %d E-layer artifacts, %d M0 projections", anchor.String(), len(delivery.Closure.Nodes), artCount, len(projSet)),
 		HighlightNodes: nodes,
 		Details: map[string]any{
-			"anchor":            anchor,
-			"closure_nodes":     len(delivery.Closure.Nodes),
-			"withheld_seeds":    delivery.Withheld,
-			"hypergraph_traces": hgRes,
-			"projection_count":  len(projSet),
+			"anchor":              anchor,
+			"closure_nodes":       len(delivery.Closure.Nodes),
+			"withheld_seeds":      delivery.Withheld,
+			"hypergraph_traces":   hgRes,
+			"hierarchical_traces": hierRes,
+			"projection_count":    len(projSet),
 		},
 	}, nil
 }
@@ -531,6 +655,56 @@ func (driftAuditAnalyzer) Run(ctx context.Context, s *Store, _ AnalysisRequest) 
 		Details: map[string]any{
 			"audited":  total,
 			"withheld": findings,
+		},
+	}, nil
+}
+
+type rewoundContrastsAnalyzer struct{}
+
+func (rewoundContrastsAnalyzer) Name() string { return "rewound_contrasts" }
+func (rewoundContrastsAnalyzer) Description() string {
+	return "Extract $0 contrastive Vis(m) diffs at abandoned/rewound session fork points"
+}
+func (rewoundContrastsAnalyzer) Run(ctx context.Context, s *Store, req AnalysisRequest) (AnalysisResult, error) {
+	if strings.TrimSpace(req.NodeID) == "" {
+		return AnalysisResult{}, errors.New("node_id (thread_id or session_id) is required for rewound_contrasts")
+	}
+	target := strings.TrimPrefix(strings.TrimPrefix(req.NodeID, "M0:"), "E:")
+	if idx := strings.IndexByte(target, '/'); idx > 0 {
+		target = target[:idx]
+	}
+	items, err := s.ThreadRewoundContrasts(ctx, target)
+	if err != nil {
+		return AnalysisResult{}, err
+	}
+	sessID := target
+	var resolved string
+	if s.db.QueryRow(ctx, `SELECT session_id FROM sm_threads WHERE scope=$1 AND (thread_id=$2 OR source_id=$2) LIMIT 1`, s.scope, target).Scan(&resolved) == nil && resolved != "" {
+		sessID = resolved
+	}
+	highlight := map[string]bool{}
+	for _, it := range items {
+		for _, id := range it.AddedVisIDs {
+			highlight[ExecutionNodeID(sessID, id)] = true
+		}
+		for _, id := range it.RemovedVisIDs {
+			highlight[ExecutionNodeID(sessID, id)] = true
+		}
+		for _, id := range it.ActiveOutIDs {
+			highlight[ExecutionNodeID(sessID, id)] = true
+		}
+		for _, id := range it.InactiveOutIDs {
+			highlight[ExecutionNodeID(sessID, id)] = true
+		}
+	}
+	return AnalysisResult{
+		Analyzer:       "rewound_contrasts",
+		Summary:        fmt.Sprintf("Extracted %d rewound branch contrast(s) for %s", len(items), sessID),
+		HighlightNodes: sortedKeys(highlight),
+		Details: map[string]any{
+			"target":     target,
+			"session_id": sessID,
+			"contrasts":  items,
 		},
 	}, nil
 }

@@ -31,6 +31,9 @@ type ReActNode struct {
 	VisIDs          []string `json:"vis_ids,omitempty"`
 	OutIDs          []string `json:"out_ids,omitempty"`
 	CoveredCount    int      `json:"covered_count,omitempty"`
+	BranchState     string   `json:"branch_state,omitempty"`
+	IsMeta          bool     `json:"is_meta,omitempty"`
+	ChildSessionID  string   `json:"child_session_id,omitempty"`
 	Retained        bool     `json:"retained"`
 	RetentionReason string   `json:"retention_reason,omitempty"`
 	DiaryDocs       []string `json:"diary_docs,omitempty"`
@@ -60,6 +63,8 @@ type ReActStats struct {
 	FnEdges     int `json:"fn_edges"`
 	Checkpoints int `json:"checkpoints"`
 	DiaryPinned int `json:"diary_pinned"`
+	Inactive    int `json:"inactive,omitempty"`
+	Delegations int `json:"delegations,omitempty"`
 }
 
 // ReActGraph is a fail-closed, windowed SMASH Session Graph (ReAct execution
@@ -244,14 +249,16 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 
 	// 1. Load windowed artifacts ordered chronologically with M0 projection anchors.
 	type rawArt struct {
-		id, kind, body, projID, projBody, digest string
-		step, bStart, bEnd                       int
+		id, kind, body, projID, projBody, digest, branchState string
+		step, bStart, bEnd                                    int
+		isMeta                                                bool
 	}
 	artRows, err := s.db.Query(ctx, `
 		SELECT a.artifact_id, a.kind, a.step_idx, a.body,
 		       COALESCE(a.projection_id, ''), COALESCE(p.body, ''),
 		       COALESCE(p.byte_start, 0), COALESCE(p.byte_end, 0),
-		       COALESCE(encode(p.digest, 'hex'), '')
+		       COALESCE(encode(p.digest, 'hex'), ''),
+		       COALESCE(p.is_meta, false), COALESCE(p.branch_state, 'active')
 		FROM pm_hg_artifacts a
 		LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
 		WHERE a.scope=$1 AND a.session_id=$2
@@ -267,7 +274,7 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 	projIDs := make([]string, 0, limit)
 	for artRows.Next() {
 		var ra rawArt
-		if err := artRows.Scan(&ra.id, &ra.kind, &ra.step, &ra.body, &ra.projID, &ra.projBody, &ra.bStart, &ra.bEnd, &ra.digest); err != nil {
+		if err := artRows.Scan(&ra.id, &ra.kind, &ra.step, &ra.body, &ra.projID, &ra.projBody, &ra.bStart, &ra.bEnd, &ra.digest, &ra.isMeta, &ra.branchState); err != nil {
 			artRows.Close()
 			return out, err
 		}
@@ -311,13 +318,14 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 
 	// 2. Load real hyperedges whose outputs fall in this window.
 	type rawHyperedge struct {
-		edgeID string
-		step   int
-		vis    []string
-		outs   []string
+		edgeID      string
+		step        int
+		branchState string
+		vis         []string
+		outs        []string
 	}
 	heRows, err := s.db.Query(ctx, `
-		SELECT DISTINCT h.edge_id, h.step_idx
+		SELECT DISTINCT h.edge_id, h.step_idx, h.branch_state
 		FROM pm_hg_hyperedges h
 		JOIN pm_hg_out o ON o.scope=h.scope AND o.session_id=h.session_id AND o.edge_id=h.edge_id
 		WHERE h.scope=$1 AND h.session_id=$2 AND o.artifact_id = ANY($3)
@@ -329,19 +337,20 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 	heIndex := map[string]int{}
 	heIDs := []string{}
 	for heRows.Next() {
-		var eid string
+		var eid, bstate string
 		var step int
-		if err := heRows.Scan(&eid, &step); err != nil {
+		if err := heRows.Scan(&eid, &step, &bstate); err != nil {
 			heRows.Close()
 			return out, err
 		}
 		heIndex[eid] = len(hyperedges)
 		heIDs = append(heIDs, eid)
-		hyperedges = append(hyperedges, rawHyperedge{edgeID: eid, step: step})
+		hyperedges = append(hyperedges, rawHyperedge{edgeID: eid, step: step, branchState: bstate})
 	}
 	heRows.Close()
 
 	isOutputArt := map[string]bool{}
+	artBranchState := map[string]string{}
 	if len(heIDs) > 0 {
 		oRows, err := s.db.Query(ctx, `
 			SELECT edge_id, artifact_id FROM pm_hg_out
@@ -354,6 +363,7 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 					if idx, ok := heIndex[eid]; ok {
 						hyperedges[idx].outs = append(hyperedges[idx].outs, aid)
 						isOutputArt[aid] = true
+						artBranchState[aid] = hyperedges[idx].branchState
 					}
 				}
 			}
@@ -405,11 +415,13 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 	}
 	var checkpoints []rawCP
 	cpRows, err := s.db.Query(ctx, `
-		SELECT checkpoint_id, step_idx, summary_artifact_id, last_message_ref, frontier_refs, COALESCE(encode(digest, 'hex'), '')
-		FROM pm_hg_checkpoints
-		WHERE scope=$1 AND session_id=$2
-		  AND (summary_artifact_id = ANY($3) OR last_message_ref = ANY($3))
-		ORDER BY step_idx ASC, checkpoint_id ASC`, s.scope, sessID, artIDs)
+		SELECT cp.checkpoint_id, COALESCE(sa.step_idx, 0), cp.summary_artifact_id, cp.last_message_ref,
+		       cp.frontier_refs, COALESCE(encode(cp.summary_sha256, 'hex'), '')
+		FROM pm_hg_checkpoints cp
+		LEFT JOIN pm_hg_artifacts sa ON sa.scope=cp.scope AND sa.session_id=cp.session_id AND sa.artifact_id=cp.summary_artifact_id
+		WHERE cp.scope=$1 AND cp.session_id=$2
+		  AND (cp.summary_artifact_id = ANY($3) OR cp.last_message_ref = ANY($3))
+		ORDER BY COALESCE(sa.step_idx, 0) ASC, cp.checkpoint_id ASC`, s.scope, sessID, artIDs)
 	if err == nil {
 		for cpRows.Next() {
 			var cp rawCP
@@ -420,10 +432,54 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		cpRows.Close()
 	}
 
+	// 4b. Load subagent delegations originating from this session within the window.
+	type rawDel struct {
+		parentCallID   string
+		parentReturnID string
+		childSessionID string
+		childTermID    string
+	}
+	var delegations []rawDel
+	childByCall := map[string]string{}
+	childByReturn := map[string]string{}
+	delRows, err := s.db.Query(ctx, `
+		SELECT parent_call_id, parent_return_id, child_session_id, child_terminal_id
+		FROM pm_hg_delegations
+		WHERE scope=$1 AND parent_session_id=$2
+		  AND (parent_call_id = ANY($3) OR parent_return_id = ANY($3))
+		ORDER BY parent_call_id ASC, child_session_id ASC`, s.scope, sessID, artIDs)
+	if err == nil {
+		for delRows.Next() {
+			var d rawDel
+			if delRows.Scan(&d.parentCallID, &d.parentReturnID, &d.childSessionID, &d.childTermID) == nil {
+				delegations = append(delegations, d)
+				childByCall[d.parentCallID] = d.childSessionID
+				childByReturn[d.parentReturnID] = d.childSessionID
+			}
+		}
+		delRows.Close()
+	}
+
 	// Classify each artifact for the Memory Graph filter (Session Graph -> Memory Graph).
 	retainedArt := map[string]bool{}
 	retainReason := map[string]string{}
+	effectiveBranch := func(ra rawArt) string {
+		if ra.branchState == "inactive" || artBranchState[ra.id] == "inactive" {
+			return "inactive"
+		}
+		return "active"
+	}
 	for _, ra := range arts {
+		if ra.isMeta {
+			retainedArt[ra.id] = false
+			retainReason[ra.id] = "control_plane_meta"
+			continue
+		}
+		if effectiveBranch(ra) == "inactive" {
+			retainedArt[ra.id] = false
+			retainReason[ra.id] = "rewound_branch"
+			continue
+		}
 		docs := diaryByProj[ra.projID]
 		if len(docs) > 0 {
 			retainedArt[ra.id] = true
@@ -431,7 +487,7 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 			continue
 		}
 		switch ra.kind {
-		case "summary":
+		case "summary", "checkpoint":
 			retainedArt[ra.id] = true
 			retainReason[ra.id] = "checkpoint"
 		case "tool_call":
@@ -450,8 +506,10 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 				retainedArt[ra.id] = true
 				retainReason[ra.id] = "error_evidence"
 				if callID != "" {
-					retainedArt[callID] = true
-					retainReason[callID] = "error_evidence"
+					if ca := artByID[callID]; !ca.isMeta && effectiveBranch(ca) == "active" {
+						retainedArt[callID] = true
+						retainReason[callID] = "error_evidence"
+					}
 				}
 			} else if callID != "" && !isReadOnlyToolCall(extractToolNameFromBody(artByID[callID].body), artByID[callID].body) {
 				retainedArt[ra.id] = true
@@ -471,12 +529,15 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 			}
 		}
 	}
-	// Keep paired tool_call / tool_return consistent if either side was retained.
+	// Keep paired tool_call / tool_return consistent if either side was retained,
+	// unless the peer is control-plane meta or on an inactive rewound branch.
 	for _, fp := range fnEdges {
-		if retainedArt[fp.callID] && !retainedArt[fp.retID] {
+		ca := artByID[fp.callID]
+		ra := artByID[fp.retID]
+		if retainedArt[fp.callID] && !retainedArt[fp.retID] && !ra.isMeta && effectiveBranch(ra) == "active" {
 			retainedArt[fp.retID] = true
 			retainReason[fp.retID] = retainReason[fp.callID]
-		} else if retainedArt[fp.retID] && !retainedArt[fp.callID] {
+		} else if retainedArt[fp.retID] && !retainedArt[fp.callID] && !ca.isMeta && effectiveBranch(ca) == "active" {
 			retainedArt[fp.callID] = true
 			retainReason[fp.callID] = retainReason[fp.retID]
 		}
@@ -497,7 +558,7 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		case "tool_return":
 			kind = "turn_result"
 			title = "Turn Result"
-		case "summary":
+		case "summary", "checkpoint":
 			kind = "checkpoint"
 			title = "Summary"
 		default:
@@ -518,6 +579,11 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		} else {
 			out.Stats.Pruned++
 		}
+		bState := effectiveBranch(ra)
+		childSess := childByCall[ra.id]
+		if childSess == "" {
+			childSess = childByReturn[ra.id]
+		}
 		nid := "A:" + ra.id
 		nodeSet[nid] = true
 		out.Nodes = append(out.Nodes, ReActNode{
@@ -533,6 +599,9 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 			ByteStart:       ra.bStart,
 			ByteEnd:         ra.bEnd,
 			Digest:          ra.digest,
+			BranchState:     bState,
+			IsMeta:          ra.isMeta,
+			ChildSessionID:  childSess,
 			Retained:        retainedArt[ra.id],
 			RetentionReason: retainReason[ra.id],
 			DiaryDocs:       docs,
@@ -567,6 +636,34 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		addEdge("A:"+fp.callID, "A:"+fp.retID, "function", "Function", false)
 	}
 	out.Stats.FnEdges = len(fnEdges)
+
+	// Build subagent delegation edges within/from this session.
+	for _, d := range delegations {
+		delNodeID := "DEL:" + d.childSessionID
+		if !nodeSet[delNodeID] {
+			nodeSet[delNodeID] = true
+			step := 0
+			if ca, ok := artByID[d.parentCallID]; ok {
+				step = ca.step
+			} else if ra, ok := artByID[d.parentReturnID]; ok {
+				step = ra.step
+			}
+			out.Nodes = append(out.Nodes, ReActNode{
+				ID:              delNodeID,
+				ArtifactID:      d.childTermID,
+				Kind:            "checkpoint",
+				Step:            step,
+				Title:           "Subagent",
+				Subtitle:        d.childSessionID,
+				ChildSessionID:  d.childSessionID,
+				Retained:        true,
+				RetentionReason: "delegation",
+			})
+		}
+		addEdge("A:"+d.parentCallID, delNodeID, "delegation", "Subagent", true)
+		addEdge(delNodeID, "A:"+d.parentReturnID, "delegation", "Return", true)
+	}
+	out.Stats.Delegations = len(delegations)
 
 	// Build Checkpoint nodes & history anchors.
 	cpBySummary := map[string]string{}
@@ -610,21 +707,32 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		nodeSet[hid] = true
 		llmNum := idx + 1
 		heRetained := false
-		for _, oid := range he.outs {
-			if retainedArt[oid] {
-				heRetained = true
-				break
+		if he.branchState == "inactive" {
+			out.Stats.Inactive++
+		} else {
+			for _, oid := range he.outs {
+				if retainedArt[oid] {
+					heRetained = true
+					break
+				}
 			}
 		}
 		out.Nodes = append(out.Nodes, ReActNode{
-			ID:       hid,
-			Kind:     "hyperedge",
-			Step:     he.step,
-			Title:    fmt.Sprintf("LLM %d", llmNum),
-			Subtitle: fmt.Sprintf("Vis(%d) → Out(%d)", len(he.vis), len(he.outs)),
-			VisIDs:   he.vis,
-			OutIDs:   he.outs,
-			Retained: heRetained,
+			ID:          hid,
+			Kind:        "hyperedge",
+			Step:        he.step,
+			Title:       fmt.Sprintf("LLM %d", llmNum),
+			Subtitle:    fmt.Sprintf("Vis(%d) → Out(%d)", len(he.vis), len(he.outs)),
+			VisIDs:      he.vis,
+			OutIDs:      he.outs,
+			BranchState: he.branchState,
+			Retained:    heRetained,
+			RetentionReason: func() string {
+				if he.branchState == "inactive" {
+					return "rewound_branch"
+				}
+				return ""
+			}(),
 		})
 
 		visInWindow := make([]string, 0, len(he.vis))

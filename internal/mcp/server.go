@@ -203,19 +203,28 @@ func (s *Server) toolSchemas() []map[string]any {
 		t("memory_compact_supplements", "Compact an oversized active supplements tree into an O(1) frontier entry preserving union M0 provenance.", map[string]any{
 			"target_doc": str("Root memory doc ID"), "compacted_doc": str("Optional target compacted doc ID"), "max_supplements": num("Threshold above which compaction triggers"), "max_total_bytes": num("Optional byte threshold"),
 		}, "target_doc"),
-		t("memory_inline_context", "Select Step-0 inline memories atomically with SelectInlineEntries, changepoint re-verification, and conjunctive coverage receipts.", map[string]any{
-			"query": str("Optional task/question query"), "byte_budget": num("Inline byte budget (default 16384)"), "independent_only": bl("Restrict to single-node independent closures"),
+		t("memory_inline_context", "Select Step-0 inline memories atomically with SelectInlineEntries, optional Delta-Spine compact frontier (<= 3.2 KiB), changepoint re-verification, and conjunctive coverage receipts.", map[string]any{
+			"query": str("Optional task/question query"), "byte_budget": num("Inline byte budget (default 16384; 3200 when delta_spine=true)"), "independent_only": bl("Restrict to single-node independent closures"), "delta_spine": bl("Use <= 3.2 KiB Delta-Spine compact Step-0 frontier"),
 		}),
 		t("memory_feedback", "Record validated recall FeedbackEvent delivery/citation/retention outcomes.", map[string]any{
 			"outcome": str("completed|failed|cancelled"), "delivered_docs": arr("Delivered memory doc IDs"), "cited_docs": arr("Cited memory doc IDs"), "retained_docs": arr("Retained memory doc IDs"), "trace_id": str("Optional recall-* trace ID"),
 		}, "outcome", "delivered_docs"),
 		t("memory_withdraw", "Withdraw a Layer-D memory append-only (preserving full audit history).", map[string]any{"doc": str("Memory doc ID")}, "doc"),
-		t("thread_list", "List imported agent sessions (pi, codex, claude, agy) stored in M0 + E.", map[string]any{
-			"source_kind": str("pi|codex|claude|agy"), "query": str("Keyword filter"), "limit": num("Max threads"),
+		t("thread_list", "List imported agent sessions (pi, codex, claude, agy, atif) stored in M0 + E.", map[string]any{
+			"source_kind": str("pi|codex|claude|agy|atif"), "query": str("Keyword filter"), "limit": num("Max threads"),
 		}),
 		t("thread_show", "Fetch thread metadata and ordered Layer-E execution hypergraph artifacts.", map[string]any{"thread_id": str("Thread ID")}, "thread_id"),
-		t("import_sessions", "Run incremental session import across pi, codex, claude, agy.", map[string]any{
-			"source": str("all|pi|codex|claude|agy"), "limit": num("Max sessions per source"),
+		t("thread_rewound_contrasts", "Extract $0 deterministic Vis(m) contrasts from rewound/abandoned session branches.", map[string]any{
+			"thread_id": str("Thread ID or session ID"),
+		}, "thread_id"),
+		t("m0_search_paged", "Pre-LIMIT gated cursor-paged M0 FTS or timeline scan with excerpt vs verbatim disclosure receipt.", map[string]any{
+			"query": str("Optional FTS query; omit for timeline scan"), "from_seq": num("Minimum M0 sequence number"), "to_seq": num("Maximum M0 sequence number"),
+			"limit": num("Page size limit"), "cursor": str("Opaque HMAC page cursor from previous receipt"),
+			"include_meta": bl("Include control-plane is_meta projections"), "include_inactive": bl("Include inactive rewound-branch projections"),
+			"exclude_source_id": str("Exclude a live self-session source ID"), "disclosure_mode": str("excerpt|verbatim"), "excerpt_bytes": num("Excerpt byte cap (default 320)"),
+		}),
+		t("import_sessions", "Run incremental session import across pi, codex, claude, agy, atif.", map[string]any{
+			"source": str("all|pi|codex|claude|agy|atif"), "limit": num("Max sessions per source"),
 		}),
 		t("read_working_memory", "Read today's (or specified day's) Working Memory briefing.", map[string]any{"day_key": str("YYYY-MM-DD")}),
 		t("update_working_memory", "Write or refresh Working Memory briefing.", map[string]any{"day_key": str("YYYY-MM-DD"), "content": str("Markdown content; omit with refresh=true to synthesize"), "refresh": bl("Synthesize via Hybrid LLM / deterministic brief")}),
@@ -225,8 +234,15 @@ func (s *Server) toolSchemas() []map[string]any {
 		t("graph_closure", "Compute SMASH all-or-nothing dependency closure Cl_T(S) and fail-closed withheld reasons.", map[string]any{
 			"docs": arr("Seed memory doc IDs or anchors"),
 		}, "docs"),
-		t("graph_analyze", "Run a registered Three-Layer Graph analyzer (backtrace, blast_radius, drift_audit).", map[string]any{
-			"analyzer": str("backtrace|blast_radius|drift_audit"), "node_id": str("Prefixed node ID e.g. D:mem-1 or M0:src-1"),
+		t("query_closure_sql", "Run read-only least-privilege SQL over v_active_d and v_visible_m0 (REPEATABLE READ READ ONLY).", map[string]any{
+			"sql": str("Single read-only SELECT query over v_active_d and v_visible_m0"),
+		}, "sql"),
+		t("backtrace_hierarchical", "Cross-compaction and cross-subagent fail-closed E-layer backtrace.", map[string]any{
+			"session_id": str("Root session ID"), "output_artifact_id": str("Target output artifact ID"),
+			"query_entities": arr("Optional entity filter"), "byte_budget": num("Byte budget (default 24576)"), "max_delegation_depth": num("Maximum subagent delegation depth (default 4)"),
+		}, "session_id", "output_artifact_id"),
+		t("graph_analyze", "Run a registered Three-Layer Graph analyzer (backtrace, blast_radius, drift_audit, rewound_contrasts).", map[string]any{
+			"analyzer": str("backtrace|blast_radius|drift_audit|rewound_contrasts"), "node_id": str("Prefixed node ID e.g. D:mem-1 or M0:src-1"),
 		}, "analyzer"),
 		t("graph_overlay_upsert", "Register or add a node to an extensible Graph Overlay without mutating immutable M0/E/D tables.", map[string]any{
 			"overlay_id": str("Overlay namespace"), "node_id": str("Node ID"), "label": str("Display label"), "anchor_layer": str("D|E|M0"), "anchor_id": str("Anchored core ID"),
@@ -331,6 +347,29 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 		}
 		t, arts, err := s.store.GetThread(ctx, a.ThreadID)
 		return map[string]any{"thread": t, "artifacts": arts}, err
+	case "thread_rewound_contrasts":
+		var a struct {
+			ThreadID string `json:"thread_id"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, err
+		}
+		items, err := s.store.ThreadRewoundContrasts(ctx, a.ThreadID)
+		if err != nil {
+			return nil, err
+		}
+		if items == nil {
+			items = []store.RewoundContrastItem{}
+		}
+		return map[string]any{"thread_id": a.ThreadID, "contrasts": items}, nil
+	case "m0_search_paged":
+		var req store.M0SearchRequest
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+		}
+		return s.store.SearchM0Paged(ctx, req)
 	case "import_sessions":
 		var a struct {
 			Source string `json:"source"`
@@ -395,6 +434,18 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 			return nil, err
 		}
 		return s.store.ReadDelivery(ctx, a.Docs)
+	case "query_closure_sql":
+		var req store.ClosureSQLRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.store.QueryClosureSQL(ctx, req.SQL)
+	case "backtrace_hierarchical":
+		var req store.BacktraceRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.store.BacktraceSession(ctx, req)
 	case "graph_analyze":
 		var a struct {
 			Analyzer string `json:"analyzer"`

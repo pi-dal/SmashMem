@@ -32,6 +32,7 @@ type InlineContextRequest struct {
 	MinDeliveriesForDemotion int    `json:"min_deliveries_for_demotion,omitempty"`
 	MinFailedForDemotion     int    `json:"min_failed_for_demotion,omitempty"`
 	IndependentOnly          bool   `json:"independent_only,omitempty"`
+	DeltaSpine               bool   `json:"delta_spine,omitempty"`
 }
 
 type InlineContextResult struct {
@@ -257,6 +258,7 @@ func (s *Store) SelectInlineContext(ctx context.Context, req InlineContextReques
 		}
 	}
 	supersededDocs := map[string]bool{}
+	conflictDocs := map[string]bool{}
 	var changepointModifierDocs []string
 	if err := s.forEachDiaryLink(ctx, func(src, kind string, dst pgstore.Anchor) {
 		if _, srcActive := visibleMemByDoc[src]; !srcActive {
@@ -265,9 +267,11 @@ func (s *Store) SelectInlineContext(ctx context.Context, req InlineContextReques
 		switch kind {
 		case pgstore.Supersedes:
 			supersededDocs[dst.Doc] = true
+			conflictDocs[src] = true
 			changepointModifierDocs = append(changepointModifierDocs, src)
 		case pgstore.Corrects:
 			supersededDocs[dst.Doc] = true
+			conflictDocs[src] = true
 			changepointModifierDocs = append(changepointModifierDocs, src)
 		}
 	}); err != nil {
@@ -321,57 +325,11 @@ func (s *Store) SelectInlineContext(ctx context.Context, req InlineContextReques
 		})
 	}
 
-	events, err := s.loadFeedbackEvents(ctx, 200)
-	if err != nil {
-		return InlineContextResult{}, err
-	}
-
-	receipt, err := knowledge.SelectInlineEntries(candidates, events, knowledge.InlineBudgetPolicy{
-		ByteBudget:               req.ByteBudget,
-		MinDeliveriesForDemotion: req.MinDeliveriesForDemotion,
-		MinFailedForDemotion:     req.MinFailedForDemotion,
-	})
-	if err != nil {
-		return InlineContextResult{}, err
-	}
-
-	res := InlineContextResult{
-		AdmittedMemories:    make([]Memory, 0, len(receipt.Admitted)),
-		DemotedLowYieldDocs: make([]string, 0, len(receipt.DemotedLowYield)),
-		SkippedInactiveDocs: make([]string, 0, len(receipt.SkippedInactive)),
-		DeferredBudgetDocs:  make([]string, 0, len(receipt.DeferredBudget)),
-		PreChangepointDocs:  []string{},
-		UsedBytes:           receipt.UsedBytes,
-		BudgetBytes:         receipt.BudgetBytes,
-		InlineReceipt:       receipt,
-	}
-	for _, c := range receipt.Admitted {
-		if m, ok := eidToMem[c.Entry.ID]; ok {
-			res.AdmittedMemories = append(res.AdmittedMemories, m)
-		}
-	}
-	for _, eid := range receipt.DemotedLowYield {
-		if m, ok := eidToMem[eid]; ok {
-			res.DemotedLowYieldDocs = append(res.DemotedLowYieldDocs, m.Doc)
-		}
-	}
-	for _, eid := range receipt.SkippedInactive {
-		if m, ok := eidToMem[eid]; ok {
-			res.SkippedInactiveDocs = append(res.SkippedInactiveDocs, m.Doc)
-		}
-	}
-	for _, eid := range receipt.DeferredBudget {
-		if m, ok := eidToMem[eid]; ok {
-			res.DeferredBudgetDocs = append(res.DeferredBudgetDocs, m.Doc)
-		}
-	}
-
 	// Chronological visible sessions 1..N for authentic episode indexing & coverage receipts.
 	sourceToEp, threadToEp, totalSessions, err := s.loadChronologicalEpisodes(ctx)
 	if err != nil {
 		return InlineContextResult{}, err
 	}
-	res.CurrentEpisode = totalSessions
 
 	episodesOfMemory := func(m Memory) []int {
 		epSet := map[int]bool{}
@@ -404,25 +362,105 @@ func (s *Store) SelectInlineContext(ctx context.Context, req InlineContextReques
 			}
 		}
 	}
-	res.ChangepointEpisode = changepointEp
+	preChangepointDocSet := map[string]bool{}
 	if changepointEp > 0 && totalSessions >= changepointEp {
-		seenPre := map[string]bool{}
 		for _, c := range candidates {
 			if c.Entry.Status == knowledge.EntryStatusSuperseded {
 				continue
 			}
 			m, ok := eidToMem[c.Entry.ID]
-			if !ok || seenPre[m.Doc] {
+			if !ok || preChangepointDocSet[m.Doc] {
 				continue
 			}
 			eps := episodesOfMemory(m)
 			if len(eps) > 0 && knowledge.ShouldReverifyPreChangepoint(eps, changepointEp, totalSessions) {
-				seenPre[m.Doc] = true
-				res.PreChangepointDocs = append(res.PreChangepointDocs, m.Doc)
+				// Fail-closed post-changepoint check: without verified post-changepoint environment/tool_result
+				// witnesses, VerifyPostChangepointSupportAt returns false, confirming reverification is required.
+				if !knowledge.VerifyPostChangepointSupportAt(m.Doc, s.scope, changepointEp, totalSessions, 0, nil, nil) {
+					preChangepointDocSet[m.Doc] = true
+				}
 			}
 		}
-		sort.Strings(res.PreChangepointDocs)
 	}
+
+	byteBudget := req.ByteBudget
+	if req.DeltaSpine {
+		if byteBudget <= 0 || byteBudget > defaultDeltaSpineBudget {
+			byteBudget = defaultDeltaSpineBudget
+		}
+		spineRank := func(m Memory) int {
+			switch {
+			case conflictDocs[m.Doc]:
+				return 0
+			case preChangepointDocSet[m.Doc]:
+				return 1
+			case m.UnitType == "preference" || m.UnitType == "decision" || m.UnitType == "correction" ||
+				containsString(m.Labels, "conflict") || containsString(m.Labels, "correction") ||
+				containsString(m.Labels, "preference") || containsString(m.Labels, "spine"):
+				return 2
+			case m.UnitType == "procedure":
+				return 3
+			default:
+				return 4
+			}
+		}
+		sort.SliceStable(candidates, func(i, j int) bool {
+			mi := eidToMem[candidates[i].Entry.ID]
+			mj := eidToMem[candidates[j].Entry.ID]
+			return spineRank(mi) < spineRank(mj)
+		})
+	}
+
+	events, err := s.loadFeedbackEvents(ctx, 200)
+	if err != nil {
+		return InlineContextResult{}, err
+	}
+
+	receipt, err := knowledge.SelectInlineEntries(candidates, events, knowledge.InlineBudgetPolicy{
+		ByteBudget:               byteBudget,
+		MinDeliveriesForDemotion: req.MinDeliveriesForDemotion,
+		MinFailedForDemotion:     req.MinFailedForDemotion,
+	})
+	if err != nil {
+		return InlineContextResult{}, err
+	}
+
+	res := InlineContextResult{
+		AdmittedMemories:    make([]Memory, 0, len(receipt.Admitted)),
+		DemotedLowYieldDocs: make([]string, 0, len(receipt.DemotedLowYield)),
+		SkippedInactiveDocs: make([]string, 0, len(receipt.SkippedInactive)),
+		DeferredBudgetDocs:  make([]string, 0, len(receipt.DeferredBudget)),
+		PreChangepointDocs:  []string{},
+		ChangepointEpisode:  changepointEp,
+		CurrentEpisode:      totalSessions,
+		UsedBytes:           receipt.UsedBytes,
+		BudgetBytes:         receipt.BudgetBytes,
+		InlineReceipt:       receipt,
+	}
+	for _, c := range receipt.Admitted {
+		if m, ok := eidToMem[c.Entry.ID]; ok {
+			res.AdmittedMemories = append(res.AdmittedMemories, m)
+		}
+	}
+	for _, eid := range receipt.DemotedLowYield {
+		if m, ok := eidToMem[eid]; ok {
+			res.DemotedLowYieldDocs = append(res.DemotedLowYieldDocs, m.Doc)
+		}
+	}
+	for _, eid := range receipt.SkippedInactive {
+		if m, ok := eidToMem[eid]; ok {
+			res.SkippedInactiveDocs = append(res.SkippedInactiveDocs, m.Doc)
+		}
+	}
+	for _, eid := range receipt.DeferredBudget {
+		if m, ok := eidToMem[eid]; ok {
+			res.DeferredBudgetDocs = append(res.DeferredBudgetDocs, m.Doc)
+		}
+	}
+	for doc := range preChangepointDocSet {
+		res.PreChangepointDocs = append(res.PreChangepointDocs, doc)
+	}
+	sort.Strings(res.PreChangepointDocs)
 
 	// Step-0 session set backed by AdmittedMemories.
 	step0EpSet := map[int]bool{}
@@ -583,6 +621,8 @@ func (s *Store) findConjunctiveHitEpisodes(ctx context.Context, rawQuery string,
 			SELECT DISTINCT p.source_id
 			FROM pm_projections p
 			WHERE p.scope=$1
+			  AND NOT p.is_meta
+			  AND p.branch_state = 'active'
 			  AND p.body_tsv @@ websearch_to_tsquery('simple', $2)
 			  AND pm_projection_reason($1, p.projection_id) IS NULL`,
 			s.scope, tsQuery)
@@ -609,6 +649,8 @@ func (s *Store) findConjunctiveHitEpisodes(ctx context.Context, rawQuery string,
 			SELECT DISTINCT p.source_id
 			FROM pm_projections p
 			WHERE p.scope=$1
+			  AND NOT p.is_meta
+			  AND p.branch_state = 'active'
 			  AND strpos(p.body, $2) > 0
 			  AND pm_projection_reason($1, p.projection_id) IS NULL`,
 			s.scope, term)
