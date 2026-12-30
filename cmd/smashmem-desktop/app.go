@@ -14,6 +14,7 @@ import (
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/egoist/mygo/ui"
+	"github.com/oneo-me/onevra/source/components/flow"
 	"github.com/pi-dal/smashmem/internal/api"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/daemon"
@@ -145,6 +146,14 @@ type application struct {
 	graphFailed                            bool
 	graphSearch                            string
 	selectedNodeID                         string
+	reactGraph                             store.ReActGraph
+	reactState                             reactCanvasState
+	detailFlow                             flow.State
+	detailCameraKey                        string
+	graphDetailed                          bool
+	reactSelectedID                        string
+	reactShowPruned                        bool
+	reactFailed                            bool
 	registry                               store.ThreeLayerGraph
 	analysisResult                         *store.AnalysisResult
 	closureResult                          *pgstore.Delivery

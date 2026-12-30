@@ -42,6 +42,7 @@ func RegisteredEndpoints() []EndpointDoc {
 
 		{"GET", "/api/v1/graph/layers", "three-layer-graph", "Query M0 / E / D + overlays. visible_d=1 filters Diary before limiting. Optional focus prioritizes a node ID, including E:<session>/<artifact>"},
 		{"GET", "/api/v1/graph/sessions", "three-layer-graph", "Query SMASH $0 deterministic cross-session directory graph (D_det) grouped by workspace clusters and gated by M0 visibility"},
+		{"GET", "/api/v1/graph/react", "three-layer-graph", "Query SMASH Layer-E ReAct execution hypergraph (Query, LLM hyperedge h_m, parallel Tool Calls, Function edges, Turn Results, and Checkpoints)"},
 		{"POST", "/api/v1/graph/closure", "three-layer-graph", "Compute SMASH all-or-nothing closure Cl_T(S) and fail-closed withheld reasons"},
 		{"GET", "/api/v1/graph/overlays", "three-layer-graph", "List extensible Graph Overlays"},
 		{"POST", "/api/v1/graph/overlays", "three-layer-graph", "Create or toggle a Graph Overlay"},

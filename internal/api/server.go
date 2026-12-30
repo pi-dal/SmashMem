@@ -162,6 +162,7 @@ func (s *Server) routes() {
 	// Three-Layer Extensible Graph
 	s.mux.HandleFunc("GET /api/v1/graph/layers", s.handleThreeLayerGraph)
 	s.mux.HandleFunc("GET /api/v1/graph/sessions", s.handleSessionDirectoryGraph)
+	s.mux.HandleFunc("GET /api/v1/graph/react", s.handleReActGraph)
 	s.mux.HandleFunc("POST /api/v1/graph/closure", s.handleClosure)
 	s.mux.HandleFunc("GET /api/v1/graph/overlays", func(w http.ResponseWriter, r *http.Request) {
 		ovs, err := s.store.ListOverlays(r.Context())
@@ -586,6 +587,22 @@ func (s *Server) handleSessionDirectoryGraph(w http.ResponseWriter, r *http.Requ
 	limit := queryInt(r, "limit", 64)
 	g, err := s.store.SessionDirectoryGraph(r.Context(), q.Get("q"), limit)
 	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, g)
+}
+
+func (s *Server) handleReActGraph(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	offset := queryInt(r, "offset", 0)
+	limit := queryInt(r, "limit", 16)
+	g, err := s.store.BuildReActGraph(r.Context(), q.Get("thread_id"), q.Get("mode"), offset, limit)
+	if err != nil {
+		if errors.Is(err, store.ErrSessionUnavailable) {
+			writeErr(w, 404, err)
+			return
+		}
 		writeErr(w, 500, err)
 		return
 	}

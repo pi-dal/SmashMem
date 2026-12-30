@@ -18,7 +18,9 @@ type graphLocation struct {
 	focus, projection   string
 	selected, query     string
 	diary, anchor, step string
-	scope               string // "" (auto: Diary, fallback to $0 Sessions when Diary empty), "diary", or "sessions"
+	scope               string // "" (auto: Diary, fallback to Session ReAct when Diary empty), "session", "memory", or "diary"
+	reactThread         string
+	reactOffset         int
 }
 
 func (a *application) graphLocation() graphLocation {
@@ -39,6 +41,9 @@ func (a *application) refreshGraph() {
 	a.graphRequest++
 	a.clearAnalysis()
 	a.graphData = store.ThreeLayerGraph{}
+	a.reactGraph = store.ReActGraph{}
+	a.reactSelectedID = ""
+	a.reactFailed = false
 	a.graphLoading, a.graphFailed = true, false
 	a.errMsg = ""
 	route := a.graphLocation()
@@ -46,8 +51,80 @@ func (a *application) refreshGraph() {
 	go a.loadDiary(a.graphRequest, route)
 }
 
+// activeGraphTab returns the canonical 3-layer SMASH / Catslog graph view:
+// "session" (ReAct execution hypergraph), "memory" (cleaned filter over Session),
+// or "diary" (D-layer document projection graph).
+func (a *application) activeGraphTab() string {
+	route := a.graphLocation()
+	if !route.root() {
+		return "diary"
+	}
+	switch route.scope {
+	case "session", "memory", "diary":
+		return route.scope
+	}
+	if len(a.graphData.Nodes) == 0 && len(a.reactGraph.Nodes) > 0 {
+		return "session"
+	}
+	return "diary"
+}
+
+func (a *application) isSessionGraph() bool {
+	return a.activeGraphTab() == "session"
+}
+
+func (a *application) isMemoryFilterGraph() bool {
+	return a.activeGraphTab() == "memory"
+}
+
+func (a *application) isReActGraph() bool {
+	tab := a.activeGraphTab()
+	return tab == "session" || tab == "memory"
+}
+
+func (a *application) openReActSession(scope, threadID string, offset int) {
+	if scope != "memory" {
+		scope = "session"
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	a.navigate(location{page: pageGraph, graph: graphLocation{
+		scope:       scope,
+		reactThread: threadID,
+		reactOffset: offset,
+	}})
+}
+
 func (a *application) loadDiary(request uint64, route graphLocation) {
+	if route.root() && (route.scope == "session" || route.scope == "memory") {
+		rg, err := a.fetchReAct(route.scope, route.reactThread, route.reactOffset)
+		a.post(func() {
+			if request != a.graphRequest {
+				return
+			}
+			a.graphLoading = false
+			if err != nil {
+				a.reactFailed = true
+				a.graphFailed = true
+				a.errMsg = err.Error()
+				return
+			}
+			a.reactGraph = rg
+			a.reactState = reactCanvasState{}
+		})
+		return
+	}
+
 	g, err := a.fetchDiary(route)
+	var fallbackReAct store.ReActGraph
+	if err == nil && route.root() && route.scope == "" && route.query == "" && route.selected == "" && len(g.Nodes) == 0 {
+		// Align with SMASH §3.1 & Catslog §04-05: when no Diary projections exist
+		// yet, open directly on the latest visible Session ReAct Graph.
+		if rg, rerr := a.fetchReAct("session", "", 0); rerr == nil && len(rg.Nodes) > 0 {
+			fallbackReAct = rg
+		}
+	}
 	a.post(func() {
 		if request != a.graphRequest {
 			return
@@ -56,6 +133,11 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 		if err != nil {
 			a.graphFailed = true
 			a.errMsg = err.Error()
+			return
+		}
+		if len(fallbackReAct.Nodes) > 0 {
+			a.reactGraph = fallbackReAct
+			a.reactState = reactCanvasState{}
 			return
 		}
 		a.graphData = g
@@ -77,20 +159,26 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 	})
 }
 
-func (a *application) isSessionGraph() bool {
-	if !a.graphLocation().root() {
-		return false
-	}
-	if a.graphLocation().scope == "sessions" {
-		return true
-	}
-	if a.graphLocation().scope == "diary" {
-		return false
-	}
-	return len(a.graphData.Nodes) > 0 && a.graphData.Counts["D"] == 0 && a.graphData.Counts["M0"] > 0
+func (a *application) fetchReAct(mode, threadID string, offset int) (store.ReActGraph, error) {
+	var rg store.ReActGraph
+	path := fmt.Sprintf("/api/v1/graph/react?mode=%s&offset=%d&limit=16&thread_id=%s",
+		url.QueryEscape(mode), max(0, offset), url.QueryEscape(threadID))
+	err := a.getJSON(path, &rg)
+	return rg, err
 }
 
 func (a *application) setGraphScope(scope string) {
+	if scope == "session" || scope == "memory" {
+		// Preserve current session & window when switching between Session Graph
+		// and its Memory Graph filter so the user sees the exact same graph being cleaned.
+		cur := a.graphLocation()
+		tid := cur.reactThread
+		if tid == "" {
+			tid = a.reactGraph.Thread.ThreadID
+		}
+		a.openReActSession(scope, tid, cur.reactOffset)
+		return
+	}
 	a.navigate(location{page: pageGraph, graph: graphLocation{scope: scope}})
 }
 
@@ -134,15 +222,6 @@ func (a *application) fetchDiary(route graphLocation) (store.ThreeLayerGraph, er
 			return g, err
 		}
 		out := diaryOnly(g)
-		// Align with SMASH §3.1: when no authored D-layer memories exist yet,
-		// automatically surface the $0 deterministic session directory (D_det)
-		// so workspaces with imported conversations always render a live graph.
-		if len(out.Nodes) == 0 && route.scope == "" && route.query == "" && route.selected == "" {
-			var sess store.ThreeLayerGraph
-			if err := a.getJSON("/api/v1/graph/sessions?limit=64", &sess); err == nil && len(sess.Nodes) > 0 {
-				return sess, nil
-			}
-		}
 		return out, nil
 	}
 	if err := a.getJSON(path+"&e=1&m0=1&focus="+url.QueryEscape(route.diary), &g); err != nil {

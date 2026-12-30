@@ -34,9 +34,11 @@ func (a *application) dig(id string) {
 				a.navigate(location{page: pageGraph, graph: graphLocation{diary: id, anchor: anchor}})
 			}
 		} else if route.root() && n.Layer == "M0" {
-			// Drilling into a session node from the $0 D_det session directory opens
-			// its verified E -> M0 execution hypergraph projection.
-			a.openGraphNode(id)
+			if tid, _ := n.Properties["thread_id"].(string); tid != "" {
+				a.openReActSession("session", tid, 0)
+			} else {
+				a.openGraphNode(id)
+			}
 		} else if route.diary != "" && route.step == "" && n.Layer == "E" {
 			a.navigate(location{page: pageGraph, graph: graphLocation{diary: route.diary, anchor: route.anchor, step: id}})
 		}
@@ -124,7 +126,7 @@ func (a *application) viewDiaryGraph(c *ui.Context, p deskColors) {
 	// Fit against the new viewport. Each depth keeps its camera while
 	// navigating up and down at the same window size.
 	w, h := c.Size()
-	focus := route.scope + "|" + route.focus + "|" + route.diary + "|" + route.step + "|" + a.graphSearch
+	focus := route.scope + "|" + route.reactThread + "|" + fmt.Sprint(route.reactOffset) + "|" + route.focus + "|" + route.diary + "|" + route.step + "|" + a.graphSearch
 	if state.w != w || state.h != h || state.focus != focus {
 		*state = diaryCamera{w: w, h: h, focus: focus}
 	}
@@ -150,24 +152,36 @@ func (a *application) viewDiaryGraph(c *ui.Context, p deskColors) {
 
 	narrow := w > 0 && w < 1160
 	inspectorW := float32(332)
-	searchW := float32(210)
-	titleSize := float32(34)
+	searchW := float32(196)
+	titleSize := float32(32)
 	if narrow {
 		inspectorW = 300
-		titleSize = 32
+		titleSize = 30
 	}
+
+	tab := a.activeGraphTab()
+	reactMode := tab == "session" || tab == "memory"
 
 	ui.Row(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).FillHeight().Padding(24, 20, 20, 20).Gap(14).Children(func() {
 			if route.root() {
-				sessionsMode := a.isSessionGraph()
-				placeholder := "Search diary…"
-				if sessionsMode {
-					placeholder = "Search sessions…"
+				titleText := "Diary graph"
+				switch tab {
+				case "session":
+					titleText = "Session graph"
+				case "memory":
+					titleText = "Memory graph"
+				}
+				scopePills := func() {
+					ui.Row(c).AlignItems(ui.Center).Gap(2).Children(func() {
+						pillTab(c, p, "Session", tab == "session", func() { a.setGraphScope("session") })
+						pillTab(c, p, "Memory", tab == "memory", func() { a.setGraphScope("memory") })
+						pillTab(c, p, "Diary", tab == "diary", func() { a.setGraphScope("diary") })
+					})
 				}
 				searchBox := func(fill bool) {
 					tb := components.TextBox(c, &a.graphSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
-						Label("Search diary").Placeholder(placeholder).
+						Label("Search diary").Placeholder("Search diary…").
 						Height(34).Radius(17).OnChange(func() {
 						a.inspectNode("")
 						a.refreshGraph()
@@ -178,27 +192,38 @@ func (a *application) viewDiaryGraph(c *ui.Context, p deskColors) {
 						tb.Width(searchW)
 					}
 				}
+				detailedSwitch := func() {
+					ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
+						ui.Text(c, "Detailed").FontSize(13).TextColor(p.Muted).SingleLine()
+						sw := sunbeam.Switch(c, &a.graphDetailed).Label("Detailed view")
+						if sw.Clicked() {
+							a.detailCameraKey = ""
+						}
+					})
+				}
 				if narrow {
 					ui.Column(c).FillWidth().Gap(10).Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-							pageTitle(c, p, "Diary graph").FontSize(titleSize).LetterSpacing(-0.64).SingleLine()
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+							pageTitle(c, p, titleText).FontSize(titleSize).LetterSpacing(-0.6).SingleLine().Shrink(0)
 							ui.Spacer(c)
-							ui.Row(c).AlignItems(ui.Center).Gap(2).Children(func() {
-								pillTab(c, p, "Diary", !sessionsMode, func() { a.setGraphScope("diary") })
-								pillTab(c, p, "Sessions", sessionsMode, func() { a.setGraphScope("sessions") })
-							})
+							scopePills()
 						})
-						searchBox(true)
+						if !reactMode {
+							searchBox(true)
+						} else {
+							ui.Row(c).FillWidth().Justify(ui.End).Children(detailedSwitch)
+						}
 					})
 				} else {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-						pageTitle(c, p, "Diary graph").FontSize(titleSize).LetterSpacing(-0.68).SingleLine()
-						ui.Row(c).AlignItems(ui.Center).Gap(2).Margin(2, 0, 0, 4).Children(func() {
-							pillTab(c, p, "Diary", !sessionsMode, func() { a.setGraphScope("diary") })
-							pillTab(c, p, "Sessions", sessionsMode, func() { a.setGraphScope("sessions") })
-						})
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+						pageTitle(c, p, titleText).FontSize(titleSize).LetterSpacing(-0.64).SingleLine().Shrink(0)
+						ui.Box(c).Margin(2, 0, 0, 2).Children(scopePills)
 						ui.Spacer(c)
-						searchBox(false)
+						if !reactMode {
+							searchBox(false)
+						} else {
+							detailedSwitch()
+						}
 					})
 				}
 			} else {
@@ -226,7 +251,15 @@ func (a *application) viewDiaryGraph(c *ui.Context, p deskColors) {
 							sectionTitle(c, p, "Evidence")
 						}
 						ui.Spacer(c)
-						if len(a.graphData.Nodes) == 0 {
+						if len(a.graphData.Nodes) > 0 {
+							ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
+								ui.Text(c, "Detailed").FontSize(13).TextColor(p.Muted).SingleLine()
+								sw := sunbeam.Switch(c, &a.graphDetailed).Label("Detailed view")
+								if sw.Clicked() {
+									a.detailCameraKey = ""
+								}
+							})
+						} else {
 							components.IconButton(c, lucide.RefreshCw(), "Refresh graph", components.IconButtonPlain).OnClick(a.refreshGraph)
 						}
 					})
@@ -242,7 +275,16 @@ func (a *application) viewDiaryGraph(c *ui.Context, p deskColors) {
 			}
 
 			ui.Box(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-				if len(a.graphData.Nodes) != 0 {
+				if reactMode {
+					if len(a.reactGraph.Nodes) != 0 {
+						a.renderReActCanvas(c, p)
+						return
+					}
+				} else if len(a.graphData.Nodes) != 0 {
+					if !route.root() && a.graphDetailed {
+						a.renderDetailedProjectionFlow(c, p, route)
+						return
+					}
 					a.renderNetwork(c, p, route, &state.clusterGraphState)
 					return
 				}
@@ -285,8 +327,18 @@ func (a *application) viewDiaryGraph(c *ui.Context, p deskColors) {
 		})
 
 		ui.Column(c).Width(inspectorW).FillHeight().Shrink(0).Background(p.Card).BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
-			components.ScrollView(c.Key("diary-inspector-"+a.selectedNodeID), components.ScrollViewOptions{}).Fill().Children(func() {
-				ui.Column(c).FillWidth().Padding(24, 20, 28, 20).Gap(20).Children(func() { a.diaryInspector(c, p, route, &state.clusterGraphState) })
+			scrollKey := "diary-inspector-" + a.selectedNodeID
+			if reactMode {
+				scrollKey = "react-inspector-" + a.reactSelectedID
+			}
+			components.ScrollView(c.Key(scrollKey), components.ScrollViewOptions{}).Fill().Children(func() {
+				ui.Column(c).FillWidth().Padding(24, 20, 28, 20).Gap(20).Children(func() {
+					if reactMode {
+						a.reactInspector(c, p)
+						return
+					}
+					a.diaryInspector(c, p, route, &state.clusterGraphState)
+				})
 			})
 		})
 	})

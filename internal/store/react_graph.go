@@ -1,0 +1,663 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// ReActNode represents one node in SMASH's intra-session ReAct execution
+// hypergraph (Session Graph / Layer E) and its cleaned Memory Graph filter:
+// business nodes (query, tool_call, turn_result, message), hyperedge junctions
+// (hyperedge = h_m: Vis(m) -> Out(m)), and compaction checkpoints (checkpoint).
+type ReActNode struct {
+	ID              string   `json:"id"`
+	ArtifactID      string   `json:"artifact_id,omitempty"`
+	Kind            string   `json:"kind"` // query | hyperedge | tool_call | turn_result | message | checkpoint
+	Step            int      `json:"step"`
+	Title           string   `json:"title"`
+	Subtitle        string   `json:"subtitle,omitempty"`
+	Body            string   `json:"body,omitempty"`
+	ToolName        string   `json:"tool_name,omitempty"`
+	ProjectionID    string   `json:"projection_id,omitempty"`
+	ByteStart       int      `json:"byte_start,omitempty"`
+	ByteEnd         int      `json:"byte_end,omitempty"`
+	Digest          string   `json:"digest,omitempty"`
+	VisIDs          []string `json:"vis_ids,omitempty"`
+	OutIDs          []string `json:"out_ids,omitempty"`
+	CoveredCount    int      `json:"covered_count,omitempty"`
+	Retained        bool     `json:"retained"`
+	RetentionReason string   `json:"retention_reason,omitempty"`
+	DiaryDocs       []string `json:"diary_docs,omitempty"`
+}
+
+// ReActEdge represents one directed relation in the ReAct execution hypergraph.
+// Every node in Vis(m) connects into its LLM hyperedge H_m:
+//   - submitted_input: newly arrived context for H_m
+//   - context_input:   earlier prior context still visible in Vis(m)
+//   - generated_output: H_m -> Out(m) (parallel sibling fan-out)
+//   - function:        Tool Call -> Turn Result (F_E)
+//   - consumes_checkpoint / history_anchor: compaction checkpoint links
+type ReActEdge struct {
+	ID     string `json:"id"`
+	Source string `json:"source"`
+	Target string `json:"target"`
+	Kind   string `json:"kind"` // submitted_input | context_input | generated_output | function | consumes_checkpoint | history_anchor
+	Label  string `json:"label,omitempty"`
+	Dashed bool   `json:"dashed,omitempty"`
+}
+
+type ReActStats struct {
+	Artifacts   int `json:"artifacts"`
+	Retained    int `json:"retained"`
+	Pruned      int `json:"pruned"`
+	Hyperedges  int `json:"hyperedges"`
+	FnEdges     int `json:"fn_edges"`
+	Checkpoints int `json:"checkpoints"`
+	DiaryPinned int `json:"diary_pinned"`
+}
+
+// ReActGraph is a fail-closed, windowed SMASH Session Graph (ReAct execution
+// hypergraph) or its filtered Memory Graph projection for one visible session.
+type ReActGraph struct {
+	Mode          string      `json:"mode"` // "session" | "memory"
+	Thread        Thread      `json:"thread"`
+	TotalSteps    int         `json:"total_steps"`
+	WindowStart   int         `json:"window_start"`
+	WindowEnd     int         `json:"window_end"`
+	HasMore       bool        `json:"has_more"`
+	Nodes         []ReActNode `json:"nodes"`
+	Edges         []ReActEdge `json:"edges"`
+	Stats         ReActStats  `json:"stats"`
+	RecentThreads []Thread    `json:"recent_threads,omitempty"`
+}
+
+var ErrSessionUnavailable = errors.New("session unavailable or source withdrawn")
+
+func extractToolNameFromBody(body string) string {
+	s := strings.TrimSpace(body)
+	if s == "" {
+		return "tool"
+	}
+	if i := strings.IndexAny(s, " \t\n{("); i > 0 {
+		name := strings.TrimSpace(s[:i])
+		if len(name) > 0 && len(name) <= 40 {
+			return name
+		}
+	}
+	return firstLine(s, 24)
+}
+
+func isUserRawProjection(rawBody string) bool {
+	s := strings.TrimSpace(rawBody)
+	if strings.HasPrefix(s, "[user ") || strings.HasPrefix(s, "[user]") {
+		return true
+	}
+	if strings.HasPrefix(s, "{") {
+		var env struct {
+			Role    string `json:"role"`
+			Type    string `json:"type"`
+			Message struct {
+				Role string `json:"role"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(s), &env) == nil {
+			role := strings.ToLower(strings.TrimSpace(env.Role))
+			if role == "" {
+				role = strings.ToLower(strings.TrimSpace(env.Message.Role))
+			}
+			return role == "user"
+		}
+	}
+	return false
+}
+
+func isReadOnlyToolCall(toolName, body string) bool {
+	name := strings.ToLower(strings.TrimSpace(toolName))
+	switch name {
+	case "read", "read_file", "view_file", "ls", "list_dir", "find", "find_by_name", "glob", "grep", "grep_search", "rg", "skill_search", "skill_read", "vcc_recall":
+		return true
+	case "bash", "run_command", "shell":
+		low := strings.ToLower(body)
+		// Retain state-changing, test, build, or release shell actions; prune passive inspection commands.
+		for _, keep := range []string{"go test", "go build", "go vet", "git commit", "git push", "git tag", "package-release", "gh release", "npm test", "pnpm test", "pytest", "rm ", "mv ", "cp "} {
+			if strings.Contains(low, keep) {
+				return false
+			}
+		}
+		for _, ro := range []string{"ls ", "ls-", "git status", "git log", "git diff", "find ", "rg ", "cat ", "head ", "tail ", "ps aux", "lsof ", "which ", "curl -s"} {
+			if strings.Contains(low, ro) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isErrorTurnResult(body string) bool {
+	low := strings.ToLower(body)
+	for _, sig := range []string{"error:", "fail\t", "--- fail:", "panic:", "exception", "exit status", "command exited with code"} {
+		if strings.Contains(low, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNoiseBoilerplateMessage(body string) bool {
+	s := strings.TrimSpace(body)
+	return strings.HasPrefix(s, "<inline_skills>") ||
+		strings.HasPrefix(s, "<EXTREMELY_IMPORTANT>") ||
+		strings.HasPrefix(s, "<system-reminder>")
+}
+
+// BuildReActGraph constructs the complete SMASH Session Graph (ReAct execution
+// hypergraph with ALL Vis(m) -> H_m -> Out(m) hyperedges, Function edges, and
+// Checkpoints) and computes Memory Graph retention flags (so Memory Graph is a
+// true cleaned filter over Session Graph and Diary entries appear as projections).
+func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offset, limit int) (ReActGraph, error) {
+	if mode != "memory" {
+		mode = "session"
+	}
+	if limit <= 0 {
+		limit = 16
+	}
+	if limit > 60 {
+		limit = 60
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	out := ReActGraph{Mode: mode}
+
+	// Load recent visible sessions with execution artifacts for quick switching.
+	recentRows, err := s.db.Query(ctx, `
+		SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
+		       t.turn_count, t.artifact_count, t.started_at, t.updated_at
+		FROM sm_threads t
+		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
+		WHERE t.scope=$1 AND NOT s.withdrawn AND t.artifact_count > 0
+		ORDER BY t.updated_at DESC, t.thread_id DESC
+		LIMIT 18`, s.scope)
+	if err != nil {
+		return out, err
+	}
+	for recentRows.Next() {
+		var th Thread
+		if err := recentRows.Scan(&th.ThreadID, &th.SourceKind, &th.SourceID, &th.SessionID,
+			&th.Title, &th.Workspace, &th.TurnCount, &th.ArtifactCount, &th.StartedAt, &th.UpdatedAt); err != nil {
+			recentRows.Close()
+			return out, err
+		}
+		if strings.TrimSpace(th.Title) == "" || isRawUUIDTitle(th.Title) {
+			th.Title = fmt.Sprintf("%s · %s", workspaceClusterName(th.Workspace, th.SourceKind), th.SourceKind)
+		}
+		out.RecentThreads = append(out.RecentThreads, th)
+	}
+	recentRows.Close()
+
+	// Resolve requested thread (or default to the latest visible session).
+	if strings.TrimSpace(threadID) == "" {
+		if len(out.RecentThreads) == 0 {
+			return out, nil
+		}
+		out.Thread = out.RecentThreads[0]
+	} else {
+		row := s.db.QueryRow(ctx, `
+			SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
+			       t.turn_count, t.artifact_count, t.started_at, t.updated_at
+			FROM sm_threads t
+			JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
+			WHERE t.scope=$1 AND (t.thread_id=$2 OR t.source_id=$2 OR 'M0:'||t.source_id=$2)
+			  AND NOT s.withdrawn`, s.scope, threadID)
+		if err := row.Scan(&out.Thread.ThreadID, &out.Thread.SourceKind, &out.Thread.SourceID, &out.Thread.SessionID,
+			&out.Thread.Title, &out.Thread.Workspace, &out.Thread.TurnCount, &out.Thread.ArtifactCount,
+			&out.Thread.StartedAt, &out.Thread.UpdatedAt); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return out, ErrSessionUnavailable
+			}
+			return out, err
+		}
+		if strings.TrimSpace(out.Thread.Title) == "" || isRawUUIDTitle(out.Thread.Title) {
+			out.Thread.Title = fmt.Sprintf("%s · %s", workspaceClusterName(out.Thread.Workspace, out.Thread.SourceKind), out.Thread.SourceKind)
+		}
+	}
+
+	sessID := out.Thread.SessionID
+	if sessID == "" {
+		return out, nil
+	}
+
+	_ = s.db.QueryRow(ctx, `SELECT COUNT(*) FROM pm_hg_artifacts WHERE scope=$1 AND session_id=$2`, s.scope, sessID).Scan(&out.TotalSteps)
+	if out.TotalSteps == 0 {
+		return out, nil
+	}
+	if offset >= out.TotalSteps {
+		offset = max(0, out.TotalSteps-limit)
+	}
+
+	// 1. Load windowed artifacts ordered chronologically with M0 projection anchors.
+	type rawArt struct {
+		id, kind, body, projID, projBody, digest string
+		step, bStart, bEnd                       int
+	}
+	artRows, err := s.db.Query(ctx, `
+		SELECT a.artifact_id, a.kind, a.step_idx, a.body,
+		       COALESCE(a.projection_id, ''), COALESCE(p.body, ''),
+		       COALESCE(p.byte_start, 0), COALESCE(p.byte_end, 0),
+		       COALESCE(encode(p.digest, 'hex'), '')
+		FROM pm_hg_artifacts a
+		LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+		WHERE a.scope=$1 AND a.session_id=$2
+		ORDER BY a.step_idx ASC, a.artifact_id ASC
+		OFFSET $3 LIMIT $4`, s.scope, sessID, offset, limit)
+	if err != nil {
+		return out, err
+	}
+	var arts []rawArt
+	artByID := map[string]rawArt{}
+	artOrder := map[string]int{}
+	artIDs := make([]string, 0, limit)
+	projIDs := make([]string, 0, limit)
+	for artRows.Next() {
+		var ra rawArt
+		if err := artRows.Scan(&ra.id, &ra.kind, &ra.step, &ra.body, &ra.projID, &ra.projBody, &ra.bStart, &ra.bEnd, &ra.digest); err != nil {
+			artRows.Close()
+			return out, err
+		}
+		artOrder[ra.id] = len(arts)
+		artByID[ra.id] = ra
+		artIDs = append(artIDs, ra.id)
+		if ra.projID != "" {
+			projIDs = append(projIDs, ra.projID)
+		}
+		arts = append(arts, ra)
+	}
+	artRows.Close()
+	if len(arts) == 0 {
+		return out, nil
+	}
+	out.WindowStart = offset + 1
+	out.WindowEnd = offset + len(arts)
+	out.HasMore = out.WindowEnd < out.TotalSteps
+
+	// Lookup active visible Diary documents projecting from these projections.
+	diaryByProj := map[string][]string{}
+	if len(projIDs) > 0 {
+		dRows, err := s.db.Query(ctx, `
+			SELECT DISTINCT em.projection_id, em.doc_id
+			FROM pm_entry_manifest em
+			JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
+			JOIN pm_entries e ON e.scope=em.scope AND e.doc_id=em.doc_id AND e.revision=em.revision AND e.eid=em.eid
+			WHERE em.scope=$1 AND e.status='active' AND em.projection_id = ANY($2)
+			  AND pm_entry_reason($1, e.doc_id, e.revision, e.eid) IS NULL
+			ORDER BY em.doc_id ASC`, s.scope, projIDs)
+		if err == nil {
+			for dRows.Next() {
+				var pid, doc string
+				if dRows.Scan(&pid, &doc) == nil {
+					diaryByProj[pid] = append(diaryByProj[pid], doc)
+				}
+			}
+			dRows.Close()
+		}
+	}
+
+	// 2. Load real hyperedges whose outputs fall in this window.
+	type rawHyperedge struct {
+		edgeID string
+		step   int
+		vis    []string
+		outs   []string
+	}
+	heRows, err := s.db.Query(ctx, `
+		SELECT DISTINCT h.edge_id, h.step_idx
+		FROM pm_hg_hyperedges h
+		JOIN pm_hg_out o ON o.scope=h.scope AND o.session_id=h.session_id AND o.edge_id=h.edge_id
+		WHERE h.scope=$1 AND h.session_id=$2 AND o.artifact_id = ANY($3)
+		ORDER BY h.step_idx ASC, h.edge_id ASC`, s.scope, sessID, artIDs)
+	if err != nil {
+		return out, err
+	}
+	var hyperedges []rawHyperedge
+	heIndex := map[string]int{}
+	heIDs := []string{}
+	for heRows.Next() {
+		var eid string
+		var step int
+		if err := heRows.Scan(&eid, &step); err != nil {
+			heRows.Close()
+			return out, err
+		}
+		heIndex[eid] = len(hyperedges)
+		heIDs = append(heIDs, eid)
+		hyperedges = append(hyperedges, rawHyperedge{edgeID: eid, step: step})
+	}
+	heRows.Close()
+
+	isOutputArt := map[string]bool{}
+	if len(heIDs) > 0 {
+		oRows, err := s.db.Query(ctx, `
+			SELECT edge_id, artifact_id FROM pm_hg_out
+			WHERE scope=$1 AND session_id=$2 AND edge_id = ANY($3)
+			ORDER BY artifact_id ASC`, s.scope, sessID, heIDs)
+		if err == nil {
+			for oRows.Next() {
+				var eid, aid string
+				if oRows.Scan(&eid, &aid) == nil {
+					if idx, ok := heIndex[eid]; ok {
+						hyperedges[idx].outs = append(hyperedges[idx].outs, aid)
+						isOutputArt[aid] = true
+					}
+				}
+			}
+			oRows.Close()
+		}
+		vRows, err := s.db.Query(ctx, `
+			SELECT edge_id, artifact_id FROM pm_hg_vis
+			WHERE scope=$1 AND session_id=$2 AND edge_id = ANY($3)
+			ORDER BY artifact_id ASC`, s.scope, sessID, heIDs)
+		if err == nil {
+			for vRows.Next() {
+				var eid, aid string
+				if vRows.Scan(&eid, &aid) == nil {
+					if idx, ok := heIndex[eid]; ok {
+						hyperedges[idx].vis = append(hyperedges[idx].vis, aid)
+					}
+				}
+			}
+			vRows.Close()
+		}
+	}
+
+	// 3. Load real Function edges (F_E: tool_call -> tool_return) in this window.
+	type fnPair struct{ callID, retID string }
+	var fnEdges []fnPair
+	fnCallToRet := map[string]string{}
+	fnRetToCall := map[string]string{}
+	fnRows, err := s.db.Query(ctx, `
+		SELECT call_id, return_id FROM pm_hg_fn_edges
+		WHERE scope=$1 AND session_id=$2 AND call_id = ANY($3) AND return_id = ANY($3)
+		ORDER BY call_id ASC, return_id ASC`, s.scope, sessID, artIDs)
+	if err == nil {
+		for fnRows.Next() {
+			var cid, rid string
+			if fnRows.Scan(&cid, &rid) == nil {
+				fnEdges = append(fnEdges, fnPair{callID: cid, retID: rid})
+				fnCallToRet[cid] = rid
+				fnRetToCall[rid] = cid
+			}
+		}
+		fnRows.Close()
+	}
+
+	// 4. Load real compaction checkpoints in or bordering this window.
+	type rawCP struct {
+		id, summaryID, lastRef, digest string
+		step                           int
+		frontier                       []string
+	}
+	var checkpoints []rawCP
+	cpRows, err := s.db.Query(ctx, `
+		SELECT checkpoint_id, step_idx, summary_artifact_id, last_message_ref, frontier_refs, COALESCE(encode(digest, 'hex'), '')
+		FROM pm_hg_checkpoints
+		WHERE scope=$1 AND session_id=$2
+		  AND (summary_artifact_id = ANY($3) OR last_message_ref = ANY($3))
+		ORDER BY step_idx ASC, checkpoint_id ASC`, s.scope, sessID, artIDs)
+	if err == nil {
+		for cpRows.Next() {
+			var cp rawCP
+			if cpRows.Scan(&cp.id, &cp.step, &cp.summaryID, &cp.lastRef, &cp.frontier, &cp.digest) == nil {
+				checkpoints = append(checkpoints, cp)
+			}
+		}
+		cpRows.Close()
+	}
+
+	// Classify each artifact for the Memory Graph filter (Session Graph -> Memory Graph).
+	retainedArt := map[string]bool{}
+	retainReason := map[string]string{}
+	for _, ra := range arts {
+		docs := diaryByProj[ra.projID]
+		if len(docs) > 0 {
+			retainedArt[ra.id] = true
+			retainReason[ra.id] = "diary_pinned"
+			continue
+		}
+		switch ra.kind {
+		case "summary":
+			retainedArt[ra.id] = true
+			retainReason[ra.id] = "checkpoint"
+		case "tool_call":
+			tn := extractToolNameFromBody(ra.body)
+			retID := fnCallToRet[ra.id]
+			retErr := retID != "" && isErrorTurnResult(artByID[retID].body)
+			if !isReadOnlyToolCall(tn, ra.body) || retErr {
+				retainedArt[ra.id] = true
+				retainReason[ra.id] = "action_evidence"
+			} else {
+				retainReason[ra.id] = "pruned_read_only"
+			}
+		case "tool_return":
+			callID := fnRetToCall[ra.id]
+			if isErrorTurnResult(ra.body) {
+				retainedArt[ra.id] = true
+				retainReason[ra.id] = "error_evidence"
+				if callID != "" {
+					retainedArt[callID] = true
+					retainReason[callID] = "error_evidence"
+				}
+			} else if callID != "" && !isReadOnlyToolCall(extractToolNameFromBody(artByID[callID].body), artByID[callID].body) {
+				retainedArt[ra.id] = true
+				retainReason[ra.id] = "action_evidence"
+			} else {
+				retainReason[ra.id] = "pruned_read_only"
+			}
+		default:
+			if isNoiseBoilerplateMessage(ra.body) {
+				retainReason[ra.id] = "pruned_boilerplate"
+			} else if !isOutputArt[ra.id] || isUserRawProjection(ra.projBody) {
+				retainedArt[ra.id] = true
+				retainReason[ra.id] = "query"
+			} else {
+				retainedArt[ra.id] = true
+				retainReason[ra.id] = "conclusion"
+			}
+		}
+	}
+	// Keep paired tool_call / tool_return consistent if either side was retained.
+	for _, fp := range fnEdges {
+		if retainedArt[fp.callID] && !retainedArt[fp.retID] {
+			retainedArt[fp.retID] = true
+			retainReason[fp.retID] = retainReason[fp.callID]
+		} else if retainedArt[fp.retID] && !retainedArt[fp.callID] {
+			retainedArt[fp.callID] = true
+			retainReason[fp.callID] = retainReason[fp.retID]
+		}
+	}
+
+	// Build business nodes (always emit all nodes in the window with Retained flags so
+	// Session shows the full graph and Memory can filter or ghost pruned nodes cleanly).
+	nodeSet := map[string]bool{}
+	for _, ra := range arts {
+		kind := "message"
+		title := "Message"
+		toolName := ""
+		switch ra.kind {
+		case "tool_call":
+			kind = "tool_call"
+			toolName = extractToolNameFromBody(ra.body)
+			title = toolName
+		case "tool_return":
+			kind = "turn_result"
+			title = "Turn Result"
+		case "summary":
+			kind = "checkpoint"
+			title = "Summary"
+		default:
+			if !isOutputArt[ra.id] || isUserRawProjection(ra.projBody) {
+				kind = "query"
+				title = "Query"
+			} else {
+				kind = "message"
+				title = "Message"
+			}
+		}
+		docs := diaryByProj[ra.projID]
+		if len(docs) > 0 {
+			out.Stats.DiaryPinned++
+		}
+		if retainedArt[ra.id] {
+			out.Stats.Retained++
+		} else {
+			out.Stats.Pruned++
+		}
+		nid := "A:" + ra.id
+		nodeSet[nid] = true
+		out.Nodes = append(out.Nodes, ReActNode{
+			ID:              nid,
+			ArtifactID:      ra.id,
+			Kind:            kind,
+			Step:            ra.step,
+			Title:           title,
+			Subtitle:        fmt.Sprintf("step %d · %s", ra.step, ra.kind),
+			Body:            strings.TrimSpace(ra.body),
+			ToolName:        toolName,
+			ProjectionID:    ra.projID,
+			ByteStart:       ra.bStart,
+			ByteEnd:         ra.bEnd,
+			Digest:          ra.digest,
+			Retained:        retainedArt[ra.id],
+			RetentionReason: retainReason[ra.id],
+			DiaryDocs:       docs,
+		})
+	}
+	out.Stats.Artifacts = len(arts)
+
+	edgeSeq := 0
+	edgeSeen := map[string]bool{}
+	addEdge := func(src, dst, kind, label string, dashed bool) {
+		if !nodeSet[src] || !nodeSet[dst] || src == dst {
+			return
+		}
+		k := src + "->" + dst + ":" + kind
+		if edgeSeen[k] {
+			return
+		}
+		edgeSeen[k] = true
+		edgeSeq++
+		out.Edges = append(out.Edges, ReActEdge{
+			ID:     fmt.Sprintf("re-%d", edgeSeq),
+			Source: src,
+			Target: dst,
+			Kind:   kind,
+			Label:  label,
+			Dashed: dashed,
+		})
+	}
+
+	// Build Function edges (F_E: Tool Call -> Turn Result).
+	for _, fp := range fnEdges {
+		addEdge("A:"+fp.callID, "A:"+fp.retID, "function", "Function", false)
+	}
+	out.Stats.FnEdges = len(fnEdges)
+
+	// Build Checkpoint nodes & history anchors.
+	cpBySummary := map[string]string{}
+	for _, cp := range checkpoints {
+		cpNodeID := "CP:" + cp.id
+		nodeSet[cpNodeID] = true
+		body := ""
+		if sumArt, ok := artByID[cp.summaryID]; ok {
+			body = strings.TrimSpace(sumArt.body)
+		}
+		out.Nodes = append(out.Nodes, ReActNode{
+			ID:              cpNodeID,
+			ArtifactID:      cp.summaryID,
+			Kind:            "checkpoint",
+			Step:            cp.step,
+			Title:           "Checkpoint",
+			Subtitle:        fmt.Sprintf("step %d · %d frontier refs", cp.step, len(cp.frontier)),
+			Body:            body,
+			Digest:          cp.digest,
+			CoveredCount:    len(cp.frontier),
+			Retained:        true,
+			RetentionReason: "checkpoint",
+		})
+		if cp.summaryID != "" {
+			cpBySummary[cp.summaryID] = cpNodeID
+		}
+		if cp.lastRef != "" && nodeSet["A:"+cp.lastRef] {
+			addEdge("A:"+cp.lastRef, cpNodeID, "history_anchor", "history", true)
+		}
+	}
+	out.Stats.Checkpoints = len(checkpoints)
+
+	// Build LLM Hyperedge junctions H_m: Vis(m) -> Out(m).
+	// Faithfully emit EVERY Vis(m) -> H_m hyperedge arrow in the window
+	// (matching SMASH Def. 2 and Catslog blog §04: Q -> H2, C1 -> H2, C2 -> H2, R1 -> H2, R2 -> H2).
+	// Newly visible inputs use "submitted_input"; carried-over earlier visible inputs
+	// use "context_input" so all hyperedges are shown while primary step flow stays legible.
+	seenInEarlierVis := map[string]bool{}
+	for idx, he := range hyperedges {
+		hid := "H:" + he.edgeID
+		nodeSet[hid] = true
+		llmNum := idx + 1
+		heRetained := false
+		for _, oid := range he.outs {
+			if retainedArt[oid] {
+				heRetained = true
+				break
+			}
+		}
+		out.Nodes = append(out.Nodes, ReActNode{
+			ID:       hid,
+			Kind:     "hyperedge",
+			Step:     he.step,
+			Title:    fmt.Sprintf("LLM %d", llmNum),
+			Subtitle: fmt.Sprintf("Vis(%d) → Out(%d)", len(he.vis), len(he.outs)),
+			VisIDs:   he.vis,
+			OutIDs:   he.outs,
+			Retained: heRetained,
+		})
+
+		visInWindow := make([]string, 0, len(he.vis))
+		for _, vid := range he.vis {
+			if nodeSet["A:"+vid] {
+				visInWindow = append(visInWindow, vid)
+			}
+		}
+		sort.Slice(visInWindow, func(i, j int) bool { return artOrder[visInWindow[i]] < artOrder[visInWindow[j]] })
+
+		for _, vid := range visInWindow {
+			if cpID, ok := cpBySummary[vid]; ok {
+				addEdge(cpID, hid, "consumes_checkpoint", "summary", false)
+				continue
+			}
+			edgeKind := "submitted_input"
+			if seenInEarlierVis[vid] {
+				edgeKind = "context_input"
+			}
+			addEdge("A:"+vid, hid, edgeKind, "", false)
+		}
+		for _, vid := range visInWindow {
+			seenInEarlierVis[vid] = true
+		}
+
+		// Fan out H_m to all parallel outputs Out(m) simultaneously (sibling isolation!).
+		for _, oid := range he.outs {
+			if nodeSet["A:"+oid] {
+				addEdge(hid, "A:"+oid, "generated_output", "", false)
+			}
+		}
+	}
+	out.Stats.Hyperedges = len(hyperedges)
+
+	return out, nil
+}

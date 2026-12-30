@@ -181,50 +181,219 @@ func TestDiaryGraphClusteringAnd2D3DSwitch(t *testing.T) {
 	}
 }
 
-func TestDiaryGraphAutoFallsBackToZeroDollarSessions(t *testing.T) {
+func TestReActExecutionHypergraphView(t *testing.T) {
 	a := newApplication("")
 	a.page = pageGraph
-	a.graphData = store.ThreeLayerGraph{
-		Layers: []string{"M0"},
-		Counts: map[string]int{"D": 0, "E": 0, "M0": 4},
-		Nodes: []store.GraphNode{
-			{ID: "M0:s1", RawID: "s1", Layer: "M0", SubKind: "pi", Label: "Redesign Graph page", Subtitle: "pi · SmashMem · 14 turns", Status: "visible", Properties: map[string]any{"cluster_key": "SmashMem", "thread_id": "pi:1", "workspace": "/Users/dev/SmashMem"}},
-			{ID: "M0:s2", RawID: "s2", Layer: "M0", SubKind: "pi", Label: "Add boot splash", Subtitle: "pi · SmashMem · 8 turns", Status: "visible", Properties: map[string]any{"cluster_key": "SmashMem", "thread_id": "pi:2", "workspace": "/Users/dev/SmashMem"}},
-			{ID: "M0:s3", RawID: "s3", Layer: "M0", SubKind: "codex", Label: "Lean4 closure proofs", Subtitle: "codex · SMASH · 20 turns", Status: "visible", Properties: map[string]any{"cluster_key": "SMASH", "thread_id": "codex:3", "workspace": "/Users/dev/SMASH"}},
-			{ID: "M0:s4", RawID: "s4", Layer: "M0", SubKind: "agy", Label: "Benchmark BEAM 1M", Subtitle: "agy · SMASH · 11 turns", Status: "visible", Properties: map[string]any{"cluster_key": "SMASH", "thread_id": "agy:4", "workspace": "/Users/dev/SMASH"}},
+	a.history[a.historyIndex].graph = graphLocation{scope: "session", reactThread: "pi:demo-react"}
+	a.reactGraph = store.ReActGraph{
+		Mode: "session",
+		Thread: store.Thread{
+			ThreadID: "pi:demo-react", SourceKind: "pi", SourceID: "src-pi-demo", SessionID: "sess-pi-demo",
+			Title: "Redesign SmashMem Graph with SMASH ReAct Hypergraph", Workspace: "/Users/pi-dal/Developer/SmashMem",
+			TurnCount: 6, ArtifactCount: 6,
 		},
-		Edges: []store.GraphEdge{
-			{Source: "M0:s1", Target: "M0:s2", Kind: "continues"},
-			{Source: "M0:s3", Target: "M0:s4", Kind: "continues"},
+		TotalSteps:  6,
+		WindowStart: 1,
+		WindowEnd:   6,
+		Stats:       store.ReActStats{Artifacts: 6, Retained: 4, Pruned: 2, Hyperedges: 2, FnEdges: 2, DiaryPinned: 1},
+		RecentThreads: []store.Thread{
+			{ThreadID: "pi:demo-react", SourceKind: "pi", Title: "Redesign SmashMem Graph with SMASH ReAct Hypergraph", ArtifactCount: 6},
+			{ThreadID: "codex:lean", SourceKind: "codex", Title: "Verify Lean 4 closure parity theorems", ArtifactCount: 42},
+		},
+		Nodes: []store.ReActNode{
+			{ID: "A:q1", ArtifactID: "q1", Kind: "query", Step: 1, Title: "Query", Subtitle: "step 1 · message", Body: "Inspect DESIGN.md and edit theme.go to align the Graph page with SMASH.", ProjectionID: "proj-1", ByteStart: 0, ByteEnd: 92, Digest: "7330ac6a23ec9182f4a1", Retained: true, RetentionReason: "query"},
+			{ID: "H:he1", Kind: "hyperedge", Step: 2, Title: "LLM 1", Subtitle: "Vis(1) → Out(2)", VisIDs: []string{"q1"}, OutIDs: []string{"c1", "c2"}, Retained: true},
+			{ID: "A:c1", ArtifactID: "c1", Kind: "tool_call", Step: 2, Title: "read", ToolName: "read", Subtitle: "step 2 · tool_call", Body: `read {"path":"DESIGN.md"}`, ProjectionID: "proj-2", ByteStart: 92, ByteEnd: 148, Digest: "8a41bd92f102c41100aa", Retained: false, RetentionReason: "pruned_read_only"},
+			{ID: "A:c2", ArtifactID: "c2", Kind: "tool_call", Step: 2, Title: "edit", ToolName: "edit", Subtitle: "step 2 · tool_call", Body: `edit {"path":"theme.go"}`, ProjectionID: "proj-3", ByteStart: 148, ByteEnd: 196, Digest: "91c4e812aa77bb209f11", Retained: true, RetentionReason: "action_evidence"},
+			{ID: "A:r1", ArtifactID: "r1", Kind: "turn_result", Step: 3, Title: "Turn Result", Subtitle: "step 3 · tool_return", Body: "Sunbeam for a native memory and provenance workbench.", ProjectionID: "proj-4", ByteStart: 196, ByteEnd: 310, Digest: "a418f2208c9912de4411", Retained: false, RetentionReason: "pruned_read_only"},
+			{ID: "A:r2", ArtifactID: "r2", Kind: "turn_result", Step: 3, Title: "Turn Result", Subtitle: "step 3 · tool_return", Body: "Edited theme.go with Sunbeam warm ink tokens.", ProjectionID: "proj-5", ByteStart: 310, ByteEnd: 412, Digest: "b881cc092341ff029a88", Retained: true, RetentionReason: "action_evidence"},
+			{ID: "H:he2", Kind: "hyperedge", Step: 4, Title: "LLM 2", Subtitle: "Vis(5) → Out(1)", VisIDs: []string{"q1", "c1", "c2", "r1", "r2"}, OutIDs: []string{"m1"}, Retained: true},
+			{ID: "A:m1", ArtifactID: "m1", Kind: "message", Step: 4, Title: "Message", Subtitle: "step 4 · message", Body: "Built the ReAct execution hypergraph with all Vis(m) hyperedges and Memory filter.", ProjectionID: "proj-6", ByteStart: 412, ByteEnd: 560, Digest: "c902aa71e104bc9012ff", Retained: true, RetentionReason: "diary_pinned", DiaryDocs: []string{"mem-arch"}},
+		},
+		Edges: []store.ReActEdge{
+			{ID: "e1", Source: "A:q1", Target: "H:he1", Kind: "submitted_input"},
+			{ID: "e2", Source: "H:he1", Target: "A:c1", Kind: "generated_output"},
+			{ID: "e3", Source: "H:he1", Target: "A:c2", Kind: "generated_output"},
+			{ID: "e4", Source: "A:c1", Target: "A:r1", Kind: "function", Label: "Function"},
+			{ID: "e5", Source: "A:c2", Target: "A:r2", Kind: "function", Label: "Function"},
+			// All 5 prior Vis(m) nodes connect into H:he2!
+			{ID: "e6", Source: "A:q1", Target: "H:he2", Kind: "context_input"},
+			{ID: "e7", Source: "A:c1", Target: "H:he2", Kind: "submitted_input"},
+			{ID: "e8", Source: "A:c2", Target: "H:he2", Kind: "submitted_input"},
+			{ID: "e9", Source: "A:r1", Target: "H:he2", Kind: "submitted_input"},
+			{ID: "e10", Source: "A:r2", Target: "H:he2", Kind: "submitted_input"},
+			{ID: "e11", Source: "H:he2", Target: "A:m1", Kind: "generated_output"},
 		},
 	}
 
 	tt := ui.NewTester(a.view, 1280, 760)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
-	tt.Advance(16 * time.Millisecond)
-	tt.Frame()
+	for range 4 {
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
 
-	if !a.isSessionGraph() {
-		t.Fatal("expected session graph mode when D=0 and M0>0")
+	if a.activeGraphTab() != "session" || !tt.HasText("Session graph") {
+		t.Fatalf("expected Session graph mode, got tab=%q texts=%v", a.activeGraphTab(), tt.Texts())
 	}
-	if got := a.diaryState.ClusterCount(); got != 2 {
-		t.Fatalf("expected 2 workspace clusters (SmashMem, SMASH), got %d", got)
+	if len(a.reactState.nodes) != 8 || len(a.reactState.edges) != 11 {
+		t.Fatalf("expected all 8 ReAct nodes & 11 hyperedges, got %d nodes %d edges", len(a.reactState.nodes), len(a.reactState.edges))
 	}
-	if !tt.HasText("Session clusters") || !tt.HasText("2\u00A0clusters") {
-		t.Fatalf("missing session cluster UI: %v", tt.Texts())
-	}
+
 	dir := os.Getenv("SMASHMEM_CAPTURE_DIR")
-	savePNG(t, dir, "sessions-2d-light.png", tt)
-	checkSurface(t, tt, "sessions-2d-light", false)
+	savePNG(t, dir, "session-react-light.png", tt)
+	checkSurface(t, tt, "session-react-light", false)
 
-	if err := tt.Click("3D"); err != nil {
-		t.Fatal(err)
-	}
+	// Select H:he2 to spotlight ALL 5 Vis(m) incoming hyperedges!
+	a.reactSelectedID = "H:he2"
+	tt.Frame()
+	savePNG(t, dir, "session-react-hyperedge-selected.png", tt)
+	a.reactSelectedID = ""
+
 	tt.SetDark(true)
+	tt.Frame()
+	savePNG(t, dir, "session-react-dark.png", tt)
+	checkSurface(t, tt, "session-react-dark", true)
+
+	// Switch to 3D mode on the Session ReAct Hypergraph!
+	if err := tt.Click("3D"); err != nil {
+		t.Fatalf("click 3D: %v", err)
+	}
 	tt.Advance(16 * time.Millisecond)
 	tt.Frame()
-	savePNG(t, dir, "sessions-3d-dark.png", tt)
-	checkSurface(t, tt, "sessions-3d-dark", true)
+	savePNG(t, dir, "session-react-3d-dark.png", tt)
+	checkSurface(t, tt, "session-react-3d-dark", true)
+
+	if err := tt.Click("2D"); err != nil {
+		t.Fatalf("click 2D: %v", err)
+	}
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+
+	// Switch to Memory graph (cleaned filter over the exact same Session ReAct graph):
+	// pruned read-only node `read` + its result disappear while retained `edit` + `Query` + `Message` stay!
+	a.history[a.historyIndex].graph.scope = "memory"
+	a.reactGraph.Mode = "memory"
+	tt.SetDark(false)
+	for range 2 {
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	if a.activeGraphTab() != "memory" || !tt.HasText("Memory graph") {
+		t.Fatalf("expected Memory graph mode, got tab=%q", a.activeGraphTab())
+	}
+	if len(a.reactState.nodes) != 6 {
+		t.Fatalf("Memory filter should hide 2 pruned nodes (6 remaining), got %d", len(a.reactState.nodes))
+	}
+	savePNG(t, dir, "memory-filter-light.png", tt)
+	checkSurface(t, tt, "memory-filter-light", false)
+
+	// Toggle "Show pruned" to ghost pruned nodes right on the ReAct graph.
+	if err := tt.Click("Show pruned"); err != nil {
+		t.Fatalf("click Show pruned: %v", err)
+	}
+	for range 2 {
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	if len(a.reactState.nodes) != 8 {
+		t.Fatalf("Show pruned should restore all 8 nodes (2 muted), got %d", len(a.reactState.nodes))
+	}
+	savePNG(t, dir, "memory-filter-show-pruned-light.png", tt)
+
+	// Switch back to Session and flip Detailed switch ON to verify structured flow view.
+	a.history[a.historyIndex].graph.scope = "session"
+	a.reactGraph.Mode = "session"
+	if err := tt.Click("Detailed view"); err != nil {
+		t.Fatalf("click Detailed switch: %v", err)
+	}
+	for range 4 {
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	if !a.graphDetailed {
+		t.Fatal("Detailed switch did not turn on")
+	}
+	savePNG(t, dir, "session-detailed-flow-light.png", tt)
+	checkSurface(t, tt, "session-detailed-flow-light", false)
+
+	// Test Detailed switch on a specific Diary entry's Evidence projection.
+	a.history = append(a.history, location{page: pageGraph, graph: graphLocation{diary: "D:mem-arch", anchor: "mem-arch@2#e1"}})
+	a.historyIndex = len(a.history) - 1
+	a.graphData = store.ThreeLayerGraph{
+		Nodes: []store.GraphNode{
+			{ID: "D:mem-arch", RawID: "mem-arch", Layer: "D", SubKind: "decision", Label: "Evidence for a Diary entry", Subtitle: "rev 2 manual", Status: "visible", Properties: map[string]any{"anchor": "mem-arch@2#e1"}},
+			{ID: "E:s/a1", RawID: "a1", Layer: "E", SubKind: "message", Label: "Show how a decision links back to the original session.", Subtitle: "step 1 · message", Status: "visible", Properties: map[string]any{"projection_id": "proj-pi-demo-1", "byte_start": 0, "byte_end": 70}},
+		},
+		Edges: []store.GraphEdge{
+			{Source: "D:mem-arch", Target: "E:s/a1", Kind: "provenance", CrossLayer: true},
+		},
+	}
+	a.selectedNodeID = "E:s/a1"
+	a.detailCameraKey = ""
+	for range 4 {
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	savePNG(t, dir, "diary-evidence-detailed-light.png", tt)
+	checkSurface(t, tt, "diary-evidence-detailed-light", false)
+
+	// Test a longer 4-LLM-round session growing naturally from arc into a full circle.
+	a.graphDetailed = false
+	a.history = append(a.history, location{page: pageGraph, graph: graphLocation{scope: "session", reactThread: "pi:long"}})
+	a.historyIndex = len(a.history) - 1
+	a.reactSelectedID = ""
+	a.reactGraph = store.ReActGraph{
+		Mode:        "session",
+		Thread:      store.Thread{ThreadID: "pi:long", SourceKind: "pi", Title: "Full ReAct Cycle Growing Into a Circle", Workspace: "/Users/pi-dal/Developer/SmashMem", ArtifactCount: 12},
+		TotalSteps:  12,
+		WindowStart: 1,
+		WindowEnd:   12,
+		Stats:       store.ReActStats{Artifacts: 12, Retained: 10, Pruned: 2, Hyperedges: 4, FnEdges: 4},
+		Nodes: []store.ReActNode{
+			{ID: "A:q1", Kind: "query", Step: 1, Title: "Query", Retained: true},
+			{ID: "H:h1", Kind: "hyperedge", Step: 2, Title: "LLM 1", VisIDs: []string{"q1"}, OutIDs: []string{"c1", "c2"}, Retained: true},
+			{ID: "A:c1", Kind: "tool_call", Step: 2, Title: "read", ToolName: "read", Retained: false},
+			{ID: "A:c2", Kind: "tool_call", Step: 2, Title: "rg", ToolName: "rg", Retained: false},
+			{ID: "A:r1", Kind: "turn_result", Step: 3, Title: "Result", Retained: false},
+			{ID: "A:r2", Kind: "turn_result", Step: 3, Title: "Result", Retained: false},
+			{ID: "H:h2", Kind: "hyperedge", Step: 4, Title: "LLM 2", VisIDs: []string{"q1", "c1", "c2", "r1", "r2"}, OutIDs: []string{"c3"}, Retained: true},
+			{ID: "A:c3", Kind: "tool_call", Step: 4, Title: "edit", ToolName: "edit", Retained: true},
+			{ID: "A:r3", Kind: "turn_result", Step: 5, Title: "Result", Retained: true},
+			{ID: "H:h3", Kind: "hyperedge", Step: 6, Title: "LLM 3", VisIDs: []string{"q1", "r1", "r2", "c3", "r3"}, OutIDs: []string{"c4"}, Retained: true},
+			{ID: "A:c4", Kind: "tool_call", Step: 6, Title: "bash", ToolName: "bash", Retained: true},
+			{ID: "A:r4", Kind: "turn_result", Step: 7, Title: "Result", Retained: true},
+			{ID: "H:h4", Kind: "hyperedge", Step: 8, Title: "LLM 4", VisIDs: []string{"q1", "c3", "r3", "c4", "r4"}, OutIDs: []string{"m1"}, Retained: true},
+			{ID: "A:m1", Kind: "message", Step: 8, Title: "Message", Retained: true, DiaryDocs: []string{"mem-arch"}},
+		},
+		Edges: []store.ReActEdge{
+			{Source: "A:q1", Target: "H:h1", Kind: "submitted_input"},
+			{Source: "H:h1", Target: "A:c1", Kind: "generated_output"},
+			{Source: "H:h1", Target: "A:c2", Kind: "generated_output"},
+			{Source: "A:c1", Target: "A:r1", Kind: "function"},
+			{Source: "A:c2", Target: "A:r2", Kind: "function"},
+			{Source: "A:q1", Target: "H:h2", Kind: "context_input"},
+			{Source: "A:r1", Target: "H:h2", Kind: "submitted_input"},
+			{Source: "A:r2", Target: "H:h2", Kind: "submitted_input"},
+			{Source: "H:h2", Target: "A:c3", Kind: "generated_output"},
+			{Source: "A:c3", Target: "A:r3", Kind: "function"},
+			{Source: "A:q1", Target: "H:h3", Kind: "context_input"},
+			{Source: "A:c3", Target: "H:h3", Kind: "context_input"},
+			{Source: "A:r3", Target: "H:h3", Kind: "submitted_input"},
+			{Source: "H:h3", Target: "A:c4", Kind: "generated_output"},
+			{Source: "A:c4", Target: "A:r4", Kind: "function"},
+			{Source: "A:q1", Target: "H:h4", Kind: "context_input"},
+			{Source: "A:r3", Target: "H:h4", Kind: "context_input"},
+			{Source: "A:r4", Target: "H:h4", Kind: "submitted_input"},
+			{Source: "H:h4", Target: "A:m1", Kind: "generated_output"},
+		},
+	}
+	for range 2 {
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	savePNG(t, dir, "session-circle-14-light.png", tt)
+	checkSurface(t, tt, "session-circle-14-light", false)
 }
 
 func TestFocusedEvidenceChecksActualProjection(t *testing.T) {
