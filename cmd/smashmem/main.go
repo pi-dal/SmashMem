@@ -53,7 +53,7 @@ Commands:
   graph             Three-layer graph (layers|closure|backtrace|blast|drift|overlays|edge-types)
   guard             Run SMASH deterministic write guard (check)
   working-memory    Daily Working Memory briefing (show|refresh|set)
-  llm               Hybrid LLM operations (status|magpie|use-magpie|distill|suggest-links)
+  llm               Hybrid LLM operations (status|magpie|use-magpie|distill|suggest-links|feynman)
   sync              Cross-device memory sync (status|now|export|import)
   config            Show or initialize ~/.smashmem/config.json (show|init|path)
   api               Inspect HTTP API (routes|spec|logs)
@@ -152,7 +152,7 @@ func main() {
 	case "working-memory", "wm":
 		runWorkingMemory(opts, rest)
 	case "llm":
-		runLLM(opts, rest)
+		runLLM(ctx, cfg, opts, rest)
 	case "sync":
 		runSync(ctx, cfg, opts, rest)
 	case "config":
@@ -495,7 +495,7 @@ func runWorkingMemory(opts cliOpts, args []string) {
 	}
 }
 
-func runLLM(opts cliOpts, args []string) {
+func runLLM(ctx context.Context, cfg config.Config, opts cliOpts, args []string) {
 	if len(args) == 0 || args[0] == "status" {
 		st := mustAPI(opts, http.MethodGet, "/status", nil)
 		if m, ok := st.(map[string]any); ok {
@@ -524,9 +524,79 @@ func runLLM(opts cliOpts, args []string) {
 			fatalf("usage: smashmem llm suggest-links <doc>")
 		}
 		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/llm/suggest-links/"+url.PathEscape(args[1]), map[string]any{}))
+	case "feynman":
+		runLLMFeynman(ctx, cfg, opts, args[1:])
 	default:
 		fatalf("unknown llm subcommand %q", args[0])
 	}
+}
+
+func runLLMFeynman(ctx context.Context, cfg config.Config, opts cliOpts, args []string) {
+	fs := flag.NewFlagSet("llm feynman", flag.ExitOnError)
+	sourcesCSV := fs.String("sources", "claude,codex,agy,pi", "Comma-separated sources (claude,codex,agy,pi)")
+	workers := fs.Int("workers", 8, "Concurrent LLM workers (1-32)")
+	model := fs.String("model", "", "Override LLM model ID (e.g. catsco/deepseek-flash)")
+	baseURL := fs.String("base-url", "", "Override LLM base URL")
+	skipImport := fs.Bool("skip-import", false, "Skip session import phase")
+	importOnly := fs.Bool("import-only", false, "Only run full session import (skip distill & links)")
+	skipLinks := fs.Bool("skip-links", false, "Skip SuggestLinks phase")
+	maxThreads := fs.Int("max-threads", 0, "Optional cap on threads to distill (0 = all)")
+	maxLinks := fs.Int("max-links", 0, "Optional cap on docs to link (0 = all)")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*model) != "" {
+		cfg.LLM.Model = strings.TrimSpace(*model)
+		cfg.LLM.Enabled = true
+	}
+	if strings.TrimSpace(*baseURL) != "" {
+		cfg.LLM.BaseURL = strings.TrimSpace(*baseURL)
+		cfg.LLM.Enabled = true
+	}
+	var sources []string
+	for _, s := range strings.Split(*sourcesCSV, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			sources = append(sources, s)
+		}
+	}
+
+	pg, err := runtime.Start(ctx, cfg)
+	if err != nil {
+		fatalf("llm feynman postgres: %v", err)
+	}
+	defer pg.Stop()
+
+	s := store.New(pg.Pool(), cfg.Scope)
+	var hasSchema bool
+	_ = pg.Pool().QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema='public' AND table_name='sm_memory_meta' AND column_name='workspace'
+	)`).Scan(&hasSchema)
+	if !hasSchema {
+		if err := s.Migrate(ctx); err != nil {
+			fatalf("llm feynman migrate: %v", err)
+		}
+	}
+	imp := importers.NewManager(s, cfg.Sources)
+	llmSvc := llm.New(s, cfg.LLM)
+
+	rep, err := daemon.RunFeynmanBackfill(ctx, s, imp, llmSvc, daemon.FeynmanOptions{
+		Sources:     sources,
+		Workers:     *workers,
+		SkipImport:  *skipImport,
+		SkipDistill: *importOnly,
+		SkipLinks:   *skipLinks || *importOnly,
+		MaxThreads:  *maxThreads,
+		MaxLinkDocs: *maxLinks,
+		Progress: func(p daemon.FeynmanProgress) {
+			fmt.Fprintf(os.Stderr, "[feynman] phase=%s src=%s %d/%d mems=+%d links=+%d skip=%d err=%d elapsed=%s\n",
+				p.Phase, p.Source, p.Done, p.Total, p.CommittedMemories, p.CommittedLinks, p.Skipped, p.Errors, p.Elapsed.Round(time.Second))
+		},
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		printResult(opts, rep)
+		fatalf("llm feynman: %v", err)
+	}
+	printResult(opts, rep)
 }
 
 func runSync(ctx context.Context, cfg config.Config, opts cliOpts, args []string) {

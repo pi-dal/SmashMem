@@ -1,0 +1,17 @@
+{
+  "name": "pi-smashmem",
+  "version": "0.1.0",
+  "description": "Thin, fail-open Pi extension complementing pi-vcc and Magpie: post-compaction SMASH Layer-D constraint re-pinning, immediate checkpoint sync, and local write-tool WriteGuard.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["pi-package", "pi-extension", "smashmem", "memory", "compaction"],
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "scripts": {
+    "test": "node --test index.test.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
