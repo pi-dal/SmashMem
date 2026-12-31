@@ -16,15 +16,18 @@ import (
 // FeynmanOptions configures a full or bounded batch import + Feynman
 // (distill -> auto-commit -> suggest-links -> auto-commit -> working memory brief) pass.
 type FeynmanOptions struct {
-	Sources     []string
-	Workers     int
-	SkipImport  bool
-	SkipDistill bool
-	SkipLinks   bool
-	MaxThreads  int
-	MaxLinkDocs int
-	IdleAfter   time.Duration
-	Progress    func(FeynmanProgress)
+	Sources        []string
+	Workers        int
+	SkipImport     bool
+	SkipDistill    bool
+	SkipLinks      bool
+	ForceBrief     bool
+	DistillTimeout time.Duration
+	MaxThreads     int
+	MaxLinkDocs    int
+	IdleAfter      time.Duration
+	Progress       func(FeynmanProgress)
+	LogError       func(phase, target string, err error)
 }
 
 // FeynmanProgress describes a point-in-time progress snapshot during RunFeynmanBackfill.
@@ -134,6 +137,10 @@ func RunFeynmanBackfill(
 		}
 		close(jobs)
 
+		distillTimeout := opts.DistillTimeout
+		if distillTimeout <= 0 {
+			distillTimeout = 120 * time.Second
+		}
 		var wg sync.WaitGroup
 		nWorkers := min(workers, len(threadIDs))
 		for i := 0; i < nWorkers; i++ {
@@ -144,11 +151,14 @@ func RunFeynmanBackfill(
 					if ctx.Err() != nil {
 						return
 					}
-					callCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+					callCtx, cancel := context.WithTimeout(ctx, distillTimeout)
 					props, derr := llmSvc.DistillThread(callCtx, tid)
 					cancel()
 					if derr != nil {
 						errCnt.Add(1)
+						if opts.LogError != nil {
+							opts.LogError("distill", tid, derr)
+						}
 					} else {
 						distilledCnt.Add(1)
 						for _, prop := range props {
@@ -253,11 +263,13 @@ func RunFeynmanBackfill(
 		}
 	}
 
-	// Phase 4: Refresh today's Working Memory brief when new knowledge landed.
-	if ctx.Err() == nil && (rep.CommittedMemories > 0 || rep.CommittedLinks > 0) {
-		briefCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	// Phase 4: Refresh today's Working Memory brief when new knowledge landed or forced.
+	if ctx.Err() == nil && (opts.ForceBrief || rep.CommittedMemories > 0 || rep.CommittedLinks > 0) {
+		briefCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 		if _, berr := llmSvc.RefreshWorkingMemory(briefCtx, ""); berr == nil {
 			rep.RefreshedBrief = true
+		} else if opts.LogError != nil {
+			opts.LogError("brief", "today", berr)
 		}
 		cancel()
 		emit(FeynmanProgress{

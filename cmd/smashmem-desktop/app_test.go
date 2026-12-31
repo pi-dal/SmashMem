@@ -1104,7 +1104,7 @@ func TestProposalFailureIsVisible(t *testing.T) {
 	a.online = true
 	a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: "test", Title: "Test"}})
 	tt := ui.NewTester(a.view, 1040, 680)
-	tt.Frame()
+	waitCondition(t, tt, func() bool { return a.threadVerified })
 	if err := tt.Click("Distill"); err != nil {
 		t.Fatal(err)
 	}
@@ -1846,5 +1846,161 @@ func TestLibraryAndArtifactsNamingAndContextualRendering(t *testing.T) {
 		tt.SetSize(1040, 680)
 		tt.Frame()
 		checkSurface(t, tt, fmt.Sprintf("naming-artifacts-dark=%v", dark), dark)
+	}
+}
+
+type stagedTestEngine struct {
+	started chan func(int, string)
+	release chan struct{}
+}
+
+func (e *stagedTestEngine) CloseWithProgress(onStage func(step int, stage string)) {
+	if onStage != nil {
+		onStage(0, "Stopping HTTP/MCP & sync workers…")
+	}
+	e.started <- onStage
+	<-e.release
+	if onStage != nil {
+		onStage(3, "Engine stopped")
+	}
+}
+
+func TestShutdownLoadingScreenLifecycle(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/status":
+			_ = json.NewEncoder(w).Encode(statusPayload{
+				Status: "ok",
+				Stats:  store.Stats{MemoriesD: 12, HGArtifactsE: 40, SourcesM0: 8, Threads: 5},
+			})
+		case "/api/v1/jobs":
+			_, _ = w.Write([]byte(`{"jobs":[]}`))
+		case "/api/v1/working-memory":
+			_ = json.NewEncoder(w).Encode(store.WorkingMemory{
+				DayKey:  "2026-12-30",
+				Source:  "manual",
+				Content: "Ready workspace brief",
+			})
+		case "/api/v1/proposals":
+			_, _ = w.Write([]byte(`{"proposals":[]}`))
+		case "/api/v1/memories":
+			_, _ = w.Write([]byte(`{"memories":[]}`))
+		case "/api/v1/threads":
+			_, _ = w.Write([]byte(`{"threads":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	a := newApplication(ts.URL)
+	a.slowShutdownAfter = 1500 * time.Millisecond
+	var stageTransitions []bool
+	a.onBootChange = func(show bool) { stageTransitions = append(stageTransitions, show) }
+
+	tt := ui.NewTester(a.view, 1280, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+
+	a.bootOrAttach(config.Default())
+	waitCondition(t, tt, func() bool { return !a.showStageScreen() && tt.HasText("Ready workspace brief") })
+
+	eng := &stagedTestEngine{
+		started: make(chan func(int, string), 1),
+		release: make(chan struct{}),
+	}
+	a.daemonMu.Lock()
+	a.embedded = eng
+	a.embeddedMode = true
+	a.daemonMu.Unlock()
+
+	completed := make(chan struct{}, 1)
+	forced := 0
+	a.beginShutdown(
+		func() { completed <- struct{}{} },
+		func() { forced++ },
+	)
+
+	var report func(int, string)
+	select {
+	case report = <-eng.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async engine shutdown to start")
+	}
+
+	waitCondition(t, tt, func() bool {
+		return a.showStageScreen() && tt.HasText("Closing workspace & local engine")
+	})
+	if _, ok := tt.Find("Add memory"); ok {
+		t.Fatal("workspace remained interactive after beginShutdown")
+	}
+	if len(stageTransitions) == 0 || !stageTransitions[len(stageTransitions)-1] {
+		t.Fatalf("expected onBootChange(true) when entering shutdown screen, got %v", stageTransitions)
+	}
+
+	// Late boot completion must never dismiss the shutdown screen.
+	a.booting = true
+	a.finishBoot()
+	tt.Frame()
+	if !a.showStageScreen() || !stageTransitions[len(stageTransitions)-1] {
+		t.Fatal("late finishBoot dismissed active shutdown stage screen")
+	}
+
+	// Advance through watcher & PostgreSQL flush stages and verify visual surfaces in Light & Dark.
+	report(1, "Stopping session watchers…")
+	waitCondition(t, tt, func() bool { return tt.HasText("Stopping session watchers…") })
+
+	report(2, "Flushing PostgreSQL 16 & provenance store…")
+	waitCondition(t, tt, func() bool { return tt.HasText("Flushing PostgreSQL 16 & provenance store…") })
+	if tt.HasText("Quit immediately") {
+		t.Fatal("Quit immediately appeared before slowShutdownAfter threshold elapsed")
+	}
+
+	dir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+	for _, size := range [][2]int{{1280, 760}, {1040, 680}} {
+		tt.SetSize(size[0], size[1])
+		tt.SetDark(false)
+		tt.Frame()
+		checkSurface(t, tt, fmt.Sprintf("shutdown-light-%dx%d", size[0], size[1]), false)
+		if size[0] == 1280 {
+			savePNG(t, dir, "shutdown-loading-light.png", tt)
+		}
+
+		tt.SetDark(true)
+		tt.Frame()
+		checkSurface(t, tt, fmt.Sprintf("shutdown-dark-%dx%d", size[0], size[1]), true)
+		if size[0] == 1280 {
+			savePNG(t, dir, "shutdown-loading-dark.png", tt)
+		}
+	}
+
+	// Slow teardown surfaces calm "Quit immediately" escape hatch without blocking completion.
+	waitCondition(t, tt, func() bool { return tt.HasText("Quit immediately") })
+	tt.SetSize(1280, 760)
+	tt.SetDark(false)
+	tt.Frame()
+	checkSurface(t, tt, "shutdown-slow-light", false)
+	savePNG(t, dir, "shutdown-slow-light.png", tt)
+	tt.SetDark(true)
+	tt.Frame()
+	checkSurface(t, tt, "shutdown-slow-dark", true)
+	savePNG(t, dir, "shutdown-slow-dark.png", tt)
+
+	if err := tt.Click("Quit immediately"); err != nil {
+		t.Fatalf("Click Quit immediately: %v", err)
+	}
+	if forced != 1 {
+		t.Fatalf("expected Quit immediately to invoke force exit callback once, got %d", forced)
+	}
+
+	close(eng.release)
+	select {
+	case <-completed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for shutdown completion callback")
+	}
+	if !a.isShutdownDone() {
+		t.Fatal("expected isShutdownDone() == true after engine teardown completes")
 	}
 }

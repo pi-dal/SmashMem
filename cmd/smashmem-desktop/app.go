@@ -74,6 +74,10 @@ type location struct {
 	memory          *store.Memory
 }
 
+type stoppableEngine interface {
+	CloseWithProgress(onStage func(step int, stage string))
+}
+
 type application struct {
 	cfg       config.Config
 	skillRoot string
@@ -82,13 +86,18 @@ type application struct {
 	events    chan func()
 	notify    func()
 
-	daemonMu     sync.Mutex
-	livePollOnce sync.Once
-	stopOnce     sync.Once
-	stopCh       chan struct{}
-	embedded     *daemon.Instance
-	embeddedMode bool
-	shuttingDown bool
+	daemonMu        sync.Mutex
+	livePollOnce    sync.Once
+	stopOnce        sync.Once
+	teardownOnce    sync.Once
+	shutdownUIOnce  sync.Once
+	stopCh          chan struct{}
+	shutdownDone    chan struct{}
+	bootInFlight    chan struct{}
+	embedded        stoppableEngine
+	embeddedMode    bool
+	shuttingDown    bool
+	shutdownClaimed bool
 
 	// Navigation and reader history.
 	page         string
@@ -127,12 +136,18 @@ type application struct {
 	online    bool
 	status    statusPayload
 
-	// Startup loading screen (shown until local kernel + initial Home snapshot are ready)
-	booting      bool
-	bootStep     int
-	bootStage    string
-	bootError    string
-	onBootChange func(bool)
+	// Startup & shutdown loading stages (shown during kernel boot and graceful engine teardown)
+	booting           bool
+	bootStep          int
+	bootStage         string
+	bootError         string
+	closing           bool
+	closingStep       int
+	closingStage      string
+	closingSlow       bool
+	slowShutdownAfter time.Duration
+	forceExitFn       func()
+	onBootChange      func(bool)
 
 	// Home (Working Memory + Proposals)
 	wm        store.WorkingMemory
@@ -265,6 +280,7 @@ func newApplication(apiURL string) *application {
 		client:          &http.Client{Timeout: 30 * time.Second},
 		events:          make(chan func(), 128),
 		stopCh:          make(chan struct{}),
+		shutdownDone:    make(chan struct{}),
 		notify:          func() {},
 		page:            pageHome,
 		history:         []location{{page: pageHome}},
@@ -308,24 +324,126 @@ func (a *application) frame(c *ui.Context) *ui.Theme {
 	}
 }
 
-func (a *application) shutdown() {
-	a.stopOnce.Do(func() {
-		if a.stopCh != nil {
-			close(a.stopCh)
-		}
-	})
-	a.daemonMu.Lock()
-	if a.shuttingDown {
-		a.daemonMu.Unlock()
-		return
+func (a *application) isShutdownDone() bool {
+	if a.shutdownDone == nil {
+		return false
 	}
+	select {
+	case <-a.shutdownDone:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *application) claimEmbeddedForShutdown(onStage func(int, string)) stoppableEngine {
+	a.daemonMu.Lock()
 	a.shuttingDown = true
+	bootDone := a.bootInFlight
+	a.daemonMu.Unlock()
+
+	if bootDone != nil {
+		select {
+		case <-bootDone:
+		default:
+			if onStage != nil {
+				onStage(0, "Waiting for engine startup to settle…")
+			}
+			select {
+			case <-bootDone:
+			case <-time.After(6 * time.Second):
+			}
+		}
+	}
+
+	a.daemonMu.Lock()
+	a.shutdownClaimed = true
 	inst := a.embedded
 	a.embedded = nil
 	a.daemonMu.Unlock()
-	if inst != nil {
-		inst.Close()
+	return inst
+}
+
+func (a *application) runTeardown(onStage func(int, string)) {
+	a.teardownOnce.Do(func() {
+		if a.shutdownDone != nil {
+			defer close(a.shutdownDone)
+		}
+		a.stopOnce.Do(func() {
+			if a.stopCh != nil {
+				close(a.stopCh)
+			}
+		})
+		inst := a.claimEmbeddedForShutdown(onStage)
+		if inst != nil {
+			inst.CloseWithProgress(onStage)
+		}
+	})
+	if a.shutdownDone != nil {
+		<-a.shutdownDone
 	}
+}
+
+func (a *application) shutdown() {
+	a.runTeardown(nil)
+}
+
+func (a *application) forceQuit() {
+	if a.forceExitFn != nil {
+		a.forceExitFn()
+	}
+}
+
+func (a *application) beginShutdown(onComplete, onForceExit func()) {
+	if a.isShutdownDone() {
+		if onComplete != nil {
+			onComplete()
+		}
+		return
+	}
+	a.shutdownUIOnce.Do(func() {
+		a.closing = true
+		a.closingStep = 0
+		a.closingStage = "Stopping HTTP/MCP & sync workers…"
+		a.closingSlow = false
+		a.forceExitFn = onForceExit
+		a.jobsOpen = false
+		a.searchOpen = false
+		a.syncBootPage()
+		if a.notify != nil {
+			a.notify()
+		}
+
+		slowDelay := a.slowShutdownAfter
+		if slowDelay <= 0 {
+			slowDelay = 2500 * time.Millisecond
+		}
+		go func() {
+			timer := time.NewTimer(slowDelay)
+			defer timer.Stop()
+			select {
+			case <-a.shutdownDone:
+			case <-timer.C:
+				a.post(func() {
+					if a.closing {
+						a.closingSlow = true
+					}
+				})
+			}
+		}()
+
+		go func() {
+			a.runTeardown(func(step int, stage string) {
+				a.post(func() {
+					a.closingStep = step
+					a.closingStage = stage
+				})
+			})
+			if onComplete != nil {
+				onComplete()
+			}
+		}()
+	})
 }
 
 // bootOrAttach attaches to an already-running smashmemd if present; otherwise it boots the entire
@@ -342,12 +460,22 @@ func (a *application) bootOrAttach(cfg config.Config) {
 	a.bootStep = 0
 	a.bootStage = "Checking local engine…"
 	a.syncBootPage()
+
+	bootDone := make(chan struct{})
+	a.daemonMu.Lock()
+	a.bootInFlight = bootDone
+	a.daemonMu.Unlock()
+
 	go func() {
+		defer close(bootDone)
 		probe := &http.Client{Timeout: 400 * time.Millisecond}
 		if resp, err := probe.Get(a.apiURL + "/health"); err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == 200 {
 				a.post(func() {
+					if a.closing {
+						return
+					}
 					a.embeddedMode = false
 					a.bootStep = 2
 					a.bootStage = "Verifying provenance store…"
@@ -358,7 +486,7 @@ func (a *application) bootOrAttach(cfg config.Config) {
 		}
 
 		a.post(func() {
-			if a.booting {
+			if a.booting && !a.closing {
 				a.bootStep = 1
 				a.bootStage = "Starting PostgreSQL 16 & SMASH kernel…"
 			}
@@ -367,6 +495,9 @@ func (a *application) bootOrAttach(cfg config.Config) {
 		inst, err := daemon.Start(context.Background(), cfg, cfg.Sources.WatchEnabled)
 		if err != nil {
 			a.post(func() {
+				if a.closing {
+					return
+				}
 				a.busy = false
 				a.online = false
 				a.booting = false
@@ -377,15 +508,22 @@ func (a *application) bootOrAttach(cfg config.Config) {
 			return
 		}
 		a.daemonMu.Lock()
-		if a.shuttingDown {
+		if a.shutdownClaimed {
 			a.daemonMu.Unlock()
 			inst.Close()
 			return
 		}
 		a.embedded = inst
+		shuttingDown := a.shuttingDown
 		a.daemonMu.Unlock()
+		if shuttingDown {
+			return
+		}
 
 		a.post(func() {
+			if a.closing {
+				return
+			}
 			a.embeddedMode = true
 			a.apiURL = "http://" + inst.Addr
 			a.bootStep = 2

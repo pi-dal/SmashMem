@@ -637,7 +637,7 @@ function renderActivity(forceParticles = false) {
       const th = state.daemonStatus.stats.threads ?? 0;
       pill.textContent = t("onlinePill", { mem, th });
     } else {
-      pill.textContent = t("onlineReadyPill", { ver: state.daemonVersion || "0.1.15" });
+      pill.textContent = t("onlineReadyPill", { ver: state.daemonVersion || "0.1.16" });
     }
     banner.hidden = true;
   } else {

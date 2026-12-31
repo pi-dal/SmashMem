@@ -12,7 +12,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/config"
 )
 
-var version = "0.1.15"
+var version = "0.1.16"
 
 func main() {
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-V" || os.Args[1] == "version") {
@@ -24,6 +24,17 @@ func main() {
 	a := newApplication(cfg.APIBaseURL())
 	a.inShell = true
 	mygo.App.SetName("SmashMem")
+
+	var mainWin *mygo.Window
+	requestGracefulQuit := func() {
+		if mainWin != nil && !mainWin.IsDestroyed() && !mainWin.IsVisible() {
+			mainWin.Show()
+		}
+		a.beginShutdown(
+			func() { mygo.RunOnMain(func() { mygo.App.Quit() }) },
+			func() { go mygo.RunOnMain(func() { mygo.App.Exit(0) }) },
+		)
+	}
 
 	mygo.App.WhenReady(func() {
 		// Set bespoke 3-layer obsidian Dock icon on macOS.
@@ -64,17 +75,26 @@ func main() {
 			},
 		})
 		win := shell.Window()
+		mainWin = win
 		a.notify = win.Invalidate
 		a.onBootChange = func(show bool) {
 			if show {
 				shell.SetPage(func(c *ui.Context) {
-					a.viewBootScreen(c, desktopPalette(c.Theme().Dark))
+					a.viewStageScreen(c, desktopPalette(c.Theme().Dark))
 				})
 				return
 			}
 			shell.SetPage(nil)
 		}
-		win.OnClose(func(*mygo.CloseEvent) { a.shutdown() })
+		win.OnClose(func(e *mygo.CloseEvent) {
+			if a.isShutdownDone() {
+				return
+			}
+			if e != nil {
+				e.PreventDefault()
+			}
+			requestGracefulQuit()
+		})
 
 		// Crisp template Menu Bar tray icon (zero "SM" text; native macOS light/dark tint + SVG menu icons).
 		menu := mygo.NewMenu([]*mygo.MenuItem{
@@ -141,7 +161,19 @@ func main() {
 		a.bootOrAttach(cfg)
 	})
 
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { a.shutdown() })
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		if a.isShutdownDone() {
+			return
+		}
+		if e != nil && e.SessionEnding {
+			a.shutdown()
+			return
+		}
+		if e != nil {
+			e.PreventDefault()
+		}
+		requestGracefulQuit()
+	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}

@@ -100,9 +100,22 @@ func Start(parentCtx context.Context, cfg config.Config, watch bool) (*Instance,
 
 // Close gracefully stops the HTTP server, background watcher, sync loop, and managed PostgreSQL cluster.
 func (d *Instance) Close() {
+	d.CloseWithProgress(nil)
+}
+
+// CloseWithProgress stops each daemon subsystem in dependency order and reports
+// live stage transitions (steps 0..3) so desktop/CLI callers can display teardown progress.
+func (d *Instance) CloseWithProgress(onStage func(step int, stage string)) {
 	if d == nil {
 		return
 	}
+	report := func(step int, stage string) {
+		if onStage != nil {
+			onStage(step, stage)
+		}
+	}
+
+	report(0, "Stopping HTTP/MCP & sync workers…")
 	if d.cancel != nil {
 		d.cancel()
 	}
@@ -110,14 +123,20 @@ func (d *Instance) Close() {
 		d.Syncer.StopLoop()
 	}
 	if d.httpSrv != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = d.httpSrv.Shutdown(shutCtx)
 		cancel()
 	}
+
+	report(1, "Stopping session watchers…")
 	if d.Importers != nil {
 		d.Importers.StopWatcher()
 	}
+
+	report(2, "Flushing PostgreSQL 16 & provenance store…")
 	if d.PG != nil {
 		d.PG.Stop()
 	}
+
+	report(3, "Engine stopped")
 }

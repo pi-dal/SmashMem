@@ -33,8 +33,8 @@ var systemNav = []string{pageAPI, pageSettings}
 func (a *application) view(c *ui.Context) {
 	c.SetTheme(a.frame(c))
 	p := desktopPalette(c.Theme().Dark)
-	if a.showBootScreen() {
-		a.viewBootScreen(c, p)
+	if a.showStageScreen() {
+		a.viewStageScreen(c, p)
 		return
 	}
 	ui.Box(c).Fill().Background(p.Canvas).Children(func() {

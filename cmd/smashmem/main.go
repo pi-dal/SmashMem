@@ -31,7 +31,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/tui"
 )
 
-var version = "0.1.15"
+var version = "0.1.16"
 
 const usageText = `SmashMem CLI — Three-Layer Graph Memory System (M0 / E / D) built on SMASH.
 
@@ -586,6 +586,8 @@ func runLLMFeynman(ctx context.Context, cfg config.Config, opts cliOpts, args []
 	skipImport := fs.Bool("skip-import", false, "Skip session import phase")
 	importOnly := fs.Bool("import-only", false, "Only run full session import (skip distill & links)")
 	skipLinks := fs.Bool("skip-links", false, "Skip SuggestLinks phase")
+	forceBrief := fs.Bool("force-brief", false, "Always refresh today's Working Memory brief")
+	distillTimeout := fs.Duration("distill-timeout", 120*time.Second, "Per-thread timeout for DistillThread")
 	maxThreads := fs.Int("max-threads", 0, "Optional cap on threads to distill (0 = all)")
 	maxLinks := fs.Int("max-links", 0, "Optional cap on docs to link (0 = all)")
 	_ = fs.Parse(args)
@@ -612,23 +614,35 @@ func runLLMFeynman(ctx context.Context, cfg config.Config, opts cliOpts, args []
 	defer pg.Stop()
 
 	s := store.New(pg.Pool(), cfg.Scope)
-	if err := s.Migrate(ctx); err != nil {
-		fatalf("llm feynman migrate: %v", err)
+	var hasSchema bool
+	_ = pg.Pool().QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema='public' AND table_name='sm_memory_meta' AND column_name='workspace'
+	)`).Scan(&hasSchema)
+	if !hasSchema {
+		if err := s.Migrate(ctx); err != nil {
+			fatalf("llm feynman migrate: %v", err)
+		}
 	}
 	imp := importers.NewManager(s, cfg.Sources)
 	llmSvc := llm.New(s, cfg.LLM)
 
 	rep, err := daemon.RunFeynmanBackfill(ctx, s, imp, llmSvc, daemon.FeynmanOptions{
-		Sources:     sources,
-		Workers:     *workers,
-		SkipImport:  *skipImport,
-		SkipDistill: *importOnly,
-		SkipLinks:   *skipLinks || *importOnly,
-		MaxThreads:  *maxThreads,
-		MaxLinkDocs: *maxLinks,
+		Sources:        sources,
+		Workers:        *workers,
+		SkipImport:     *skipImport,
+		SkipDistill:    *importOnly,
+		SkipLinks:      *skipLinks || *importOnly,
+		ForceBrief:     *forceBrief,
+		DistillTimeout: *distillTimeout,
+		MaxThreads:     *maxThreads,
+		MaxLinkDocs:    *maxLinks,
 		Progress: func(p daemon.FeynmanProgress) {
 			fmt.Fprintf(os.Stderr, "[feynman] phase=%s src=%s %d/%d mems=+%d links=+%d skip=%d err=%d elapsed=%s\n",
 				p.Phase, p.Source, p.Done, p.Total, p.CommittedMemories, p.CommittedLinks, p.Skipped, p.Errors, p.Elapsed.Round(time.Second))
+		},
+		LogError: func(phase, target string, err error) {
+			fmt.Fprintf(os.Stderr, "[feynman] ERROR phase=%s target=%s: %v\n", phase, target, err)
 		},
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
