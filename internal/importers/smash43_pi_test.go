@@ -352,21 +352,30 @@ func TestPiImportCompactionCheckpointsAndTrueVisibleSet(t *testing.T) {
 		s.Scope(), th.SessionID, finalArtID).Scan(&finalEdgeID); err != nil {
 		t.Fatalf("find producing edge for finalArtID: %v", err)
 	}
-	vrows, err := s.DB().Query(ctx, `SELECT artifact_id FROM pm_hg_vis WHERE scope=$1 AND session_id=$2 AND edge_id=$3`,
+	visMap, err := s.PG().HyperedgeVis(ctx, s.Scope(), th.SessionID, []string{finalEdgeID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	visIDs := visMap[finalEdgeID]
+	// Also verify SQL view pm_hg_vis_effective agrees 100% with pgstore.HyperedgeVis.
+	vrows, err := s.DB().Query(ctx, `SELECT artifact_id FROM pm_hg_vis_effective WHERE scope=$1 AND session_id=$2 AND edge_id=$3 ORDER BY artifact_id`,
 		s.Scope(), th.SessionID, finalEdgeID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var visIDs []string
+	var sqlVisIDs []string
 	for vrows.Next() {
 		var vid string
 		if err := vrows.Scan(&vid); err != nil {
 			vrows.Close()
 			t.Fatal(err)
 		}
-		visIDs = append(visIDs, vid)
+		sqlVisIDs = append(sqlVisIDs, vid)
 	}
 	vrows.Close()
+	if !slices.Equal(visIDs, sqlVisIDs) {
+		t.Fatalf("pm_hg_vis_effective mismatch: pgstore=%v sql=%v", visIDs, sqlVisIDs)
+	}
 
 	if !slices.Contains(visIDs, cpArtID) || !slices.Contains(visIDs, keptE4ID) {
 		t.Fatalf("Vis(final) = %v; must contain both cpArtID (%s) and keptE4ID (%s) without lastN(4) truncation", visIDs, cpArtID, keptE4ID)
@@ -446,18 +455,26 @@ func TestPiImportContextEditOmissionAndNestedCheckpointsSyncRoundTrip(t *testing
 		s.Scope(), th.SessionID, m5ID).Scan(&edge5); err != nil {
 		t.Fatal(err)
 	}
-	vrows, err := s.DB().Query(ctx, `SELECT artifact_id FROM pm_hg_vis WHERE scope=$1 AND session_id=$2 AND edge_id=$3`,
+	vis5Map, err := s.PG().HyperedgeVis(ctx, s.Scope(), th.SessionID, []string{edge5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vis5 := vis5Map[edge5]
+	vrows, err := s.DB().Query(ctx, `SELECT artifact_id FROM pm_hg_vis_effective WHERE scope=$1 AND session_id=$2 AND edge_id=$3 ORDER BY artifact_id`,
 		s.Scope(), th.SessionID, edge5)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var vis5 []string
+	var sqlVis5 []string
 	for vrows.Next() {
 		var id string
 		_ = vrows.Scan(&id)
-		vis5 = append(vis5, id)
+		sqlVis5 = append(sqlVis5, id)
 	}
 	vrows.Close()
+	if !slices.Equal(vis5, sqlVis5) {
+		t.Fatalf("pm_hg_vis_effective mismatch on edge5: pgstore=%v sql=%v", vis5, sqlVis5)
+	}
 	if slices.Contains(vis5, m3ID) {
 		t.Fatalf("context_edit(replacement:null) target m3 (%s) remained in Vis(m5): %v", m3ID, vis5)
 	}

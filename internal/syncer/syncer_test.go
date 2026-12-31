@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/buildsense-ai/pledge-mem/pgstore/pgtest"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/store"
@@ -130,5 +131,134 @@ func TestCrossDeviceFolderSyncConvergenceAndClosureIntegrity(t *testing.T) {
 	del, err := storeB.ReadDelivery(ctx, []string{"mem-from-a-round2"})
 	if err != nil || len(del.Closure.Nodes) != 2 {
 		t.Fatalf("lost Diary dependency across sync: %v %v", del.Closure.Nodes, err)
+	}
+}
+
+func TestSyncBundleCompactVersionCompatibilityAndExportErrors(t *testing.T) {
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+
+	ctx := context.Background()
+	poolA, cleanA, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanA)
+	poolB, cleanB, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanB)
+
+	storeA := store.New(poolA, "sync-vis-test")
+	storeB := store.New(poolB, "sync-vis-test")
+	if err := storeA.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeB.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Seed a legacy-only session (explicit pm_hg_vis only, 0 compact specs) -> ExportBundle stays v1-compatible.
+	storeA.PG().SetCompactVisDisabled(true)
+	for i := 1; i <= 3; i++ {
+		aid := "la" + string(rune('0'+i))
+		if err := storeA.PG().PutArtifact(ctx, storeA.Scope(), "sess-legacy", pgstore.HGArtifact{
+			ID: aid, Kind: pgstore.HGMessage, Step: i, Body: "legacy",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var vis []string
+		for k := 1; k < i; k++ {
+			vis = append(vis, "la"+string(rune('0'+k)))
+		}
+		if err := storeA.PG().AppendHyperedge(ctx, storeA.Scope(), "sess-legacy", pgstore.Hyperedge{
+			ID: "le" + string(rune('0'+i)), Step: i, Vis: vis, Out: []string{aid},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	storeA.PG().SetCompactVisDisabled(false)
+
+	syncA := syncer.New(storeA, config.SyncConfig{DeviceID: "dev-a"})
+	syncB := syncer.New(storeB, config.SyncConfig{DeviceID: "dev-b"})
+
+	legacyBundle, err := syncA.ExportBundle(ctx)
+	if err != nil {
+		t.Fatalf("ExportBundle(legacy-only): %v", err)
+	}
+	if legacyBundle.Version != 1 {
+		t.Fatalf("legacy-only bundle version = %d, want 1", legacyBundle.Version)
+	}
+	if _, err := syncB.ApplyBundle(ctx, legacyBundle); err != nil {
+		t.Fatalf("ApplyBundle(v1 legacy): %v", err)
+	}
+
+	// 2. Seed a compact session -> ExportBundle MUST bump Version > 1 so old v1 binaries reject it instead of silently dropping Vis!
+	for i := 1; i <= 5; i++ {
+		aid := "ca" + string(rune('0'+i))
+		if err := storeA.PG().PutArtifact(ctx, storeA.Scope(), "sess-compact", pgstore.HGArtifact{
+			ID: aid, Kind: pgstore.HGMessage, Step: i, Body: "compact",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h := pgstore.Hyperedge{ID: "ce" + string(rune('0'+i)), Step: i, Out: []string{aid}}
+		if i == 2 {
+			h.Vis = []string{"ca1"}
+		} else if i > 2 {
+			h.VisSpec = &pgstore.HyperedgeVisSpec{BaseEdgeID: "ce" + string(rune('0'+i-1)), IncludeBaseOut: true}
+		}
+		if err := storeA.PG().AppendHyperedge(ctx, storeA.Scope(), "sess-compact", h); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	compactBundle, err := syncA.ExportBundle(ctx)
+	if err != nil {
+		t.Fatalf("ExportBundle(compact): %v", err)
+	}
+	if len(compactBundle.HGVisSpecs) == 0 {
+		t.Fatalf("expected non-empty HGVisSpecs in compact bundle")
+	}
+	if compactBundle.Version <= 1 {
+		t.Fatalf("compact bundle exported with version=%d; old v1 binaries would silently ignore hg_vis_specs and drop visibility!", compactBundle.Version)
+	}
+	badV1 := compactBundle
+	badV1.Version = 1
+	if _, err := syncB.ApplyBundle(ctx, badV1); err == nil {
+		t.Fatal("expected ApplyBundle to reject v1 bundle carrying HGVisSpecs")
+	}
+	if _, err := syncB.ApplyBundle(ctx, compactBundle); err != nil {
+		t.Fatalf("ApplyBundle(v2 compact): %v", err)
+	}
+	gotVis, err := storeB.PG().SessionVis(ctx, storeB.Scope(), "sess-compact")
+	if err != nil || len(gotVis["ce5"]) != 4 {
+		t.Fatalf("synced compact SessionVis mismatch: got=%v err=%v", gotVis, err)
+	}
+
+	// 3. ExportBundle must NOT swallow query/rows errors (cancelled ctx or broken table check).
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := syncA.ExportBundle(cancelCtx); err == nil {
+		t.Fatal("ExportBundle swallowed cancelled context error instead of failing closed")
+	}
+
+	poolBroken, cleanBroken, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanBroken)
+	brokenStore := store.New(poolBroken, "sync-broken")
+	if err := brokenStore.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poolBroken.Exec(ctx, `DROP VIEW IF EXISTS pm_hg_vis_effective; DROP FUNCTION IF EXISTS pm_hg_edge_vis(text, text, text); DROP TABLE pm_hg_vis_deltas`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncer.New(brokenStore, config.SyncConfig{DeviceID: "dev-x"}).ExportBundle(ctx); err == nil {
+		t.Fatal("ExportBundle swallowed partial/broken compact vis schema error")
 	}
 }

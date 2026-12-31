@@ -396,23 +396,15 @@ func (s *Store) ThreadRewoundContrasts(ctx context.Context, threadID string) ([]
 			return nil, err
 		}
 
-		vRows, err := s.db.Query(ctx, `SELECT edge_id, artifact_id FROM pm_hg_vis WHERE scope=$1 AND session_id=$2 AND edge_id=ANY($3)`,
-			s.scope, sessionID, eids)
+		visMap, err := s.pg.HyperedgeVis(ctx, s.scope, sessionID, eids)
 		if err != nil {
 			return nil, err
 		}
-		for vRows.Next() {
-			var eid, aid string
-			if err := vRows.Scan(&eid, &aid); err != nil {
-				vRows.Close()
-				return nil, err
+		for eid, aids := range visMap {
+			edgeVis[eid] = aids
+			for _, aid := range aids {
+				artSet[aid] = true
 			}
-			edgeVis[eid] = append(edgeVis[eid], aid)
-			artSet[aid] = true
-		}
-		vRows.Close()
-		if err := vRows.Err(); err != nil {
-			return nil, err
 		}
 	}
 

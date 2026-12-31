@@ -379,20 +379,12 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 			}
 			oRows.Close()
 		}
-		vRows, err := s.db.Query(ctx, `
-			SELECT edge_id, artifact_id FROM pm_hg_vis
-			WHERE scope=$1 AND session_id=$2 AND edge_id = ANY($3)
-			ORDER BY artifact_id ASC`, s.scope, sessID, heIDs)
-		if err == nil {
-			for vRows.Next() {
-				var eid, aid string
-				if vRows.Scan(&eid, &aid) == nil {
-					if idx, ok := heIndex[eid]; ok {
-						hyperedges[idx].vis = append(hyperedges[idx].vis, aid)
-					}
+		if visMap, err := s.pg.HyperedgeVis(ctx, s.scope, sessID, heIDs); err == nil {
+			for eid, aids := range visMap {
+				if idx, ok := heIndex[eid]; ok {
+					hyperedges[idx].vis = aids
 				}
 			}
-			vRows.Close()
 		}
 	}
 

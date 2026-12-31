@@ -19,7 +19,10 @@ import (
 	"github.com/pi-dal/smashmem/internal/store"
 )
 
-const BundleVersion = 1
+const (
+	BundleVersionLegacy = 1
+	BundleVersion       = 2 // adds compact pm_hg_vis_specs / pm_hg_vis_deltas; rejected by legacy v1 readers
+)
 
 // Bundle is a portable, content-addressed snapshot of all three SMASH layers (M0 / E / D)
 // plus companion SmashMem tables, designed for conflict-free idempotent cross-device merging.
@@ -37,6 +40,8 @@ type Bundle struct {
 	HGArtifacts   []HGArtifactRow   `json:"hg_artifacts"`
 	HGHyperedges  []HGHyperedgeRow  `json:"hg_hyperedges"`
 	HGVis         []HGEdgeRefRow    `json:"hg_vis"`
+	HGVisSpecs    []HGVisSpecRow    `json:"hg_vis_specs,omitempty"`
+	HGVisDeltas   []HGVisDeltaRow   `json:"hg_vis_deltas,omitempty"`
 	HGOut         []HGEdgeRefRow    `json:"hg_out"`
 	HGFnEdges     []HGFnEdgeRow     `json:"hg_fn_edges"`
 	HGCheckpoints []HGCheckpointRow `json:"hg_checkpoints,omitempty"`
@@ -96,6 +101,20 @@ type HGEdgeRefRow struct {
 	SessionID  string `json:"session_id"`
 	EdgeID     string `json:"edge_id"`
 	ArtifactID string `json:"artifact_id"`
+}
+
+type HGVisSpecRow struct {
+	SessionID      string `json:"session_id"`
+	EdgeID         string `json:"edge_id"`
+	BaseEdgeID     string `json:"base_edge_id"`
+	IncludeBaseOut bool   `json:"include_base_out"`
+}
+
+type HGVisDeltaRow struct {
+	SessionID  string `json:"session_id"`
+	EdgeID     string `json:"edge_id"`
+	ArtifactID string `json:"artifact_id"`
+	Op         string `json:"op"`
 }
 
 type HGFnEdgeRow struct {
@@ -394,86 +413,195 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	scope := svc.store.Scope()
 	db := svc.store.DB()
 	b := Bundle{
-		Version:     BundleVersion,
+		Version:     BundleVersionLegacy,
 		DeviceID:    cfg.DeviceID,
 		Scope:       scope,
 		GeneratedAt: time.Now().UTC(),
 	}
 
 	// M0
-	if rows, err := db.Query(ctx, `SELECT source_id, body, withdrawn FROM pm_sources WHERE scope=$1 ORDER BY source_id`, scope); err == nil {
-		for rows.Next() {
-			var r SourceRow
-			if rows.Scan(&r.SourceID, &r.Body, &r.Withdrawn) == nil {
-				b.Sources = append(b.Sources, r)
-			}
-		}
-		rows.Close()
+	sRows, err := db.Query(ctx, `SELECT source_id, body, withdrawn FROM pm_sources WHERE scope=$1 ORDER BY source_id`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_sources: %w", err)
 	}
-	if rows, err := db.Query(ctx, `SELECT projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body FROM pm_projections WHERE scope=$1 ORDER BY seq ASC`, scope); err == nil {
-		for rows.Next() {
-			var r ProjectionRow
-			if rows.Scan(&r.ProjectionID, &r.SourceID, &r.ParentID, &r.ByteStart, &r.ByteEnd, &r.Digest, &r.Body) == nil {
-				b.Projections = append(b.Projections, r)
-			}
+	for sRows.Next() {
+		var r SourceRow
+		if err := sRows.Scan(&r.SourceID, &r.Body, &r.Withdrawn); err != nil {
+			sRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_sources: %w", err)
 		}
-		rows.Close()
+		b.Sources = append(b.Sources, r)
+	}
+	sRows.Close()
+	if err := sRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_sources: %w", err)
+	}
+
+	pRows, err := db.Query(ctx, `SELECT projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body FROM pm_projections WHERE scope=$1 ORDER BY seq ASC`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_projections: %w", err)
+	}
+	for pRows.Next() {
+		var r ProjectionRow
+		if err := pRows.Scan(&r.ProjectionID, &r.SourceID, &r.ParentID, &r.ByteStart, &r.ByteEnd, &r.Digest, &r.Body); err != nil {
+			pRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_projections: %w", err)
+		}
+		b.Projections = append(b.Projections, r)
+	}
+	pRows.Close()
+	if err := pRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_projections: %w", err)
 	}
 
 	// E
-	if rows, err := db.Query(ctx, `SELECT session_id, artifact_id, kind, step_idx, body, entities, projection_id FROM pm_hg_artifacts WHERE scope=$1 ORDER BY session_id, step_idx`, scope); err == nil {
-		for rows.Next() {
-			var r HGArtifactRow
-			if rows.Scan(&r.SessionID, &r.ArtifactID, &r.Kind, &r.StepIdx, &r.Body, &r.Entities, &r.ProjectionID) == nil {
-				b.HGArtifacts = append(b.HGArtifacts, r)
-			}
-		}
-		rows.Close()
+	aRows, err := db.Query(ctx, `SELECT session_id, artifact_id, kind, step_idx, body, entities, projection_id FROM pm_hg_artifacts WHERE scope=$1 ORDER BY session_id, step_idx`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_hg_artifacts: %w", err)
 	}
-	if rows, err := db.Query(ctx, `SELECT session_id, edge_id, step_idx FROM pm_hg_hyperedges WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r HGHyperedgeRow
-			if rows.Scan(&r.SessionID, &r.EdgeID, &r.StepIdx) == nil {
-				b.HGHyperedges = append(b.HGHyperedges, r)
-			}
+	for aRows.Next() {
+		var r HGArtifactRow
+		if err := aRows.Scan(&r.SessionID, &r.ArtifactID, &r.Kind, &r.StepIdx, &r.Body, &r.Entities, &r.ProjectionID); err != nil {
+			aRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_hg_artifacts: %w", err)
 		}
-		rows.Close()
+		b.HGArtifacts = append(b.HGArtifacts, r)
 	}
-	if rows, err := db.Query(ctx, `SELECT session_id, edge_id, artifact_id FROM pm_hg_vis WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r HGEdgeRefRow
-			if rows.Scan(&r.SessionID, &r.EdgeID, &r.ArtifactID) == nil {
-				b.HGVis = append(b.HGVis, r)
-			}
-		}
-		rows.Close()
+	aRows.Close()
+	if err := aRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_hg_artifacts: %w", err)
 	}
-	if rows, err := db.Query(ctx, `SELECT session_id, edge_id, artifact_id FROM pm_hg_out WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r HGEdgeRefRow
-			if rows.Scan(&r.SessionID, &r.EdgeID, &r.ArtifactID) == nil {
-				b.HGOut = append(b.HGOut, r)
-			}
-		}
-		rows.Close()
+
+	heRows, err := db.Query(ctx, `SELECT session_id, edge_id, step_idx FROM pm_hg_hyperedges WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_hg_hyperedges: %w", err)
 	}
-	if rows, err := db.Query(ctx, `SELECT session_id, call_id, return_id FROM pm_hg_fn_edges WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r HGFnEdgeRow
-			if rows.Scan(&r.SessionID, &r.CallID, &r.ReturnID) == nil {
-				b.HGFnEdges = append(b.HGFnEdges, r)
-			}
+	for heRows.Next() {
+		var r HGHyperedgeRow
+		if err := heRows.Scan(&r.SessionID, &r.EdgeID, &r.StepIdx); err != nil {
+			heRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_hg_hyperedges: %w", err)
 		}
-		rows.Close()
+		b.HGHyperedges = append(b.HGHyperedges, r)
 	}
-	if rows, err := db.Query(ctx, `SELECT session_id, checkpoint_id, revision, prev_checkpoint_id, summary_artifact_id, summary_sha256, covered_subgraph_sha256, last_message_ref, frontier_refs FROM pm_hg_checkpoints WHERE scope=$1 ORDER BY session_id, revision ASC`, scope); err == nil {
-		for rows.Next() {
-			var r HGCheckpointRow
-			if rows.Scan(&r.SessionID, &r.CheckpointID, &r.Revision, &r.PrevCheckpointID, &r.SummaryArtifactID, &r.SummarySHA256, &r.CoveredSubgraphHash, &r.LastMessageRef, &r.FrontierRefs) == nil {
-				b.HGCheckpoints = append(b.HGCheckpoints, r)
-			}
+	heRows.Close()
+	if err := heRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_hg_hyperedges: %w", err)
+	}
+
+	vRows, err := db.Query(ctx, `SELECT session_id, edge_id, artifact_id FROM pm_hg_vis WHERE scope=$1 ORDER BY session_id, edge_id, artifact_id`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_hg_vis: %w", err)
+	}
+	for vRows.Next() {
+		var r HGEdgeRefRow
+		if err := vRows.Scan(&r.SessionID, &r.EdgeID, &r.ArtifactID); err != nil {
+			vRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_hg_vis: %w", err)
 		}
-		rows.Close()
+		b.HGVis = append(b.HGVis, r)
+	}
+	vRows.Close()
+	if err := vRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_hg_vis: %w", err)
+	}
+
+	var hasVisSpecs, hasVisDeltas bool
+	if err := db.QueryRow(ctx, `SELECT to_regclass('pm_hg_vis_specs') IS NOT NULL, to_regclass('pm_hg_vis_deltas') IS NOT NULL`).Scan(&hasVisSpecs, &hasVisDeltas); err != nil {
+		return Bundle{}, fmt.Errorf("check compact vis tables: %w", err)
+	}
+	if hasVisSpecs != hasVisDeltas {
+		return Bundle{}, fmt.Errorf("inconsistent compact vis schema: pm_hg_vis_specs=%v pm_hg_vis_deltas=%v", hasVisSpecs, hasVisDeltas)
+	}
+	if hasVisSpecs {
+		spRows, err := db.Query(ctx, `SELECT session_id, edge_id, base_edge_id, include_base_out FROM pm_hg_vis_specs WHERE scope=$1 ORDER BY session_id, edge_id`, scope)
+		if err != nil {
+			return Bundle{}, fmt.Errorf("export pm_hg_vis_specs: %w", err)
+		}
+		for spRows.Next() {
+			var r HGVisSpecRow
+			if err := spRows.Scan(&r.SessionID, &r.EdgeID, &r.BaseEdgeID, &r.IncludeBaseOut); err != nil {
+				spRows.Close()
+				return Bundle{}, fmt.Errorf("scan pm_hg_vis_specs: %w", err)
+			}
+			b.HGVisSpecs = append(b.HGVisSpecs, r)
+		}
+		spRows.Close()
+		if err := spRows.Err(); err != nil {
+			return Bundle{}, fmt.Errorf("rows pm_hg_vis_specs: %w", err)
+		}
+
+		dRows, err := db.Query(ctx, `SELECT session_id, edge_id, artifact_id, op FROM pm_hg_vis_deltas WHERE scope=$1 ORDER BY session_id, edge_id, artifact_id`, scope)
+		if err != nil {
+			return Bundle{}, fmt.Errorf("export pm_hg_vis_deltas: %w", err)
+		}
+		for dRows.Next() {
+			var r HGVisDeltaRow
+			if err := dRows.Scan(&r.SessionID, &r.EdgeID, &r.ArtifactID, &r.Op); err != nil {
+				dRows.Close()
+				return Bundle{}, fmt.Errorf("scan pm_hg_vis_deltas: %w", err)
+			}
+			b.HGVisDeltas = append(b.HGVisDeltas, r)
+		}
+		dRows.Close()
+		if err := dRows.Err(); err != nil {
+			return Bundle{}, fmt.Errorf("rows pm_hg_vis_deltas: %w", err)
+		}
+	}
+	if len(b.HGVisSpecs) > 0 || len(b.HGVisDeltas) > 0 {
+		// Bump bundle version when compact visibility rows are present so older v1 readers
+		// explicitly reject the bundle instead of silently ignoring hg_vis_specs/hg_vis_deltas.
+		b.Version = BundleVersion
+	}
+
+	oRows, err := db.Query(ctx, `SELECT session_id, edge_id, artifact_id FROM pm_hg_out WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_hg_out: %w", err)
+	}
+	for oRows.Next() {
+		var r HGEdgeRefRow
+		if err := oRows.Scan(&r.SessionID, &r.EdgeID, &r.ArtifactID); err != nil {
+			oRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_hg_out: %w", err)
+		}
+		b.HGOut = append(b.HGOut, r)
+	}
+	oRows.Close()
+	if err := oRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_hg_out: %w", err)
+	}
+	fnRows, err := db.Query(ctx, `SELECT session_id, call_id, return_id FROM pm_hg_fn_edges WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_hg_fn_edges: %w", err)
+	}
+	for fnRows.Next() {
+		var r HGFnEdgeRow
+		if err := fnRows.Scan(&r.SessionID, &r.CallID, &r.ReturnID); err != nil {
+			fnRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_hg_fn_edges: %w", err)
+		}
+		b.HGFnEdges = append(b.HGFnEdges, r)
+	}
+	fnRows.Close()
+	if err := fnRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_hg_fn_edges: %w", err)
+	}
+
+	cpRows, err := db.Query(ctx, `SELECT session_id, checkpoint_id, revision, prev_checkpoint_id, summary_artifact_id, summary_sha256, covered_subgraph_sha256, last_message_ref, frontier_refs FROM pm_hg_checkpoints WHERE scope=$1 ORDER BY session_id, revision ASC`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_hg_checkpoints: %w", err)
+	}
+	for cpRows.Next() {
+		var r HGCheckpointRow
+		if err := cpRows.Scan(&r.SessionID, &r.CheckpointID, &r.Revision, &r.PrevCheckpointID, &r.SummaryArtifactID, &r.SummarySHA256, &r.CoveredSubgraphHash, &r.LastMessageRef, &r.FrontierRefs); err != nil {
+			cpRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_hg_checkpoints: %w", err)
+		}
+		b.HGCheckpoints = append(b.HGCheckpoints, r)
+	}
+	cpRows.Close()
+	if err := cpRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_hg_checkpoints: %w", err)
 	}
 
 	// D
@@ -616,8 +744,11 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 
 // ApplyBundle idempotently merges a peer Bundle into local PostgreSQL while preserving all SMASH immutability invariants.
 func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, error) {
-	if b.Version != BundleVersion {
+	if b.Version != BundleVersionLegacy && b.Version != BundleVersion {
 		return MergeStats{}, fmt.Errorf("unsupported sync bundle version %d", b.Version)
+	}
+	if b.Version == BundleVersionLegacy && (len(b.HGVisSpecs) > 0 || len(b.HGVisDeltas) > 0) {
+		return MergeStats{}, fmt.Errorf("invalid v1 sync bundle carrying compact visibility rows (expected version %d)", BundleVersion)
 	}
 	scope := svc.store.Scope()
 	tx, err := svc.store.DB().Begin(ctx)
@@ -680,8 +811,33 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		}
 	}
 	for _, r := range b.HGVis {
-		_, _ = tx.Exec(ctx, `INSERT INTO pm_hg_vis (scope, session_id, edge_id, artifact_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
-			scope, r.SessionID, r.EdgeID, r.ArtifactID)
+		if _, err := tx.Exec(ctx, `INSERT INTO pm_hg_vis (scope, session_id, edge_id, artifact_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+			scope, r.SessionID, r.EdgeID, r.ArtifactID); err != nil {
+			return st, fmt.Errorf("merge pm_hg_vis %s/%s/%s: %w", r.SessionID, r.EdgeID, r.ArtifactID, err)
+		}
+	}
+	if len(b.HGVisSpecs) > 0 || len(b.HGVisDeltas) > 0 {
+		var hasCompactVis bool
+		if err := tx.QueryRow(ctx, `SELECT to_regclass('pm_hg_vis_specs') IS NOT NULL AND to_regclass('pm_hg_vis_deltas') IS NOT NULL`).Scan(&hasCompactVis); err != nil {
+			return st, fmt.Errorf("check compact vis schema: %w", err)
+		}
+		if !hasCompactVis {
+			return st, fmt.Errorf("sync bundle contains %d compact vis specs but target database lacks pm_hg_vis_specs; run Migrate first", len(b.HGVisSpecs))
+		}
+		for _, r := range b.HGVisSpecs {
+			if _, err := tx.Exec(ctx, `INSERT INTO pm_hg_vis_specs (scope, session_id, edge_id, base_edge_id, include_base_out)
+				VALUES ($1,$2,$3,$4,$5) ON CONFLICT (scope, session_id, edge_id) DO NOTHING`,
+				scope, r.SessionID, r.EdgeID, r.BaseEdgeID, r.IncludeBaseOut); err != nil {
+				return st, fmt.Errorf("merge pm_hg_vis_specs %s/%s: %w", r.SessionID, r.EdgeID, err)
+			}
+		}
+		for _, r := range b.HGVisDeltas {
+			if _, err := tx.Exec(ctx, `INSERT INTO pm_hg_vis_deltas (scope, session_id, edge_id, artifact_id, op)
+				VALUES ($1,$2,$3,$4,$5) ON CONFLICT (scope, session_id, edge_id, artifact_id) DO NOTHING`,
+				scope, r.SessionID, r.EdgeID, r.ArtifactID, r.Op); err != nil {
+				return st, fmt.Errorf("merge pm_hg_vis_deltas %s/%s/%s: %w", r.SessionID, r.EdgeID, r.ArtifactID, err)
+			}
+		}
 	}
 	for _, r := range b.HGOut {
 		_, _ = tx.Exec(ctx, `INSERT INTO pm_hg_out (scope, session_id, edge_id, artifact_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,

@@ -784,16 +784,149 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 
 	// 3. Pass 2: Append grounded compaction checkpoints (pm_hg_checkpoints) and causal hyperedges (pm_hg_hyperedges)
 	// using the true visible set Vis(m) (respecting branch ancestry, compaction windows, and context_edit omissions).
+	// For linear/branch/ReAct continuations without intervening checkpoints or new omissions, construct O(1)
+	// HyperedgeVisSpec deltas directly against the nearest ancestor hyperedge instead of re-expanding all ancestors.
 	checkpointIDByNode := map[int]string{}
 	checkpointRev := 0
 	usedReturn := map[string]bool{}
 	var toolOutcomes []ToolOutcomeMeta
 	lastActiveOutID := ""
 
-	for idx, nd := range nodes {
-		anc := ancestorChain(idx)
+	omitSteps := make([]int, 0, len(omittedAfterStep))
+	for _, st := range omittedAfterStep {
+		omitSteps = append(omitSteps, st)
+	}
+	hasOmitBetween := func(baseStep, curStep int) bool {
+		for _, st := range omitSteps {
+			if baseStep <= st && st < curStep {
+				return true
+			}
+		}
+		return false
+	}
+	emittedEdgeIDByNode := make(map[int]string, len(nodes))
+	emittedOutIDsByNode := make(map[int][]string, len(nodes))
 
+	tryIncrementalVisSpec := func(idx int) *pgstore.HyperedgeVisSpec {
+		nd := nodes[idx]
+		if nd.fromEntryID != "" || nd.parentEntryID == "" {
+			return nil
+		}
+		seenWalk := map[int]bool{idx: true}
+		var betweenNodes []int
+		curParent := nd.parentEntryID
+		baseNodeIdx := -1
+		for curParent != "" {
+			pIdx, ok := nodeByEntryID[curParent]
+			if !ok || seenWalk[pIdx] || pIdx >= idx || nodes[pIdx].step >= nd.step {
+				return nil
+			}
+			seenWalk[pIdx] = true
+			if checkpointIDByNode[pIdx] != "" {
+				return nil
+			}
+			if emittedEdgeIDByNode[pIdx] != "" {
+				baseNodeIdx = pIdx
+				break
+			}
+			betweenNodes = append(betweenNodes, pIdx)
+			curParent = nodes[pIdx].parentEntryID
+		}
+		if baseNodeIdx < 0 {
+			return nil
+		}
+		baseNode := nodes[baseNodeIdx]
+		if baseNode.fromEntryID != "" || baseNode.branchState != nd.branchState {
+			return nil
+		}
+		if hasOmitBetween(baseNode.step, nd.step) {
+			return nil
+		}
+
+		baseEdgeID := emittedEdgeIDByNode[baseNodeIdx]
+		baseOuts := emittedOutIDsByNode[baseNodeIdx]
+		baseOutSet := make(map[string]bool, len(baseOuts))
+		for _, oa := range baseOuts {
+			baseOutSet[oa] = true
+		}
+
+		wantFromBase := map[string]bool{}
+		if omitAfter, omitted := omittedAfterStep[baseNode.entryID]; !(omitted && nd.step > omitAfter && baseNode.step <= omitAfter) {
+			for _, va := range baseNode.arts {
+				if va.step >= nd.step || va.isMeta {
+					continue
+				}
+				if nd.branchState == pgstore.BranchActive && va.branchState == pgstore.BranchInactive {
+					continue
+				}
+				wantFromBase[va.artID] = true
+			}
+		}
+
+		var betweenVis []string
+		seenExtra := map[string]bool{}
+		for i := len(betweenNodes) - 1; i >= 0; i-- {
+			bn := nodes[betweenNodes[i]]
+			if omitAfter, omitted := omittedAfterStep[bn.entryID]; omitted && nd.step > omitAfter && bn.step <= omitAfter {
+				continue
+			}
+			for _, va := range bn.arts {
+				if va.step >= nd.step || va.isMeta || seenExtra[va.artID] || wantFromBase[va.artID] {
+					continue
+				}
+				if nd.branchState == pgstore.BranchActive && va.branchState == pgstore.BranchInactive {
+					continue
+				}
+				seenExtra[va.artID] = true
+				betweenVis = append(betweenVis, va.artID)
+			}
+		}
+
+		// Compare include_base_out=true vs include_base_out=false and choose minimum delta size.
+		var addsTrue, delsTrue []string
+		for _, oa := range baseOuts {
+			if !wantFromBase[oa] {
+				delsTrue = append(delsTrue, oa)
+			}
+		}
+		for wa := range wantFromBase {
+			if !baseOutSet[wa] {
+				addsTrue = append(addsTrue, wa)
+			}
+		}
+		for _, ba := range betweenVis {
+			if !baseOutSet[ba] {
+				addsTrue = append(addsTrue, ba)
+			}
+		}
+
+		var addsFalse []string
+		for wa := range wantFromBase {
+			addsFalse = append(addsFalse, wa)
+		}
+		addsFalse = append(addsFalse, betweenVis...)
+
+		if len(baseOuts) > 0 && len(addsTrue)+len(delsTrue) <= len(addsFalse) {
+			sort.Strings(addsTrue)
+			sort.Strings(delsTrue)
+			return &pgstore.HyperedgeVisSpec{
+				BaseEdgeID:     baseEdgeID,
+				IncludeBaseOut: true,
+				Add:            addsTrue,
+				Del:            delsTrue,
+			}
+		}
+		sort.Strings(addsFalse)
+		return &pgstore.HyperedgeVisSpec{
+			BaseEdgeID:     baseEdgeID,
+			IncludeBaseOut: false,
+			Add:            addsFalse,
+		}
+	}
+
+	for idx, nd := range nodes {
 		if nd.kind == pgstore.HGCheckpoint {
+			anc := ancestorChain(idx)
 			cpArt := nd.arts[0]
 			if strings.TrimSpace(cpArt.body) == "" || len(anc) == 0 {
 				continue
@@ -884,61 +1017,6 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 			continue
 		}
 
-		// Compute true visible set Vis(m) for this hyperedge:
-		// If a grounded compaction checkpoint exists on anc, active context starts at that latest checkpoint
-		// followed by kept entries [firstKeptEntryId..cp) and post-compaction entries (cp..nd), minus context_edit omissions.
-		// Vis(m) never includes IsMeta turns; active hyperedges never include inactive rewound-branch turns.
-		latestCPPos := -1
-		for pos := len(anc) - 1; pos >= 0; pos-- {
-			if _, ok := checkpointIDByNode[anc[pos]]; ok {
-				latestCPPos = pos
-				break
-			}
-		}
-
-		var visibleNodeIdxs []int
-		if latestCPPos < 0 {
-			visibleNodeIdxs = anc
-		} else {
-			cpNode := nodes[anc[latestCPPos]]
-			visibleNodeIdxs = append(visibleNodeIdxs, anc[latestCPPos])
-			if cpNode.firstKeptEntryID != "" {
-				foundKept := false
-				for pos := 0; pos < latestCPPos; pos++ {
-					if nodes[anc[pos]].entryID == cpNode.firstKeptEntryID {
-						foundKept = true
-					}
-					if foundKept && nodes[anc[pos]].kind != pgstore.HGCheckpoint {
-						visibleNodeIdxs = append(visibleNodeIdxs, anc[pos])
-					}
-				}
-			}
-			for pos := latestCPPos + 1; pos < len(anc); pos++ {
-				if nodes[anc[pos]].kind != pgstore.HGCheckpoint {
-					visibleNodeIdxs = append(visibleNodeIdxs, anc[pos])
-				}
-			}
-		}
-
-		var visIDs []string
-		seenVis := map[string]bool{}
-		for _, vIdx := range visibleNodeIdxs {
-			vNode := nodes[vIdx]
-			if omitAfter, omitted := omittedAfterStep[vNode.entryID]; omitted && nd.step > omitAfter && vNode.step <= omitAfter {
-				continue
-			}
-			for _, va := range vNode.arts {
-				if va.step >= nd.step || seenVis[va.artID] || va.isMeta {
-					continue
-				}
-				if nd.branchState == pgstore.BranchActive && va.branchState == pgstore.BranchInactive {
-					continue
-				}
-				seenVis[va.artID] = true
-				visIDs = append(visIDs, va.artID)
-			}
-		}
-
 		var outIDs []string
 		var fnEdges []pgstore.FnEdge
 		for _, oa := range nd.arts {
@@ -970,13 +1048,75 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 			ID:          fmt.Sprintf("he-%s-%s-%d", sanThread, planSuffix, nd.step),
 			Step:        nd.step,
 			BranchState: nd.branchState,
-			Vis:         visIDs,
 			Out:         outIDs,
 			FnEdges:     fnEdges,
 		}
+
+		if visSpec := tryIncrementalVisSpec(idx); visSpec != nil {
+			he.VisSpec = visSpec
+		} else {
+			// Exact fallback: expand full ancestorChain (handles root turns, compaction checkpoints,
+			// context_edit activation boundaries, branch_summary fromEntryID, and branch transitions).
+			// pgstore.AppendHyperedge still auto-compacts when a smaller prior base exists.
+			anc := ancestorChain(idx)
+			latestCPPos := -1
+			for pos := len(anc) - 1; pos >= 0; pos-- {
+				if _, ok := checkpointIDByNode[anc[pos]]; ok {
+					latestCPPos = pos
+					break
+				}
+			}
+
+			var visibleNodeIdxs []int
+			if latestCPPos < 0 {
+				visibleNodeIdxs = anc
+			} else {
+				cpNode := nodes[anc[latestCPPos]]
+				visibleNodeIdxs = append(visibleNodeIdxs, anc[latestCPPos])
+				if cpNode.firstKeptEntryID != "" {
+					foundKept := false
+					for pos := 0; pos < latestCPPos; pos++ {
+						if nodes[anc[pos]].entryID == cpNode.firstKeptEntryID {
+							foundKept = true
+						}
+						if foundKept && nodes[anc[pos]].kind != pgstore.HGCheckpoint {
+							visibleNodeIdxs = append(visibleNodeIdxs, anc[pos])
+						}
+					}
+				}
+				for pos := latestCPPos + 1; pos < len(anc); pos++ {
+					if nodes[anc[pos]].kind != pgstore.HGCheckpoint {
+						visibleNodeIdxs = append(visibleNodeIdxs, anc[pos])
+					}
+				}
+			}
+
+			var visIDs []string
+			seenVis := map[string]bool{}
+			for _, vIdx := range visibleNodeIdxs {
+				vNode := nodes[vIdx]
+				if omitAfter, omitted := omittedAfterStep[vNode.entryID]; omitted && nd.step > omitAfter && vNode.step <= omitAfter {
+					continue
+				}
+				for _, va := range vNode.arts {
+					if va.step >= nd.step || seenVis[va.artID] || va.isMeta {
+						continue
+					}
+					if nd.branchState == pgstore.BranchActive && va.branchState == pgstore.BranchInactive {
+						continue
+					}
+					seenVis[va.artID] = true
+					visIDs = append(visIDs, va.artID)
+				}
+			}
+			he.Vis = visIDs
+		}
+
 		if err := m.store.PG().AppendHyperedge(ctx, m.store.Scope(), sessionID, he); err != nil && !isUniqueViolation(err) {
 			return ingestOutcome{}, fmt.Errorf("AppendHyperedge %s: %w", he.ID, err)
 		}
+		emittedEdgeIDByNode[idx] = he.ID
+		emittedOutIDsByNode[idx] = outIDs
 	}
 
 	if sess.Metadata == nil {
@@ -1288,6 +1428,19 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 	usedReturn := map[string]bool{}
 	lastActiveOutID := ""
 
+	// Track emitted lifted hyperedges in memory so we can emit O(1) HyperedgeVisSpec deltas
+	// without repeated DB ancestor scans on long ATIF / Tree-JSONL sessions.
+	type liftedEmitted struct {
+		edgeID string
+		step   int
+		visSet map[string]struct{}
+		outs   []string
+	}
+	liftedByEdge := make(map[string]liftedEmitted, len(lifted.Hyperedges))
+	liftedProducerOf := map[string]string{}
+	liftedRecentByState := map[string][]string{}
+	var liftedRecentAll []string
+
 	for _, he := range lifted.Hyperedges {
 		bState := normalizeTurnBranchState(he.BranchState)
 		st, ok := heStep[he.HyperedgeID]
@@ -1350,16 +1503,136 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 			continue
 		}
 
-		if err := m.store.PG().AppendHyperedge(ctx, m.store.Scope(), sessionID, pgstore.Hyperedge{
+		pgHE := pgstore.Hyperedge{
 			ID:          he.HyperedgeID,
 			Step:        st,
 			BranchState: bState,
-			Vis:         visIDs,
 			Out:         outIDs,
 			FnEdges:     fnEdges,
-		}); err != nil && !isUniqueViolation(err) {
+		}
+		visSet := make(map[string]struct{}, len(visIDs))
+		for _, v := range visIDs {
+			visSet[v] = struct{}{}
+		}
+		if len(visIDs) > 1 {
+			candSeen := map[string]bool{}
+			var cands []string
+			addCand := func(cid string) {
+				if cid == "" || cid == he.HyperedgeID || candSeen[cid] {
+					return
+				}
+				em, exists := liftedByEdge[cid]
+				if !exists || em.step >= st {
+					return
+				}
+				candSeen[cid] = true
+				cands = append(cands, cid)
+			}
+			bestStep, secondStep := -1, -1
+			bestProd, secondProd := "", ""
+			for _, vid := range visIDs {
+				prod := liftedProducerOf[vid]
+				if prod == "" {
+					continue
+				}
+				ps := liftedByEdge[prod].step
+				if ps >= st {
+					continue
+				}
+				if ps > bestStep {
+					if prod != bestProd {
+						secondStep, secondProd = bestStep, bestProd
+					}
+					bestStep, bestProd = ps, prod
+				} else if ps > secondStep && prod != bestProd {
+					secondStep, secondProd = ps, prod
+				}
+			}
+			addCand(bestProd)
+			addCand(secondProd)
+			stList := liftedRecentByState[bState]
+			for i := len(stList) - 1; i >= 0 && len(cands) < 5; i-- {
+				addCand(stList[i])
+			}
+			for i := len(liftedRecentAll) - 1; i >= 0 && len(cands) < 7; i-- {
+				addCand(liftedRecentAll[i])
+			}
+
+			bestCost := len(visIDs)
+			var bestSpec *pgstore.HyperedgeVisSpec
+			for _, cid := range cands {
+				em := liftedByEdge[cid]
+				for _, incOut := range []bool{true, false} {
+					if incOut && len(em.outs) == 0 {
+						continue
+					}
+					baseSet := make(map[string]struct{}, len(em.visSet)+len(em.outs))
+					for v := range em.visSet {
+						baseSet[v] = struct{}{}
+					}
+					if incOut {
+						for _, o := range em.outs {
+							baseSet[o] = struct{}{}
+						}
+					}
+					var adds, dels []string
+					for _, v := range visIDs {
+						if _, ok := baseSet[v]; !ok {
+							adds = append(adds, v)
+						}
+					}
+					for v := range baseSet {
+						if _, ok := visSet[v]; !ok {
+							dels = append(dels, v)
+						}
+					}
+					cost := 1 + len(adds) + len(dels)
+					if cost < bestCost {
+						sort.Strings(adds)
+						sort.Strings(dels)
+						bestCost = cost
+						bestSpec = &pgstore.HyperedgeVisSpec{
+							BaseEdgeID:     cid,
+							IncludeBaseOut: incOut,
+							Add:            adds,
+							Del:            dels,
+						}
+						if bestCost == 1 {
+							break
+						}
+					}
+				}
+				if bestCost == 1 {
+					break
+				}
+			}
+			if bestSpec != nil {
+				pgHE.VisSpec = bestSpec
+			} else {
+				pgHE.Vis = visIDs
+			}
+		} else {
+			pgHE.Vis = visIDs
+		}
+
+		if err := m.store.PG().AppendHyperedge(ctx, m.store.Scope(), sessionID, pgHE); err != nil && !isUniqueViolation(err) {
 			return ingestOutcome{}, fmt.Errorf("AppendHyperedge %s: %w", he.HyperedgeID, err)
 		}
+
+		liftedByEdge[he.HyperedgeID] = liftedEmitted{
+			edgeID: he.HyperedgeID,
+			step:   st,
+			visSet: visSet,
+			outs:   outIDs,
+		}
+		for _, oid := range outIDs {
+			liftedProducerOf[oid] = he.HyperedgeID
+		}
+		for _, fe := range fnEdges {
+			liftedProducerOf[fe.ReturnID] = he.HyperedgeID
+		}
+		liftedRecentByState[bState] = append(liftedRecentByState[bState], he.HyperedgeID)
+		liftedRecentAll = append(liftedRecentAll, he.HyperedgeID)
 	}
 
 	if sess.Metadata == nil {

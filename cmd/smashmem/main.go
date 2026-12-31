@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/pi-dal/smashmem/internal/agentkit"
 	"github.com/pi-dal/smashmem/internal/api"
 	"github.com/pi-dal/smashmem/internal/config"
@@ -58,6 +59,7 @@ Commands:
   working-memory    Daily Working Memory briefing (show|refresh|set)
   llm               Hybrid LLM operations (status|magpie|use-magpie|distill|suggest-links|feynman)
   sync              Cross-device memory sync (status|now|export|import)
+  db                Database storage maintenance (compact-vis|rehydrate-vis|restore-vis-backup)
   config            Show or initialize ~/.smashmem/config.json (show|init|path)
   api               Inspect HTTP API (routes|spec|logs)
   mcp               Serve MCP JSON-RPC 2.0 over stdio (4-tool Lite default; --full for all tools)
@@ -161,6 +163,8 @@ func main() {
 		runLLM(ctx, cfg, opts, rest)
 	case "sync":
 		runSync(ctx, cfg, opts, rest)
+	case "db":
+		runDB(ctx, cfg, opts, rest)
 	case "config":
 		runConfig(cfg, opts, rest)
 	case "api":
@@ -726,6 +730,115 @@ func runSync(ctx context.Context, cfg config.Config, opts cliOpts, args []string
 		printResult(opts, ms)
 	default:
 		fatalf("unknown sync subcommand %q (expected status|now|export|import)", sub)
+	}
+}
+
+func runDB(ctx context.Context, cfg config.Config, opts cliOpts, args []string) {
+	if len(args) == 0 {
+		fatalf("usage: smashmem db <compact-vis|rehydrate-vis|restore-vis-backup> [flags]")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	pg, err := runtime.Start(ctx, cfg)
+	if err != nil {
+		fatalf("db postgres: %v", err)
+	}
+	defer pg.Stop()
+
+	s := store.New(pg.Pool(), cfg.Scope)
+	out, err := executeDBCommand(ctx, s, sub, rest)
+	if err != nil {
+		fatalf("db %s: %v", sub, err)
+	}
+	printResult(opts, out)
+}
+
+func executeDBCommand(ctx context.Context, s *store.Store, sub string, rest []string) (any, error) {
+	switch sub {
+	case "compact-vis":
+		fs := flag.NewFlagSet("db compact-vis", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		apply := fs.Bool("apply", false, "Apply compaction changes (default is read-only dry-run)")
+		prune := fs.Bool("prune", false, "After verified backfill, delete redundant rows from pm_hg_vis")
+		vacuumFull := fs.Bool("vacuum-full", false, "Run VACUUM FULL pm_hg_vis after --prune to reclaim OS disk space")
+		swap := fs.Bool("swap", false, "After verified backfill, atomically swap pm_hg_vis (maintenance window; avoids DELETE WAL)")
+		dropBackup := fs.Bool("drop-backup", false, "Drop pm_hg_vis_legacy_backup immediately after --swap (default keeps backup)")
+		scope := fs.String("scope", "", "Optional scope filter (empty = all scopes)")
+		session := fs.String("session", "", "Optional session_id filter")
+		minRows := fs.Int("min-vis-rows", 2, "Minimum explicit pm_hg_vis rows per session to consider")
+		maxSessions := fs.Int("max-sessions", 0, "Optional batch cap on number of sessions (0 = all)")
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+
+		if (*prune || *vacuumFull || *swap || *dropBackup) && !*apply {
+			return nil, errors.New("--prune, --vacuum-full, --swap, and --drop-backup require --apply")
+		}
+		if *prune && *swap {
+			return nil, errors.New("choose either --prune or --swap, not both")
+		}
+		if *vacuumFull && !*prune {
+			return nil, errors.New("--vacuum-full requires --prune")
+		}
+		if *dropBackup && !*swap {
+			return nil, errors.New("--drop-backup requires --swap")
+		}
+		if *swap && (strings.TrimSpace(*scope) != "" || strings.TrimSpace(*session) != "" || *maxSessions > 0) {
+			return nil, errors.New("--swap rewrites pm_hg_vis for the entire database and cannot be combined with --scope, --session, or --max-sessions; run filtered --apply backfill batches first, then run --apply --swap without filters")
+		}
+		rep, err := s.PG().CompactHistoricalVis(ctx, pgstore.CompactVisOptions{
+			Scope:       *scope,
+			SessionID:   *session,
+			MinVisRows:  *minRows,
+			MaxSessions: *maxSessions,
+			DryRun:      !*apply,
+			PruneLegacy: *apply && *prune,
+			VacuumFull:  *apply && *prune && *vacuumFull,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if *apply && *swap {
+			swapRep, err := s.PG().SwapCompactedVisTable(ctx, *dropBackup)
+			if err != nil {
+				return nil, fmt.Errorf("swap: %w", err)
+			}
+			return map[string]any{
+				"compaction": rep,
+				"swap":       swapRep,
+			}, nil
+		}
+		return rep, nil
+	case "rehydrate-vis":
+		fs := flag.NewFlagSet("db rehydrate-vis", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		apply := fs.Bool("apply", false, "Confirm rehydrating compact vis specs back into pm_hg_vis for legacy rollback")
+		scope := fs.String("scope", "", "Optional scope filter (empty = all scopes)")
+		session := fs.String("session", "", "Optional session_id filter")
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		if !*apply {
+			return nil, errors.New("rehydrate-vis writes expanded rows into pm_hg_vis; pass --apply to confirm")
+		}
+		return s.PG().RehydrateHistoricalVis(ctx, *scope, *session)
+	case "restore-vis-backup":
+		fs := flag.NewFlagSet("db restore-vis-backup", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		apply := fs.Bool("apply", false, "Confirm swapping pm_hg_vis_legacy_backup back into pm_hg_vis")
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		if !*apply {
+			return nil, errors.New("restore-vis-backup replaces pm_hg_vis with pm_hg_vis_legacy_backup; pass --apply to confirm")
+		}
+		if err := s.PG().RestoreSwappedVisBackup(ctx); err != nil {
+			return nil, err
+		}
+		return map[string]any{"restored": true, "table": "pm_hg_vis"}, nil
+	default:
+		return nil, fmt.Errorf("unknown db subcommand %q (expected compact-vis|rehydrate-vis|restore-vis-backup)", sub)
 	}
 }
 

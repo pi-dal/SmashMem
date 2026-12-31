@@ -50,6 +50,10 @@ func New(db *pgxpool.Pool, scope string) *Store {
 		adapters:  map[string]AdapterInfo{},
 		projCache: newProjVerifyCache(),
 	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("SMASHMEM_LEGACY_VIS")), "1") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("SMASHMEM_LEGACY_VIS")), "true") {
+		s.pg.SetCompactVisDisabled(true)
+	}
 	s.registerBuiltinAnalyzers()
 	return s
 }
@@ -77,6 +81,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	} else {
 		if err := s.upgradePMSchema46(ctx); err != nil {
 			return fmt.Errorf("upgrade pm_* schema to #47: %w", err)
+		}
+		if err := s.pg.UpgradeVisCompactSchema(ctx); err != nil {
+			return fmt.Errorf("upgrade pm_* schema for compact vis: %w", err)
 		}
 	}
 	if _, err := s.db.Exec(ctx, smSchemaSQL); err != nil {

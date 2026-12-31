@@ -846,12 +846,13 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 		}
 	}
 
-	// 6. Intra-E Execution Hyperedges (pm_hg_vis -> pm_hg_out) — mechanical execution facts.
-	// Always scope by session_id so PostgreSQL uses (scope, session_id, ...) indexes
-	// instead of scanning pm_hg_vis (which can hold hundreds of millions of rows).
+	// 6. Intra-E Execution Hyperedges (Vis(m) -> Out(m)) — mechanical execution facts.
+	// Resolve via pgstore.HyperedgeVis per session so both compact (pm_hg_vis_specs/deltas)
+	// and legacy (pm_hg_vis) storage are covered without scanning hundreds of millions of rows.
 	if opt.IncludeE {
 		var eRawIDs []string
 		eSessSet := map[string]struct{}{}
+		eRawBySess := map[string]map[string]struct{}{}
 		var eSessions []string
 		for _, n := range res.Nodes {
 			if n.Layer == "E" {
@@ -861,28 +862,64 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 						eSessSet[sess] = struct{}{}
 						eSessions = append(eSessions, sess)
 					}
+					if eRawBySess[sess] == nil {
+						eRawBySess[sess] = map[string]struct{}{}
+					}
+					eRawBySess[sess][n.RawID] = struct{}{}
 				}
 			}
 		}
 		if len(eRawIDs) > 0 && len(eSessions) > 0 {
-			hrows, err := s.db.Query(ctx, `
-				SELECT v.session_id, v.artifact_id, o.artifact_id
-				FROM pm_hg_out o
-				JOIN pm_hg_vis v ON v.scope=o.scope AND v.session_id=o.session_id AND v.edge_id=o.edge_id
-				WHERE o.scope=$1 AND o.session_id=ANY($3) AND o.artifact_id=ANY($2)
-					AND v.session_id=ANY($3) AND v.artifact_id=ANY($2)`, s.scope, eRawIDs, eSessions)
+			type outLink struct {
+				edgeID string
+				outID  string
+			}
+			outBySess := map[string][]outLink{}
+			edgesBySess := map[string][]string{}
+			seenEdge := map[string]map[string]bool{}
+			orows, err := s.db.Query(ctx, `
+				SELECT session_id, edge_id, artifact_id
+				FROM pm_hg_out
+				WHERE scope=$1 AND session_id=ANY($3) AND artifact_id=ANY($2)
+				ORDER BY session_id, edge_id, artifact_id`, s.scope, eRawIDs, eSessions)
 			if err == nil {
-				for hrows.Next() {
-					var sess, visID, outID string
-					if hrows.Scan(&sess, &visID, &outID) == nil {
+				for orows.Next() {
+					var sess, eid, outID string
+					if orows.Scan(&sess, &eid, &outID) == nil {
+						outBySess[sess] = append(outBySess[sess], outLink{edgeID: eid, outID: outID})
+						if seenEdge[sess] == nil {
+							seenEdge[sess] = map[string]bool{}
+						}
+						if !seenEdge[sess][eid] {
+							seenEdge[sess][eid] = true
+							edgesBySess[sess] = append(edgesBySess[sess], eid)
+						}
+					}
+				}
+				orows.Close()
+			}
+			for _, sess := range eSessions {
+				eids := edgesBySess[sess]
+				if len(eids) == 0 {
+					continue
+				}
+				visMap, verr := s.pg.HyperedgeVis(ctx, s.scope, sess, eids)
+				if verr != nil {
+					continue
+				}
+				allowed := eRawBySess[sess]
+				for _, ol := range outBySess[sess] {
+					for _, visID := range visMap[ol.edgeID] {
+						if _, ok := allowed[visID]; !ok {
+							continue
+						}
 						before := len(res.Edges)
-						addEdge(ExecutionNodeID(sess, visID), ExecutionNodeID(sess, outID), "vis_to_out", false, false, "#0c6c86")
+						addEdge(ExecutionNodeID(sess, visID), ExecutionNodeID(sess, ol.outID), "vis_to_out", false, false, "#0c6c86")
 						if len(res.Edges) > before {
 							res.Edges[before].Origin = "execution"
 						}
 					}
 				}
-				hrows.Close()
 			}
 			drows, err := s.db.Query(ctx, `
 				SELECT parent_session_id, parent_call_id, parent_return_id, child_session_id, child_terminal_id
