@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -1023,27 +1024,167 @@ var ErrThreadWithheld = errors.New("conversation withheld because execution evid
 
 // The kernel limits gate calls to one page. Never return a partial decision
 // on a gate error, and never treat a missing projection as verified.
+//
+// For large threads (>32 projections), depth-0 projections sharing a source_id have
+// identical entryCitingEntries sets under GateEntryAware (all active head entries
+// citing any projection of that source_id). We verify every depth-0 projection's
+// source existence, non-withdrawal, byte bounds, and SHA-256 digest in memory from
+// one batch read, then delegate one depth-0 representative per distinct source_id
+// (plus every depth>0 child projection) to s.pg.Gate(GateEntryAware).
 func (s *Store) admittedProjections(ctx context.Context, ids []string) (map[string]bool, error) {
 	lim := pgstore.DefaultGateLimits()
 	ok := make(map[string]bool, len(ids))
-	var candidates []pgstore.Candidate
+	unique := make([]string, 0, len(ids))
 	for _, id := range ids {
 		if _, seen := ok[id]; seen || id == "" {
 			continue
 		}
 		ok[id] = false
-		candidates = append(candidates, pgstore.Candidate{Projection: id})
+		unique = append(unique, id)
 	}
-	for len(candidates) > 0 {
-		page := candidates[:min(len(candidates), lim.MaxCandidates)]
-		allowed, err := s.pg.Gate(ctx, s.scope, page, pgstore.GateEntryAware, lim)
+	if len(unique) == 0 {
+		return ok, nil
+	}
+
+	runGate := func(cands []pgstore.Candidate) (map[string]bool, error) {
+		res := make(map[string]bool, len(cands))
+		for len(cands) > 0 {
+			page := cands[:min(len(cands), lim.MaxCandidates)]
+			allowed, err := s.pg.Gate(ctx, s.scope, page, pgstore.GateEntryAware, lim)
+			if err != nil {
+				return nil, err
+			}
+			for i, c := range page {
+				res[c.Projection] = allowed[i]
+			}
+			cands = cands[len(page):]
+		}
+		return res, nil
+	}
+
+	if len(unique) <= 32 {
+		cands := make([]pgstore.Candidate, len(unique))
+		for i, id := range unique {
+			cands[i] = pgstore.Candidate{Projection: id}
+		}
+		gated, err := runGate(cands)
 		if err != nil {
 			return nil, err
 		}
-		for i, c := range page {
-			ok[c.Projection] = allowed[i]
+		for id, v := range gated {
+			ok[id] = v
 		}
-		candidates = candidates[len(page):]
+		return ok, nil
+	}
+
+	type projRow struct {
+		id       string
+		sourceID string
+		parentID string
+		start    int
+		end      int
+		digest   []byte
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT projection_id, source_id, COALESCE(parent_projection_id, ''), byte_start, byte_end, digest
+		FROM pm_projections
+		WHERE scope=$1 AND projection_id = ANY($2)`, s.scope, unique)
+	if err != nil {
+		return nil, err
+	}
+	var rootRows []projRow
+	var childIDs []string
+	sourceSet := map[string]bool{}
+	for rows.Next() {
+		var r projRow
+		if err := rows.Scan(&r.id, &r.sourceID, &r.parentID, &r.start, &r.end, &r.digest); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if r.parentID != "" {
+			childIDs = append(childIDs, r.id)
+		} else {
+			rootRows = append(rootRows, r)
+			sourceSet[r.sourceID] = true
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	validBySource := map[string][]string{}
+	if len(sourceSet) > 0 {
+		sourceIDs := make([]string, 0, len(sourceSet))
+		for sid := range sourceSet {
+			sourceIDs = append(sourceIDs, sid)
+		}
+		type srcRow struct {
+			withdrawn bool
+			body      []byte
+		}
+		sources := map[string]srcRow{}
+		srows, err := s.db.Query(ctx, `
+			SELECT source_id, withdrawn, body
+			FROM pm_sources
+			WHERE scope=$1 AND source_id = ANY($2)`, s.scope, sourceIDs)
+		if err != nil {
+			return nil, err
+		}
+		for srows.Next() {
+			var sid string
+			var sr srcRow
+			if err := srows.Scan(&sid, &sr.withdrawn, &sr.body); err != nil {
+				srows.Close()
+				return nil, err
+			}
+			sources[sid] = sr
+		}
+		srows.Close()
+		if err := srows.Err(); err != nil {
+			return nil, err
+		}
+
+		for _, r := range rootRows {
+			sr, exists := sources[r.sourceID]
+			if !exists || sr.withdrawn || r.start < 0 || r.end <= r.start || r.end > len(sr.body) {
+				continue
+			}
+			sum := sha256.Sum256(sr.body[r.start:r.end])
+			if !bytes.Equal(sum[:], r.digest) {
+				continue
+			}
+			validBySource[r.sourceID] = append(validBySource[r.sourceID], r.id)
+		}
+	}
+
+	repToSource := map[string]string{}
+	gateCands := make([]pgstore.Candidate, 0, len(validBySource)+len(childIDs))
+	for sid, pids := range validBySource {
+		rep := pids[0]
+		repToSource[rep] = sid
+		gateCands = append(gateCands, pgstore.Candidate{Projection: rep})
+	}
+	for _, cid := range childIDs {
+		gateCands = append(gateCands, pgstore.Candidate{Projection: cid})
+	}
+	if len(gateCands) == 0 {
+		return ok, nil
+	}
+
+	gated, err := runGate(gateCands)
+	if err != nil {
+		return nil, err
+	}
+	for rep, sid := range repToSource {
+		if gated[rep] {
+			for _, pid := range validBySource[sid] {
+				ok[pid] = true
+			}
+		}
+	}
+	for _, cid := range childIDs {
+		ok[cid] = gated[cid]
 	}
 	return ok, nil
 }

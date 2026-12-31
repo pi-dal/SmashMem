@@ -12,7 +12,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/config"
 )
 
-var version = "0.1.16"
+var version = "0.1.17"
 
 func main() {
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-V" || os.Args[1] == "version") {

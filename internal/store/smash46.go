@@ -333,6 +333,18 @@ func (s *Store) ThreadRewoundContrasts(ctx context.Context, threadID string) ([]
 		return nil, err
 	}
 
+	// Fast-path: a rewound branch contrast requires at least one inactive hyperedge in this session.
+	// Skipping ExtractRewoundBranchContrasts when none exist avoids loading millions of pm_hg_vis rows
+	// on linear mega-sessions (e.g. Codex/Claude/Agy).
+	var hasInactive bool
+	if qerr := s.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pm_hg_hyperedges
+			WHERE scope=$1 AND session_id=$2 AND branch_state='inactive'
+		)`, s.scope, sessionID).Scan(&hasInactive); qerr == nil && !hasInactive {
+		return []RewoundContrastItem{}, nil
+	}
+
 	contrasts, err := s.pg.ExtractRewoundBranchContrasts(ctx, s.scope, sessionID)
 	if err != nil {
 		return nil, err
