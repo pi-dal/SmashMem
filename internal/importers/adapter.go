@@ -1970,10 +1970,14 @@ func (m *Manager) StartWatcher(ctx context.Context) error {
 		timer := time.NewTimer(time.Hour)
 		timer.Stop()
 		// fsnotify delivers live updates immediately; keep periodic safety rescan
-		// low-frequency (10m) to minimize idle disk & battery wakeups.
+		// low-frequency (10m) and throttle repeated writes to already-seen active
+		// session files (60s cooldown) so streaming agents do not trigger continuous
+		// multi-MB re-snapshots and pm_hg_vis write storms.
 		rescan := time.NewTicker(10 * time.Minute)
 		defer rescan.Stop()
 		pending := false
+		seenFiles := map[string]time.Time{}
+		const activeFileCooldown = 60 * time.Second
 		for {
 			select {
 			case <-ctx.Done():
@@ -1987,11 +1991,22 @@ func (m *Manager) StartWatcher(ctx context.Context) error {
 				if ev.Has(fsnotify.Create) {
 					if st, err := os.Stat(ev.Name); err == nil && st.IsDir() {
 						addTree(ev.Name)
+						continue
 					}
 				}
+				now := time.Now()
+				lastSeen, alreadySeen := seenFiles[ev.Name]
+				if alreadySeen && now.Sub(lastSeen) < activeFileCooldown {
+					continue
+				}
+				seenFiles[ev.Name] = now
 				if !pending {
 					pending = true
-					timer.Reset(2500 * time.Millisecond)
+					delay := 2 * time.Second
+					if alreadySeen {
+						delay = 10 * time.Second
+					}
+					timer.Reset(delay)
 				}
 			case <-watcher.Errors:
 			case <-rescan.C:
