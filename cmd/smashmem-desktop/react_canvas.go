@@ -161,15 +161,28 @@ func (s *reactCanvasState) sync(
 	}
 
 	// Refresh orbit colors & titles for active appearance.
+	// On large merged galaxies (>60 orbits), measure orbit titles lazily to avoid
+	// shaping thousands of off-screen strings on first frame.
+	eagerOrbitMeasure := len(s.orbits) <= 60
 	for oi := range s.orbits {
 		ob := &s.orbits[oi]
 		ob.color = clusterTintColor(p, oi)
 		if ob.fittedTitle == "" && ob.title != "" {
-			ob.fittedTitle, ob.titleWidth = fitGraphLabel(c, ob.title, 156, 12, 500)
+			if eagerOrbitMeasure || ob.threadID == focusedThread {
+				ob.fittedTitle, ob.titleWidth = fitGraphLabel(c, ob.title, 156, 12, 500)
+			} else {
+				t := ob.title
+				if r := []rune(t); len(r) > 22 {
+					t = string(r[:21]) + "…"
+				}
+				ob.fittedTitle = t
+				ob.titleWidth = float32(len([]rune(t))) * 12 * 0.58
+			}
 		}
 	}
 
 	multi := len(s.orbits) > 1
+	eagerNodeMeasure := len(s.nodes) <= 250
 	for i := range s.nodes {
 		nd := &s.nodes[i]
 		nd.muted = memoryMode && !nd.data.Retained
@@ -196,10 +209,12 @@ func (s *reactCanvasState) sync(
 			nd.radius = 9.5 * scale
 		}
 
-		lbl := reactShortCanvasLabel(nd.data)
-		if nd.measuredFor != lbl {
-			nd.shortLabel, nd.labelWidth = fitGraphLabel(c, lbl, 140, 12, 500)
-			nd.measuredFor = lbl
+		if eagerNodeMeasure || nd.selected || nd.hovered || (focusedThread != "" && nd.data.ThreadID == focusedThread) {
+			lbl := reactShortCanvasLabel(nd.data)
+			if nd.measuredFor != lbl {
+				nd.shortLabel, nd.labelWidth = fitGraphLabel(c, lbl, 140, 12, 500)
+				nd.measuredFor = lbl
+			}
 		}
 	}
 }
@@ -301,27 +316,55 @@ func (s *reactCanvasState) rebuild(p deskColors, rg store.ReActGraph, hidePruned
 	multi := len(orbits) > 1
 	// Position each session's orbital center:
 	// - Single session: centered at (0, 0, 0).
-	// - Multiple sessions: arranged evenly around a grand constellation ring
-	//   so all sessions coexist harmoniously without overlap.
+	// - Small merged set (<=12): grand constellation ring.
+	// - Large merged galaxy (>12, up to thousands of sessions): compact Phyllotaxis
+	//   golden-angle spiral so all sessions fill 2D space cleanly without overlap.
 	if multi {
 		count := len(orbits)
-		grandR := clampF(165+float64(count)*26, 210, 420)
-		if count == 2 {
-			grandR = 178
-		}
-		for oi := range orbits {
-			ang := -math.Pi/2 + float64(oi)/float64(count)*2*math.Pi
-			orbits[oi].cx = math.Cos(ang) * grandR
-			orbits[oi].cy = math.Sin(ang) * grandR
-			tier := 0.0
-			if count > 1 {
-				frac := float64(oi)/float64(count-1)*2.0 - 1.0
-				if oi%2 == 1 {
-					frac = -frac * 0.7
-				}
-				tier = frac * 78.0
+		if count <= 12 {
+			grandR := clampF(165+float64(count)*26, 210, 460)
+			if count == 2 {
+				grandR = 178
 			}
-			orbits[oi].cz = tier
+			for oi := range orbits {
+				ang := -math.Pi/2 + float64(oi)/float64(count)*2*math.Pi
+				orbits[oi].cx = math.Cos(ang) * grandR
+				orbits[oi].cy = math.Sin(ang) * grandR
+				tier := 0.0
+				if count > 1 {
+					frac := float64(oi)/float64(count-1)*2.0 - 1.0
+					if oi%2 == 1 {
+						frac = -frac * 0.7
+					}
+					tier = frac * 78.0
+				}
+				orbits[oi].cz = tier
+			}
+		} else {
+			const goldenAngle = 2.399963229728653
+			spacing := 210.0
+			if count > 200 {
+				spacing = 175.0
+			}
+			for oi := range orbits {
+				rad := spacing * math.Sqrt(float64(oi)+0.65)
+				ang := float64(oi) * goldenAngle
+				orbits[oi].cx = math.Cos(ang) * rad
+				orbits[oi].cy = math.Sin(ang) * rad
+				orbits[oi].cz = float64((oi%7)-3) * 32.0
+			}
+		}
+	}
+
+	// Pre-bucket intra-session edges once so ranking is O(E) instead of O(S * E).
+	orbitEdges := make([][]int, len(orbits))
+	for ei, e := range edges {
+		if e.data.Kind == "continues" {
+			continue
+		}
+		oi := nodes[e.srcIdx].sessionIdx
+		if oi >= 0 && oi < len(orbits) && nodes[e.dstIdx].sessionIdx == oi {
+			orbitEdges[oi] = append(orbitEdges[oi], ei)
 		}
 	}
 
@@ -334,12 +377,12 @@ func (s *reactCanvasState) rebuild(p deskColors, rg store.ReActGraph, hidePruned
 		}
 
 		// Local longest-path rank within this session.
-		for pass := 0; pass < len(ob.members)+2; pass++ {
+		localE := orbitEdges[oi]
+		maxPasses := min(len(ob.members)+2, 32)
+		for pass := 0; pass < maxPasses; pass++ {
 			changed := false
-			for _, e := range edges {
-				if e.data.Kind == "continues" || !memberSet[e.srcIdx] || !memberSet[e.dstIdx] {
-					continue
-				}
+			for _, ei := range localE {
+				e := edges[ei]
 				if nodes[e.dstIdx].rank < nodes[e.srcIdx].rank+1 {
 					nodes[e.dstIdx].rank = nodes[e.srcIdx].rank + 1
 					changed = true
@@ -597,8 +640,17 @@ func (s *reactCanvasState) advance(now time.Time, w, h float64) bool {
 func (s *reactCanvasState) screenRadius(i int) float64 {
 	r := s.nodes[i].radius
 	if s.is3D {
-		persp := s.screenPts[i].scale / math.Max(0.25, s.zoom)
+		persp := s.screenPts[i].scale / math.Max(0.005, s.zoom)
 		r *= clampF(persp, 0.65, 1.4)
+	}
+	if s.zoom < 0.28 {
+		t := clampF(s.zoom/0.28, 0.0, 1.0)
+		r *= 0.25 + 0.35*t
+		minR := 1.4 + 2.1*t
+		if s.nodes[i].selected || s.nodes[i].hovered {
+			minR = math.Max(minR, 4.5)
+		}
+		return math.Max(minR, r)
 	}
 	r *= clampF(s.zoom, 0.58, 1.25)
 	return math.Max(3.5, r)
@@ -655,6 +707,21 @@ func (s *reactCanvasState) minAllowedZoom() float64 {
 		lo = s.fitZoom * 0.35
 	}
 	return math.Max(0.005, lo)
+}
+
+func (s *reactCanvasState) Zoom() float32 {
+	if s.zoom <= 0 {
+		return 1
+	}
+	return float32(s.zoom)
+}
+
+func (s *reactCanvasState) ZoomBy(factor float64) {
+	if !s.ready || s.width <= 0 || s.height <= 0 {
+		return
+	}
+	s.userInteracted = true
+	s.zoomAt(s.width/2, s.height/2, factor, true)
 }
 
 func (s *reactCanvasState) zoomAt(x, y, factor float64, animated bool) {
@@ -830,15 +897,41 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		}
 	}
 
-	orbitTitleBoxes := make([]ui.Rect, 0, len(s.orbits))
+	vpMinX, vpMaxX := ox-40, ox+float64(r.W)+40
+	vpMinY, vpMaxY := oy-40, oy+float64(r.H)+40
+	massiveGalaxy := len(s.orbits) > 60 && s.zoom < 0.55
+
+	orbitTitleBoxes := make([]ui.Rect, 0, min(len(s.orbits), 32))
+	const maxOrbitTitles = 24
 	for oi := range s.orbits {
 		ob := &s.orbits[oi]
 		otherBlurred := hasSessionFocus && ob.threadID != activeThread
 		isFocusedOrbit := hasSessionFocus && ob.threadID == activeThread
 
+		cPt := s.projectPoint(ob.cx, ob.cy, ob.cz)
+		scx, scy := cPt.sx+ox, cPt.sy+oy
+		haloR := ob.outerRingR + 24
+		screenHaloR := haloR * cPt.scale
+		if scx+screenHaloR < vpMinX || scx-screenHaloR > vpMaxX || scy+screenHaloR < vpMinY || scy-screenHaloR > vpMaxY {
+			continue
+		}
+
+		// Fast GPU circle LOD for distant unfocused mini-orbits in massive galaxies.
+		if massiveGalaxy && !isFocusedOrbit {
+			fillA := float32(0.08)
+			if s.dark {
+				fillA = 0.11
+			}
+			if otherBlurred {
+				fillA = 0.02
+			}
+			rad := math.Max(3.0, screenHaloR)
+			pt.Fill(ui.Rect{X: float32(scx - rad), Y: float32(scy - rad), W: float32(2 * rad), H: float32(2 * rad)}, ob.color.Alpha(fillA), float32(rad))
+			continue
+		}
+
 		if multi {
 			// Soft enclosing session halo circle + delicate inner LLM orbit ring.
-			haloR := ob.outerRingR + 24
 			halo := new(ui.Path)
 			topY := math.Inf(1)
 			topX := 0.0
@@ -876,7 +969,7 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			pt.StrokePath(halo, 1, ob.color.Alpha(strokeA))
 
 			// Session title cleanly above its orbital halo (hidden/faded on blurred other sessions).
-			if ob.fittedTitle != "" && !otherBlurred {
+			if ob.fittedTitle != "" && !otherBlurred && (isFocusedOrbit || len(orbitTitleBoxes) < maxOrbitTitles) {
 				lx := float32(topX) - ob.titleWidth/2
 				ly := float32(topY) - 22
 				minLX := float32(ox + 12)
@@ -884,12 +977,24 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 				if maxLX >= minLX {
 					lx = max(minLX, min(maxLX, lx))
 				}
-				col := ob.color.Mix(p.Muted, 0.30)
-				if isFocusedOrbit {
-					col = p.Ink
+				box := ui.Rect{X: lx - 6, Y: ly - 4, W: ob.titleWidth + 12, H: 20}
+				collides := false
+				if !isFocusedOrbit {
+					for _, prev := range orbitTitleBoxes {
+						if rectsOverlap(box, prev) {
+							collides = true
+							break
+						}
+					}
 				}
-				pt.RichText(lx, ly, 0, ui.Span{Text: ob.fittedTitle, Size: 12, Weight: 500, Color: col})
-				orbitTitleBoxes = append(orbitTitleBoxes, ui.Rect{X: lx - 6, Y: ly - 4, W: ob.titleWidth + 12, H: 20})
+				if !collides {
+					col := ob.color.Mix(p.Muted, 0.30)
+					if isFocusedOrbit {
+						col = p.Ink
+					}
+					pt.RichText(lx, ly, 0, ui.Span{Text: ob.fittedTitle, Size: 12, Weight: 500, Color: col})
+					orbitTitleBoxes = append(orbitTitleBoxes, box)
+				}
 			}
 		}
 
@@ -923,14 +1028,36 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		spA, spB := s.screenPts[e.srcIdx], s.screenPts[e.dstIdx]
 		x0, y0 := spA.sx+ox, spA.sy+oy
 		x1, y1 := spB.sx+ox, spB.sy+oy
+		if (x0 < vpMinX && x1 < vpMinX) || (x0 > vpMaxX && x1 > vpMaxX) ||
+			(y0 < vpMinY && y1 < vpMinY) || (y0 > vpMaxY && y1 > vpMaxY) {
+			continue
+		}
 
 		ob := &s.orbits[src.sessionIdx]
-		cPt := s.projectPoint(ob.cx, ob.cy, ob.cz)
-		centerX, centerY := cPt.sx+ox, cPt.sy+oy
-
 		isMuted := src.muted || dst.muted
 		otherSessionBlurred := hasSessionFocus && (src.data.ThreadID != activeThread || dst.data.ThreadID != activeThread)
 		touchesFocusNode := focusNode >= 0 && (e.srcIdx == focusNode || e.dstIdx == focusNode)
+
+		if massiveGalaxy && !touchesFocusNode && (!hasSessionFocus || otherSessionBlurred) {
+			if e.data.Kind == "continues" {
+				continue
+			}
+			dx, dy := x1-x0, y1-y0
+			if dx*dx+dy*dy < 9.0 {
+				continue
+			}
+			col := p.Ink.Alpha(0.18)
+			if otherSessionBlurred {
+				col = p.Border.Alpha(0.05)
+			} else if e.data.Kind == "function" {
+				col = p.Warn.Alpha(0.38)
+			}
+			drawSegment(pt, x0, y0, x1, y1, 0.9, col)
+			continue
+		}
+
+		cPt := s.projectPoint(ob.cx, ob.cy, ob.cz)
+		centerX, centerY := cPt.sx+ox, cPt.sy+oy
 
 		var col ui.Color
 		var width float32
@@ -1056,6 +1183,9 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		sp := s.screenPts[i]
 		cx, cy := sp.sx+ox, sp.sy+oy
 		rad := s.screenRadius(i)
+		if cx+rad < vpMinX || cx-rad > vpMaxX || cy+rad < vpMinY || cy-rad > vpMaxY {
+			continue
+		}
 		otherBlurred := hasSessionFocus && nd.data.ThreadID != activeThread
 		dimmed := nd.muted || otherBlurred || (!hasSessionFocus && focusNode >= 0 && !touchedNode[i])
 

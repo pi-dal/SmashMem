@@ -164,8 +164,14 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 
 func (a *application) fetchReAct(mode, threadID string) (store.ReActGraph, error) {
 	var rg store.ReActGraph
-	path := fmt.Sprintf("/api/v1/graph/react?mode=%s&sessions=20&per_session=12&thread_id=%s",
-		url.QueryEscape(mode), url.QueryEscape(threadID))
+	var path string
+	if strings.TrimSpace(threadID) == "" {
+		path = fmt.Sprintf("/api/v1/graph/react?mode=%s&sessions=10000&per_session=12",
+			url.QueryEscape(mode))
+	} else {
+		path = fmt.Sprintf("/api/v1/graph/react?mode=%s&limit=2000&thread_id=%s",
+			url.QueryEscape(mode), url.QueryEscape(threadID))
+	}
 	err := a.getJSON(path, &rg)
 	return rg, err
 }

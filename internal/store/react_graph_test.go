@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -170,5 +171,65 @@ func TestBuildMergedReActGraphCombinesVisibleSessions(t *testing.T) {
 	}
 	if continuesCount != 1 {
 		t.Fatalf("expected 1 workspace continues bridge between s1 and s2, got %d", continuesCount)
+	}
+}
+
+func TestBuildMergedReActGraphSupportsMoreThan64Sessions(t *testing.T) {
+	srv, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srv.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srv.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "react-unbounded-test")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	const nSessions = 75
+	now := time.Now()
+	for i := 0; i < nSessions; i++ {
+		src := fmt.Sprintf("src-u-%03d", i)
+		sess := fmt.Sprintf("sess-u-%03d", i)
+		tid := fmt.Sprintf("pi:u-%03d", i)
+		if err := s.PG().PutSource(ctx, s.Scope(), src, []byte("payload "+tid)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PG().PutArtifact(ctx, s.Scope(), sess, pgstore.HGArtifact{ID: "q1", Kind: pgstore.HGMessage, Step: 1, Body: "Prompt " + tid}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PG().PutArtifact(ctx, s.Scope(), sess, pgstore.HGArtifact{ID: "t1", Kind: pgstore.HGToolCall, Step: 2, Body: "read_file foo.go"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PG().PutArtifact(ctx, s.Scope(), sess, pgstore.HGArtifact{ID: "m1", Kind: pgstore.HGMessage, Step: 3, Body: "Finished " + tid}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpsertThread(ctx, store.Thread{
+			ThreadID: tid, SourceKind: "pi", SourceID: src, SessionID: sess,
+			Title: "Session " + tid, Workspace: "/Users/dev/SmashMem", TurnCount: 3, ArtifactCount: 3,
+			UpdatedAt: now.Add(-time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, mode := range []string{"session", "memory"} {
+		merged, err := s.BuildMergedReActGraph(ctx, mode, 10000, 12)
+		if err != nil {
+			t.Fatalf("BuildMergedReActGraph(%s): %v", mode, err)
+		}
+		if len(merged.Sessions) != nSessions || merged.Stats.Sessions != nSessions {
+			t.Fatalf("mode=%s: expected all %d sessions without 20/64 cap, got %d", mode, nSessions, len(merged.Sessions))
+		}
+		if merged.Stats.Pruned < nSessions {
+			t.Fatalf("mode=%s: expected read_file tool_calls to be marked pruned, got pruned=%d", mode, merged.Stats.Pruned)
+		}
 	}
 }

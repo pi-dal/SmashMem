@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 
@@ -222,6 +223,26 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 			Children(func() {
 				sunbeam.Layer(sunbeam.Raised, func() {
 					a.graphDimSegmented(c, p)
+					if !a.graph3D && len(rg.Nodes) > 2 && (state.width == 0 || state.width >= 520) {
+						zoomOutBtn := ui.ButtonBase(c.Key("react-hud-zoom-out")).Size(28, 28).Radius(14).Center().Shrink(0).
+							Label("Zoom out").Tooltip("Zoom out").Cursor(ui.CursorPointer).OnClick(func() { state.ZoomBy(0.72) })
+						sunbeam.Face(c, zoomOutBtn).Children(func() {
+							ui.Icon(c, lucide.Minus()).Size(13, 13).TextColor(p.Ink)
+						})
+						if z := state.Zoom(); z > 0 {
+							pct := float64(z) * 100
+							label := fmt.Sprintf("%d%%", int(math.Round(pct)))
+							if pct < 10 {
+								label = fmt.Sprintf("%.1f%%", pct)
+							}
+							ui.Text(c, label).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).Padding(0, 2, 0, 2).SingleLine()
+						}
+						zoomInBtn := ui.ButtonBase(c.Key("react-hud-zoom-in")).Size(28, 28).Radius(14).Center().Shrink(0).
+							Label("Zoom in").Tooltip("Zoom in").Cursor(ui.CursorPointer).OnClick(func() { state.ZoomBy(1.38) })
+						sunbeam.Face(c, zoomInBtn).Children(func() {
+							ui.Icon(c, lucide.Plus()).Size(13, 13).TextColor(p.Ink)
+						})
+					}
 					if memoryMode {
 						label := "Show pruned"
 						if a.reactShowPruned {
@@ -929,7 +950,13 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 			ui.Text(c, "All recent sessions merged in one graph. Click any session or node to focus it and fade the rest.").FontSize(13).LineHeight(1.5).TextColor(p.Muted)
 		})
 		ui.Column(c).FillWidth().Gap(3).Children(func() {
+			const maxSessionRows = 120
+			shown := 0
 			for i, th := range rg.Sessions {
+				if shown >= maxSessionRows {
+					break
+				}
+				shown++
 				th := th
 				dotCol := clusterTintColor(p, i)
 				row := ui.Row(c.Key("ms-"+th.ThreadID)).FillWidth().AlignItems(ui.Start).Padding(9, 10).Radius(10).Gap(10).
@@ -953,6 +980,10 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 						ui.Text(c, meta).FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…")
 					})
 				})
+			}
+			if len(rg.Sessions) > shown {
+				ui.Text(c, fmt.Sprintf("Showing %d of %d sessions · click canvas to focus any session", shown, len(rg.Sessions))).
+					FontSize(12).TextColor(p.Muted).Padding(4, 6)
 			}
 		})
 		return
@@ -1090,7 +1121,13 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 
 	if len(rg.RecentThreads) > 0 {
 		ui.Column(c).FillWidth().Gap(3).Children(func() {
+			const maxRecentRows = 120
+			shown := 0
 			for _, th := range rg.RecentThreads {
+				if shown >= maxRecentRows && th.ThreadID != rg.Thread.ThreadID {
+					continue
+				}
+				shown++
 				th := th
 				active := th.ThreadID == rg.Thread.ThreadID
 				bg := ui.Transparent
@@ -1112,6 +1149,10 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 						ui.Text(c, fmt.Sprintf("%s · %d\u00A0steps", th.SourceKind, th.ArtifactCount)).FontSize(12).TextColor(p.Muted)
 					})
 				})
+			}
+			if len(rg.RecentThreads) > shown {
+				ui.Text(c, fmt.Sprintf("Showing %d of %d sessions", shown, len(rg.RecentThreads))).
+					FontSize(12).TextColor(p.Muted).Padding(4, 6)
 			}
 		})
 	}

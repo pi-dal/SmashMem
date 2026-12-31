@@ -935,8 +935,8 @@ func (s *Server) handleReActGraph(w http.ResponseWriter, r *http.Request) {
 	threadID := strings.TrimSpace(q.Get("thread_id"))
 	mode := q.Get("mode")
 	if threadID == "" && q.Get("merged") != "0" {
-		sessions := queryInt(r, "sessions", 10)
-		perSession := queryInt(r, "per_session", 10)
+		sessions := queryInt(r, "sessions", 10000)
+		perSession := queryInt(r, "per_session", 12)
 		g, err := s.store.BuildMergedReActGraph(r.Context(), mode, sessions, perSession)
 		if err != nil {
 			writeErr(w, 500, err)
@@ -946,7 +946,7 @@ func (s *Server) handleReActGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	offset := queryInt(r, "offset", 0)
-	limit := queryInt(r, "limit", 40)
+	limit := queryInt(r, "limit", 500)
 	g, err := s.store.BuildReActGraph(r.Context(), threadID, mode, offset, limit)
 	if err != nil {
 		if errors.Is(err, store.ErrSessionUnavailable) {
