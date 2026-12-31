@@ -128,7 +128,7 @@ func (s *Server) maybeRecordRESTHit(r *http.Request, start time.Time, in store.A
 func (s *Server) routes() {
 	// System & Inspectable API
 	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"status": "ok", "service": "smashmemd", "version": "0.1.23"})
+		writeJSON(w, 200, map[string]any{"status": "ok", "service": "smashmemd", "version": "0.1.24"})
 	})
 	s.mux.HandleFunc("GET /status", s.handleStatus)
 	s.mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
@@ -281,7 +281,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"status":           "ok",
 		"service":          "smashmemd",
-		"version":          "0.1.23",
+		"version":          "0.1.24",
 		"api_url":          s.cfg.APIBaseURL(),
 		"docs_url":         s.cfg.APIBaseURL() + "/docs",
 		"openapi_url":       s.cfg.APIBaseURL() + "/openapi.json",
