@@ -23,6 +23,9 @@ func main() {
 	_ = config.EnsureSaved(cfg)
 	a := newApplication(cfg.APIBaseURL())
 	a.inShell = true
+	a.page = pageGraph
+	a.history = []location{{page: pageGraph, graph: graphLocation{scope: "diary"}}}
+	a.historyIndex = 0
 	mygo.App.SetName("SmashMem")
 
 	var mainWin *mygo.Window

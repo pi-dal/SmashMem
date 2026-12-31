@@ -52,6 +52,7 @@ type reactSessionOrbit struct {
 type reactCanvasState struct {
 	initialized bool
 	topoKey     string
+	styleKey    string
 	is3D        bool
 	dark        bool
 
@@ -59,6 +60,7 @@ type reactCanvasState struct {
 	edges         []reactSimEdge
 	orbits        []reactSessionOrbit
 	screenPts     []projectedPoint
+	paintMask     []uint64
 	focusedThread string
 
 	panX, panY           float64
@@ -138,6 +140,7 @@ func (s *reactCanvasState) sync(
 	if key != s.topoKey {
 		s.rebuild(p, rg, hidePruned)
 		s.topoKey = key
+		s.styleKey = ""
 		s.ready = false
 		s.userInteracted = false
 		s.hovered = -1
@@ -159,6 +162,12 @@ func (s *reactCanvasState) sync(
 			s.fitCamera(s.reduceMotion)
 		}
 	}
+
+	sk := fmt.Sprintf("%s|%v|%v|%s|%s|%d", s.topoKey, dark, memoryMode, selectedID, focusedThread, s.hovered)
+	if sk == s.styleKey {
+		return
+	}
+	s.styleKey = sk
 
 	// Refresh orbit colors & titles for active appearance.
 	// On large merged galaxies (>60 orbits), measure orbit titles lazily to avoid
@@ -1178,6 +1187,19 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			return s.screenPts[order[a]].camZ > s.screenPts[order[b]].camZ
 		})
 	}
+	dedupNodes := len(s.nodes) > 1000 && s.zoom < 0.35
+	var rMaskCols int
+	if dedupNodes {
+		rMaskCols = int(r.W)/2 + 2
+		rMaskRows := int(r.H)/2 + 2
+		words := (rMaskCols*rMaskRows + 63) / 64
+		if cap(s.paintMask) < words {
+			s.paintMask = make([]uint64, words)
+		} else {
+			s.paintMask = s.paintMask[:words]
+			clear(s.paintMask)
+		}
+	}
 	for _, i := range order {
 		nd := s.nodes[i]
 		sp := s.screenPts[i]
@@ -1187,6 +1209,21 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			continue
 		}
 		otherBlurred := hasSessionFocus && nd.data.ThreadID != activeThread
+		if dedupNodes && !nd.selected && !nd.hovered && (!hasSessionFocus || otherBlurred) {
+			gx := int(sp.sx) / 2
+			gy := int(sp.sy) / 2
+			if gx >= 0 && gy >= 0 && gx < rMaskCols {
+				bit := gy*rMaskCols + gx
+				wIdx := bit >> 6
+				if wIdx >= 0 && wIdx < len(s.paintMask) {
+					m := uint64(1) << (uint(bit) & 63)
+					if s.paintMask[wIdx]&m != 0 {
+						continue
+					}
+					s.paintMask[wIdx] |= m
+				}
+			}
+		}
 		dimmed := nd.muted || otherBlurred || (!hasSessionFocus && focusNode >= 0 && !touchedNode[i])
 
 		if nd.data.Kind == "hyperedge" {

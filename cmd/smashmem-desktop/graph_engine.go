@@ -104,6 +104,7 @@ const (
 type clusterGraphState struct {
 	initialized bool
 	topoKey     uint64
+	styleKey    uint64
 	isRoot      bool
 	is3D        bool
 	dark        bool
@@ -113,6 +114,7 @@ type clusterGraphState struct {
 	edges     []simEdge
 	clusters  []simCluster
 	adj       [][]int
+	paintMask []uint64
 
 	// 2D & 3D camera state
 	panX, panY           float64
@@ -316,10 +318,13 @@ func (s *clusterGraphState) sync(
 		}
 		s.assign3DZ(isRoot)
 		s.simAlpha = 0.08
-		if s.reduceMotion || len(s.nodes) <= 3 {
+		// Large graphs (>200 nodes) are already clustered by deterministic initial
+		// ticks; mark settled immediately to avoid 100+ post-open GPU frames and save energy.
+		if s.reduceMotion || len(s.nodes) <= 3 || len(s.nodes) > 200 {
 			s.settled = true
 			s.simAlpha = 0
 		}
+		s.styleKey = 0
 	} else if modeChanged {
 		// Refit smoothly when switching between 2D and 3D so the whole
 		// constellation stays centered in the viewport.
@@ -335,7 +340,53 @@ func (s *clusterGraphState) sync(
 		}
 	}
 
-	s.applyStyling(c, p, route, selectedID, highlights)
+	sk := computeGraphStyleKey(s.topoKey, selectedID, highlights, dark, isRoot, route.focus, route.diary)
+	if sk != s.styleKey {
+		s.applyStyling(c, p, route, selectedID, highlights)
+		s.styleKey = sk
+	}
+}
+
+func computeGraphStyleKey(topo uint64, selectedID string, highlights map[string]bool, dark, isRoot bool, focus, diary string) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	for i := 0; i < 8; i++ {
+		buf[i] = byte(topo >> (i * 8))
+	}
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(selectedID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(focus))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(diary))
+	flags := byte(0)
+	if dark {
+		flags |= 1
+	}
+	if isRoot {
+		flags |= 2
+	}
+	_, _ = h.Write([]byte{flags})
+	// Order-independent XOR/sum accumulator for highlight map.
+	var hx, hs uint64
+	for id, on := range highlights {
+		if !on {
+			continue
+		}
+		v := uint64(hashID(id))
+		hx ^= v
+		hs += v
+	}
+	for i := 0; i < 8; i++ {
+		buf[i] = byte((hx ^ (hs << 1)) >> (i * 8))
+	}
+	_, _ = h.Write(buf[:])
+	out := h.Sum64()
+	if out == 0 {
+		out = 1
+	}
+	return out
 }
 
 func (s *clusterGraphState) rebuildTopology(p deskColors, route graphLocation, g store.ThreeLayerGraph) {
@@ -1921,7 +1972,11 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 		}
 		if massiveLOD && !isFocusEdge {
 			dx, dy := x1-x0, y1-y0
-			if dx*dx+dy*dy < 6.0 {
+			minLen2 := 6.0
+			if s.zoom < 0.35 && !e.interCluster {
+				minLen2 = 49.0 // Skip sub-7px interior leaf spokes when viewing whole galaxy
+			}
+			if dx*dx+dy*dy < minLen2 {
 				continue
 			}
 			drawSegment(pt, x0, y0, x1, y1, e.width, col)
@@ -1957,12 +2012,42 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 	}
 
 	// 3. Nodes: frustum-culled Sunbeam shaded solids + crisp concentric focus ring.
+	// On zoomed-out massive graphs (>1000 nodes), deduplicate tiny leaf dots landing
+	// on the exact same 2x2px screen cell to cut GPU overdraw without visual loss.
+	dedupPixels := len(s.nodes) > 1000 && s.zoom < 0.35
+	var maskCols int
+	if dedupPixels {
+		maskCols = int(r.W)/2 + 2
+		maskRows := int(r.H)/2 + 2
+		words := (maskCols*maskRows + 63) / 64
+		if cap(s.paintMask) < words {
+			s.paintMask = make([]uint64, words)
+		} else {
+			s.paintMask = s.paintMask[:words]
+			clear(s.paintMask)
+		}
+	}
 	for i, nd := range s.nodes {
 		sp := s.screenPts[i]
 		cx, cy := sp.sx+ox, sp.sy+oy
 		rad := s.nodeScreenRadius(i)
 		if cx+rad < vpMinX || cx-rad > vpMaxX || cy+rad < vpMinY || cy-rad > vpMaxY {
 			continue
+		}
+		if dedupPixels && !nd.selected && i != s.hovered && !nd.highlighted && !nd.isHub && nd.degree < 4 {
+			gx := int(sp.sx) / 2
+			gy := int(sp.sy) / 2
+			if gx >= 0 && gy >= 0 && gx < maskCols {
+				bit := gy*maskCols + gx
+				wIdx := bit >> 6
+				if wIdx >= 0 && wIdx < len(s.paintMask) {
+					m := uint64(1) << (uint(bit) & 63)
+					if s.paintMask[wIdx]&m != 0 {
+						continue
+					}
+					s.paintMask[wIdx] |= m
+				}
+			}
 		}
 		drawSunbeamNode(pt, cx, cy, rad, nd.fillColor, p.Ink, canvasBg, nd.selected, i == s.hovered, 0)
 	}

@@ -1969,7 +1969,9 @@ func (m *Manager) StartWatcher(ctx context.Context) error {
 		defer watcher.Close()
 		timer := time.NewTimer(time.Hour)
 		timer.Stop()
-		rescan := time.NewTicker(45 * time.Second)
+		// fsnotify delivers live updates immediately; keep periodic safety rescan
+		// low-frequency (10m) to minimize idle disk & battery wakeups.
+		rescan := time.NewTicker(10 * time.Minute)
 		defer rescan.Stop()
 		pending := false
 		for {
@@ -1989,7 +1991,7 @@ func (m *Manager) StartWatcher(ctx context.Context) error {
 				}
 				if !pending {
 					pending = true
-					timer.Reset(800 * time.Millisecond)
+					timer.Reset(2500 * time.Millisecond)
 				}
 			case <-watcher.Errors:
 			case <-rescan.C:

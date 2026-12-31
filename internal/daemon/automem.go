@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/pi-dal/smashmem/internal/llm"
 	"github.com/pi-dal/smashmem/internal/store"
 )
@@ -23,8 +24,8 @@ type AutoMemoryReport struct {
 // automatically, and Working Memory refreshes with zero manual approval bottleneck.
 func startAutoMemoryLoop(ctx context.Context, s *store.Store, llmSvc *llm.Service) {
 	go func() {
-		// Short initial delay so startup stays snappy and interactive.
-		initTimer := time.NewTimer(15 * time.Second)
+		// Defer first background pass so startup stays snappy and low-power.
+		initTimer := time.NewTimer(30 * time.Second)
 		defer initTimer.Stop()
 		select {
 		case <-ctx.Done():
@@ -33,7 +34,7 @@ func startAutoMemoryLoop(ctx context.Context, s *store.Store, llmSvc *llm.Servic
 		}
 		_, _ = RunAutoMemoryPass(ctx, s, llmSvc, 2, 4, 45*time.Second)
 
-		ticker := time.NewTicker(90 * time.Second)
+		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 		for {
 			select {
@@ -112,31 +113,49 @@ func RunAutoMemoryPass(
 	}
 
 	// 2. Auto-link recent visible Layer-D memories that have not yet run llm_links.
+	// Fetch a small ordered candidate window without calling per-row PL/pgSQL
+	// pm_entry_reason over all 8K+ docs, then verify Visible_T in one MVCC-cached batch.
+	candLimit := max(maxLinkDocs*8, 32)
 	mRows, err := s.DB().Query(ctx, `
-		SELECT d.doc_id
+		SELECT d.doc_id, d.head_revision, e.eid
 		FROM pm_documents d
 		JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
 		LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
 		WHERE d.scope=$1
 		  AND e.status='active'
-		  AND pm_entry_reason($1, e.doc_id, e.revision, e.eid) IS NULL
 		  AND NOT EXISTS (
 			SELECT 1 FROM sm_jobs j
 			WHERE j.scope=d.scope AND j.kind='llm_links' AND j.target=d.doc_id AND j.status='done'
 		  )
 		ORDER BY COALESCE(mm.created_at, now()) DESC, d.doc_id DESC
-		LIMIT $2`, s.Scope(), maxLinkDocs)
+		LIMIT $2`, s.Scope(), candLimit)
 	if err != nil {
 		return rep, err
 	}
-	var docs []string
+	var candAnchors []pgstore.Anchor
 	for mRows.Next() {
-		var doc string
-		if mRows.Scan(&doc) == nil {
-			docs = append(docs, doc)
+		var a pgstore.Anchor
+		if mRows.Scan(&a.Doc, &a.Revision, &a.EID) == nil {
+			candAnchors = append(candAnchors, a)
 		}
 	}
 	mRows.Close()
+
+	var docs []string
+	if len(candAnchors) > 0 {
+		reasons, rerr := s.EntryReasonsBatch(ctx, candAnchors)
+		if rerr != nil {
+			return rep, rerr
+		}
+		for _, a := range candAnchors {
+			if reasons[a] == "" {
+				docs = append(docs, a.Doc)
+				if len(docs) >= maxLinkDocs {
+					break
+				}
+			}
+		}
+	}
 
 	for _, doc := range docs {
 		if ctx.Err() != nil {

@@ -1091,6 +1091,12 @@ func (s *Store) admittedProjectionsFast(ctx context.Context, unique []string) (m
 	return ok, nil
 }
 
+// EntryReasonsBatch evaluates pm_entry_reason in batch using MVCC-verified
+// projection caching. Empty string means Visible_T.
+func (s *Store) EntryReasonsBatch(ctx context.Context, anchors []pgstore.Anchor) (map[pgstore.Anchor]string, error) {
+	return s.entryReasonsBatch(ctx, s.db, anchors)
+}
+
 // WarmVisibilityCache asynchronously populates the MVCC-bound SHA-256 cache for
 // active head memories so the first /status, Memories, and Diary Graph requests
 // after daemon boot avoid cold TOAST decompression latency.

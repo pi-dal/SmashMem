@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
@@ -224,6 +225,7 @@ type application struct {
 	agentHitDays         int
 	agentHitSelected     int64
 	agentHitAutoExpanded bool
+	livePollActive       atomic.Bool
 
 	// Write Guard
 	guardToolInput            string
@@ -319,6 +321,7 @@ func (a *application) frame(c *ui.Context) *ui.Theme {
 		case fn := <-a.events:
 			fn()
 		default:
+			a.livePollActive.Store(a.online && !a.booting && (a.page == pageAgents || (a.page == pageThreads && a.selectedThread != nil && a.threadVerified)))
 			return smashTheme(c)
 		}
 	}
@@ -654,6 +657,11 @@ func (a *application) startLiveActivityPoller() {
 					return
 				case <-tk.C:
 				}
+				// Zero wakeups / repaints when idle on Diary Graph, Home, Memories, or Settings
+				// so macOS App Nap & GPU idle sleep engage cleanly.
+				if !a.livePollActive.Load() {
+					continue
+				}
 				var curPage, agFilter, agQuery, tid string
 				var agDays int
 				var online, thVerified bool
@@ -777,7 +785,7 @@ func (a *application) refreshAll() {
 				a.bootStage = "Loading workspace…"
 			}
 			a.refreshCurrentPage()
-			if a.booting && a.page != pageHome {
+			if a.booting && a.page != pageHome && a.page != pageGraph {
 				a.finishBoot()
 			}
 		})

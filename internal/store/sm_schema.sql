@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS sm_jobs (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS sm_jobs_scope_idx ON sm_jobs (scope, created_at DESC);
+CREATE INDEX IF NOT EXISTS sm_jobs_scope_kind_target_idx ON sm_jobs (scope, kind, target, status, updated_at DESC);
 
 -- LLM Proposals queue (suggested memories / links anchored to M0/E before admission into D).
 CREATE TABLE IF NOT EXISTS sm_proposals (

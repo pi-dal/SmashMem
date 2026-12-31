@@ -109,11 +109,17 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 				a.reactFailed = true
 				a.graphFailed = true
 				a.errMsg = err.Error()
+				if a.booting && a.page == pageGraph {
+					a.finishBoot()
+				}
 				return
 			}
 			a.reactGraph = rg
 			a.reactState = reactCanvasState{}
 			a.reactFocusedThread = route.reactThread
+			if a.booting && a.page == pageGraph {
+				a.finishBoot()
+			}
 		})
 		return
 	}
@@ -135,15 +141,24 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 		if err != nil {
 			a.graphFailed = true
 			a.errMsg = err.Error()
+			if a.booting && a.page == pageGraph {
+				a.finishBoot()
+			}
 			return
 		}
 		if len(fallbackReAct.Nodes) > 0 {
 			a.reactGraph = fallbackReAct
 			a.reactState = reactCanvasState{}
 			a.reactFocusedThread = ""
+			if a.booting && a.page == pageGraph {
+				a.finishBoot()
+			}
 			return
 		}
 		a.graphData = g
+		if a.booting && a.page == pageGraph {
+			a.finishBoot()
+		}
 		for _, n := range g.Nodes {
 			if n.ID == route.selected && (!route.root() || route.anchor == "" || n.Properties["anchor"] == route.anchor) {
 				a.inspectNode(n.ID)
