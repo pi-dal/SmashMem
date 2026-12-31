@@ -100,6 +100,38 @@ func (svc *Service) tryBuildContrastiveProposals(
 	if len(pairs) == 0 {
 		return out, nil
 	}
+	// Bound ContrastBacktrace work on mega-sessions (10k+ turns): prefer newest pairs across distinct tools
+	// so repeated retries of the same tool never stall distillation for minutes.
+	const (
+		maxContrastPairsToCheck = 6
+		maxToolContrastDrafts   = 3
+	)
+	if len(pairs) > maxContrastPairsToCheck {
+		selectedPairs := make([]matchedPair, 0, maxContrastPairsToCheck)
+		seenTool := map[string]bool{}
+		// First pass (newest-first): one newest pair per distinct tool.
+		for i := len(pairs) - 1; i >= 0 && len(selectedPairs) < maxContrastPairsToCheck; i-- {
+			tn := pairs[i].ok.toolName
+			if !seenTool[tn] {
+				seenTool[tn] = true
+				selectedPairs = append(selectedPairs, pairs[i])
+			}
+		}
+		// Second pass (newest-first): fill remaining slots with newest pairs.
+		for i := len(pairs) - 1; i >= 0 && len(selectedPairs) < maxContrastPairsToCheck; i-- {
+			already := false
+			for _, sp := range selectedPairs {
+				if sp.ok.callArt.ID == pairs[i].ok.callArt.ID {
+					already = true
+					break
+				}
+			}
+			if !already {
+				selectedPairs = append(selectedPairs, pairs[i])
+			}
+		}
+		pairs = selectedPairs
+	}
 
 	dayDate := t.UpdatedAt.UTC().Format("2006-01-02")
 	if t.UpdatedAt.IsZero() || len(dayDate) != 10 {
@@ -116,8 +148,14 @@ func (svc *Service) tryBuildContrastiveProposals(
 	}
 	sessOpaque := toOpaqueKnowledgeID(t.SessionID, 64)
 
+	toolDraftsAdded := 0
 	for _, pair := range pairs {
-		diff, btErr := svc.store.PG().ContrastBacktrace(ctx, svc.store.Scope(), t.SessionID, pair.ok.callArt.ID, pair.fail.callArt.ID, 16*1024)
+		if toolDraftsAdded >= maxToolContrastDrafts || ctx.Err() != nil {
+			break
+		}
+		btCtx, btCancel := context.WithTimeout(ctx, 15*time.Second)
+		diff, btErr := svc.store.PG().ContrastBacktrace(btCtx, svc.store.Scope(), t.SessionID, pair.ok.callArt.ID, pair.fail.callArt.ID, 16*1024)
+		btCancel()
 		if btErr != nil {
 			continue
 		}
@@ -267,6 +305,7 @@ func (svc *Service) tryBuildContrastiveProposals(
 			projectionID: unionProjs[0],
 			manifest:     unionProjs,
 		})
+		toolDraftsAdded++
 	}
 	return out, nil
 }

@@ -265,7 +265,7 @@ func RunFeynmanBackfill(
 
 	// Phase 4: Refresh today's Working Memory brief when new knowledge landed or forced.
 	if ctx.Err() == nil && (opts.ForceBrief || rep.CommittedMemories > 0 || rep.CommittedLinks > 0) {
-		briefCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+		briefCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		if _, berr := llmSvc.RefreshWorkingMemory(briefCtx, ""); berr == nil {
 			rep.RefreshedBrief = true
 		} else if opts.LogError != nil {
