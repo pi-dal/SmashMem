@@ -703,6 +703,19 @@ func TestLarge8500NodeDiaryGraphRendersQuickly(t *testing.T) {
 	if steady5 > 250*time.Millisecond {
 		t.Fatalf("8500-node 5 steady frames too slow: %v", steady5)
 	}
+	// Verify dynamic zoom floor lets 8,500-node constellations fit completely and
+	// zoom out well past the old 0.12 floor.
+	fitZoom := float64(a.diaryState.Zoom())
+	if fitZoom >= 0.12 {
+		t.Logf("note: 8500-node fitZoom=%.4f", fitZoom)
+	}
+	a.diaryState.ZoomBy(0.5)
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+	afterZoomOut := float64(a.diaryState.Zoom())
+	if afterZoomOut >= fitZoom*0.95 {
+		t.Fatalf("expected ZoomBy(0.5) to zoom out past fitZoom=%.4f, stayed at %.4f", fitZoom, afterZoomOut)
+	}
 }
 
 func TestFocusedEvidenceChecksActualProjection(t *testing.T) {

@@ -63,6 +63,7 @@ type reactCanvasState struct {
 
 	panX, panY           float64
 	zoom, targetZoom     float64
+	fitZoom              float64
 	targetPanX           float64
 	targetPanY           float64
 	yaw, pitch           float64
@@ -497,7 +498,8 @@ func (s *reactCanvasState) fitCamera(immediate bool) {
 	availH := math.Max(120, s.height-padY)
 	spanW := math.Max(100, maxX-minX)
 	spanH := math.Max(100, maxY-minY)
-	zoom := clampF(math.Min(availW/spanW, availH/spanH), 0.22, 1.28)
+	zoom := clampF(math.Min(availW/spanW, availH/spanH), 0.015, 1.28)
+	s.fitZoom = zoom
 	s.targetZoom = zoom
 	s.targetPanX = -(minX + maxX) / 2 * zoom
 	s.targetPanY = -(minY+maxY)/2*zoom - 12
@@ -647,12 +649,20 @@ func (s *reactCanvasState) handleNavigate(e gesture.Event) {
 	}
 }
 
+func (s *reactCanvasState) minAllowedZoom() float64 {
+	lo := 0.03
+	if s.fitZoom > 0 && s.fitZoom*0.35 < lo {
+		lo = s.fitZoom * 0.35
+	}
+	return math.Max(0.005, lo)
+}
+
 func (s *reactCanvasState) zoomAt(x, y, factor float64, animated bool) {
 	fromZoom, fromPX, fromPY := s.zoom, s.panX, s.panY
 	if animated {
 		fromZoom, fromPX, fromPY = s.targetZoom, s.targetPanX, s.targetPanY
 	}
-	nextZoom := clampF(fromZoom*factor, 0.18, 4.5)
+	nextZoom := clampF(fromZoom*factor, s.minAllowedZoom(), 8.0)
 	ratio := nextZoom / fromZoom
 	dx := x - (s.width/2 + fromPX)
 	dy := y - (s.height/2 + fromPY)

@@ -330,10 +330,24 @@ func (a *application) graphCanvasHUD(c *ui.Context, p deskColors, state *cluster
 			sunbeam.Layer(sunbeam.Raised, func() {
 				a.graphDimSegmented(c, p)
 				if !a.graph3D && len(a.graphData.Nodes) > 2 && (state.width == 0 || state.width >= 520) {
+					zoomOutBtn := ui.ButtonBase(c.Key("graph-hud-zoom-out")).Size(28, 28).Radius(14).Center().Shrink(0).
+						Label("Zoom out").Tooltip("Zoom out").Cursor(ui.CursorPointer).OnClick(func() { state.ZoomBy(0.72) })
+					sunbeam.Face(c, zoomOutBtn).Children(func() {
+						ui.Icon(c, lucide.Minus()).Size(13, 13).TextColor(p.Ink)
+					})
 					if z := state.Zoom(); z > 0 {
-						pct := int(math.Round(float64(z) * 100))
-						ui.Text(c, fmt.Sprintf("%d%%", pct)).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).Padding(0, 2, 0, 4).SingleLine()
+						pct := float64(z) * 100
+						label := fmt.Sprintf("%d%%", int(math.Round(pct)))
+						if pct < 10 {
+							label = fmt.Sprintf("%.1f%%", pct)
+						}
+						ui.Text(c, label).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).Padding(0, 2, 0, 2).SingleLine()
 					}
+					zoomInBtn := ui.ButtonBase(c.Key("graph-hud-zoom-in")).Size(28, 28).Radius(14).Center().Shrink(0).
+						Label("Zoom in").Tooltip("Zoom in").Cursor(ui.CursorPointer).OnClick(func() { state.ZoomBy(1.38) })
+					sunbeam.Face(c, zoomInBtn).Children(func() {
+						ui.Icon(c, lucide.Plus()).Size(13, 13).TextColor(p.Ink)
+					})
 				}
 				quietButton(c, p, lucide.Maximize(), "Fit graph", state.Fit)
 				refresh := ui.ButtonBase(c.Key("graph-hud-refresh")).Size(32, 32).Radius(16).Center().Shrink(0).

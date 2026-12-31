@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	geMinZoom        = 0.12
-	geMaxZoom        = 6.0
+	geMinZoom        = 0.008
+	geMaxZoom        = 10.0
 	geDefaultYaw     = 0.62
 	geDefaultPitch   = 0.44
 	geFocalLength    = 780.0
@@ -117,6 +117,8 @@ type clusterGraphState struct {
 	// 2D & 3D camera state
 	panX, panY           float64
 	zoom, targetZoom     float64
+	fitZoom              float64
+	worldRadius          float64
 	targetPanX           float64
 	targetPanY           float64
 	yaw, pitch           float64
@@ -785,7 +787,13 @@ func (s *clusterGraphState) seedPositions(isRoot bool) {
 	ringR := 0.0
 	if k > 1 {
 		if dense {
-			ringR = math.Max(260, 140*math.Sqrt(float64(k))+70)
+			var sumClusterR float64
+			for _, ci := range connectedClusters {
+				m := len(s.clusters[ci].members)
+				sumClusterR += 28.0 + 16.0*math.Sqrt(float64(max(1, m)))
+			}
+			avgR := sumClusterR / float64(k)
+			ringR = math.Max(260, math.Max(140, avgR*1.35)*math.Sqrt(float64(k))+70)
 		} else {
 			ringR = math.Max(110, 72*math.Sqrt(float64(k))+24)
 		}
@@ -806,8 +814,9 @@ func (s *clusterGraphState) seedPositions(isRoot bool) {
 			theta := float64(orderIdx) * goldenAngle
 			cx = math.Cos(theta) * rad
 			cy = math.Sin(theta) * rad
-			if rad+90 > maxExtent {
-				maxExtent = rad + 90
+			estR := 36.0 + 18.0*math.Sqrt(float64(max(1, len(cl.members))))
+			if rad+estR > maxExtent {
+				maxExtent = rad + estR
 			}
 		}
 		localStep := 0
@@ -836,9 +845,13 @@ func (s *clusterGraphState) seedPositions(isRoot bool) {
 		if k == 0 {
 			outerR = math.Max(110, 26*math.Sqrt(float64(len(cl.members))))
 		}
+		bands := 2
+		if len(cl.members) > 200 {
+			bands = 6
+		}
 		for j, idx := range cl.members {
 			ang := -math.Pi/2 + float64(j)/float64(max(1, len(cl.members)))*2*math.Pi
-			r := outerR + float64(j%2)*20.0
+			r := outerR + float64(j%bands)*18.0
 			s.nodes[idx].x = math.Cos(ang) * r
 			s.nodes[idx].y = math.Sin(ang) * r
 		}
@@ -846,6 +859,7 @@ func (s *clusterGraphState) seedPositions(isRoot bool) {
 }
 
 func (s *clusterGraphState) updateClusterGeometry() {
+	maxWorld := 240.0
 	for ci := range s.clusters {
 		cl := &s.clusters[ci]
 		if len(cl.members) == 0 {
@@ -856,6 +870,9 @@ func (s *clusterGraphState) updateClusterGeometry() {
 			sx += s.nodes[idx].x
 			sy += s.nodes[idx].y
 			sz += s.nodes[idx].z
+			if wr := math.Hypot(s.nodes[idx].x, s.nodes[idx].y); wr > maxWorld {
+				maxWorld = wr
+			}
 		}
 		inv := 1.0 / float64(len(cl.members))
 		cl.cx, cl.cy, cl.cz = sx*inv, sy*inv, sz*inv
@@ -868,6 +885,7 @@ func (s *clusterGraphState) updateClusterGeometry() {
 		}
 		cl.radius = maxR
 	}
+	s.worldRadius = maxWorld
 }
 
 // stepSimulation advances the clustered force-directed layout by one step:
@@ -943,10 +961,14 @@ func (s *clusterGraphState) stepSimulation() {
 		}
 
 		// 3. Inter-cluster separation keeps distinct connected cluster envelopes non-overlapping.
+		// Accumulate and clamp per-cluster impulses so many overlapping clusters
+		// can never numerically overshoot into huge coordinates.
 		sepPad := 54.0
 		if dense {
-			sepPad = 116.0
+			sepPad = 92.0
 		}
+		cPushX := make([]float64, len(s.clusters))
+		cPushY := make([]float64, len(s.clusters))
 		for i := 0; i < len(s.clusters); i++ {
 			if s.clusters[i].layer == "ISOLATED" {
 				continue
@@ -966,19 +988,28 @@ func (s *clusterGraphState) stepSimulation() {
 				if dist < 1e-3 {
 					dx, dy, dist = 1, 0, 1
 				}
-				push := (minSep - dist) / dist * 0.085 * alpha
-				px, py := dx*push, dy*push
-				for _, idx := range ca.members {
-					if !s.nodes[idx].pinned {
-						s.nodes[idx].vx -= px
-						s.nodes[idx].vy -= py
-					}
-				}
-				for _, idx := range cb.members {
-					if !s.nodes[idx].pinned {
-						s.nodes[idx].vx += px
-						s.nodes[idx].vy += py
-					}
+				push := math.Min(42.0, (minSep-dist)*0.085*alpha)
+				px, py := (dx/dist)*push, (dy/dist)*push
+				cPushX[i] -= px
+				cPushY[i] -= py
+				cPushX[j] += px
+				cPushY[j] += py
+			}
+		}
+		for ci := range s.clusters {
+			px, py := cPushX[ci], cPushY[ci]
+			if mag := math.Hypot(px, py); mag > 28.0 {
+				s := 28.0 / mag
+				px *= s
+				py *= s
+			}
+			if px == 0 && py == 0 {
+				continue
+			}
+			for _, idx := range s.clusters[ci].members {
+				if !s.nodes[idx].pinned {
+					s.nodes[idx].vx += px
+					s.nodes[idx].vy += py
 				}
 			}
 		}
@@ -1088,6 +1119,11 @@ func (s *clusterGraphState) stepSimulation() {
 		nd.vy += -nd.y * grav * alpha
 		nd.vx *= damping
 		nd.vy *= damping
+		if v := math.Hypot(nd.vx, nd.vy); v > 36.0 {
+			scale := 36.0 / v
+			nd.vx *= scale
+			nd.vy *= scale
+		}
 		nd.x += nd.vx
 		nd.y += nd.vy
 	}
@@ -1387,7 +1423,8 @@ func (s *clusterGraphState) projectPoint(x, y, z float64) projectedPoint {
 	camY := ry*sinP + z*cosP
 	camZ := ry*cosP - z*sinP
 
-	persp := geFocalLength / math.Max(180, geFocalLength+camZ)
+	focal := math.Max(geFocalLength, s.worldRadius*2.2)
+	persp := focal / math.Max(focal*0.22, focal+camZ)
 	sc := s.zoom * persp
 	return projectedPoint{
 		sx:    cx + rx*sc,
@@ -1395,6 +1432,22 @@ func (s *clusterGraphState) projectPoint(x, y, z float64) projectedPoint {
 		camZ:  camZ,
 		scale: sc,
 	}
+}
+
+func (s *clusterGraphState) minAllowedZoom() float64 {
+	lo := geMinZoom
+	if s.fitZoom > 0 && s.fitZoom*0.35 < lo {
+		lo = s.fitZoom * 0.35
+	}
+	return math.Max(0.002, lo)
+}
+
+func (s *clusterGraphState) ZoomBy(factor float64) {
+	if !s.ready || s.width <= 0 || s.height <= 0 {
+		return
+	}
+	s.userInteracted = true
+	s.zoomAt(s.width/2, s.height/2, factor, true)
 }
 
 func (s *clusterGraphState) fitCamera(immediate bool) {
@@ -1451,7 +1504,8 @@ func (s *clusterGraphState) fitCamera(immediate bool) {
 	availH := math.Max(80, s.height-2*padY)
 	spanW := math.Max(40, maxX-minX)
 	spanH := math.Max(40, maxY-minY)
-	zoom := clampF(math.Min(availW/spanW, availH/spanH), geMinZoom, 2.2)
+	zoom := clampF(math.Min(availW/spanW, availH/spanH), 0.002, 2.2)
+	s.fitZoom = zoom
 	s.targetZoom = zoom
 	s.targetPanX = -(minX + maxX) / 2 * zoom
 	s.targetPanY = -(minY + maxY) / 2 * zoom
@@ -1500,7 +1554,7 @@ func (s *clusterGraphState) advance(now time.Time, w, h float64) bool {
 		dy := s.targetPanY - s.panY
 		dyaw := s.targetYaw - s.yaw
 		dpitch := s.targetPitch - s.pitch
-		if math.Abs(dz) > 1e-4 || math.Abs(dx) > 0.1 || math.Abs(dy) > 0.1 || math.Abs(dyaw) > 1e-3 || math.Abs(dpitch) > 1e-3 {
+		if math.Abs(dz) > 1e-5 || math.Abs(dx) > 0.1 || math.Abs(dy) > 0.1 || math.Abs(dyaw) > 1e-3 || math.Abs(dpitch) > 1e-3 {
 			s.zoom += dz * k
 			s.panX += dx * k
 			s.panY += dy * k
@@ -1528,8 +1582,22 @@ func (s *clusterGraphState) nodeScreenRadius(i int) float64 {
 	r := float64(nd.diameter) / 2.0
 	if s.is3D {
 		pt := s.screenPts[i]
-		persp := pt.scale / math.Max(0.25, s.zoom)
+		persp := pt.scale / math.Max(0.002, s.zoom)
 		r *= clampF(persp, 0.58, 1.48)
+	}
+	if s.zoom < 0.28 {
+		// Smoothly scale down leaf/isolated dots when viewing a massive galaxy
+		// from afar so thousands of nodes stay crisp instead of clumping together.
+		t := clampF(s.zoom/0.28, 0.0, 1.0)
+		scale := 0.28 + 0.37*t
+		r *= scale
+		minR := 1.4 + 2.1*t
+		if nd.selected || i == s.hovered {
+			minR = math.Max(minR, 4.5)
+		} else if nd.isHub || nd.degree >= 4 {
+			minR = math.Max(minR, 2.4)
+		}
+		return math.Max(minR, r)
 	}
 	r *= math.Min(1.15, math.Max(0.65, s.zoom/0.65))
 	return math.Max(3.5, r)
@@ -1594,7 +1662,7 @@ func (s *clusterGraphState) zoomAt(x, y, factor float64, animated bool) {
 	if animated {
 		fromZoom, fromPX, fromPY = s.targetZoom, s.targetPanX, s.targetPanY
 	}
-	nextZoom := clampF(fromZoom*factor, geMinZoom, geMaxZoom)
+	nextZoom := clampF(fromZoom*factor, s.minAllowedZoom(), geMaxZoom)
 	ratio := nextZoom / fromZoom
 	dx := x - (s.width/2 + fromPX)
 	dy := y - (s.height/2 + fromPY)
