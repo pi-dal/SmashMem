@@ -38,6 +38,12 @@ func (svc *Service) tryBuildContrastiveProposals(
 	var out []validatedProposal
 	out = append(out, svc.tryBuildRewoundBranchContrastProposals(ctx, t, artByID, projMeta, excludedProjs, existing)...)
 
+	// Guard against multi-GB / multi-minute in-memory ContrastBacktrace traversals on mega-sessions (>2000 artifacts);
+	// LLM distillation still extracts grounded memories from selectDistillEvidence over the full session.
+	if len(arts) > 2000 {
+		return out, nil
+	}
+
 	fnEdges, err := svc.store.ThreadFnEdges(ctx, t.SessionID)
 	if err != nil || len(fnEdges) < 2 {
 		return out, nil
