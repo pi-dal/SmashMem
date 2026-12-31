@@ -128,7 +128,38 @@ func (s *Server) maybeRecordRESTHit(r *http.Request, start time.Time, in store.A
 func (s *Server) routes() {
 	// System & Inspectable API
 	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"status": "ok", "service": "smashmemd", "version": "0.1.27"})
+		pingCtx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+		defer cancel()
+		if s.store != nil {
+			if err := s.store.Ping(pingCtx); err != nil {
+				writeJSON(w, 503, map[string]any{
+					"status":  "degraded",
+					"service": "smashmemd",
+					"version": "0.1.28",
+					"scope":   s.store.Scope(),
+					"db_ok":   false,
+					"error":   err.Error(),
+				})
+				return
+			}
+		}
+		scope := s.cfg.Scope
+		if s.store != nil {
+			scope = s.store.Scope()
+		}
+		watching := false
+		if s.importers != nil {
+			watching = s.importers.IsWatching()
+		}
+		writeJSON(w, 200, map[string]any{
+			"status":           "ok",
+			"service":          "smashmemd",
+			"version":          "0.1.28",
+			"scope":            scope,
+			"postgres_version": s.pgVersion,
+			"watching":         watching,
+			"db_ok":            true,
+		})
 	})
 	s.mux.HandleFunc("GET /status", s.handleStatus)
 	s.mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
@@ -142,7 +173,15 @@ func (s *Server) routes() {
 		writeJSON(w, 200, map[string]any{"endpoints": RegisteredEndpoints()})
 	})
 	s.mux.HandleFunc("GET /api/v1/stats", func(w http.ResponseWriter, r *http.Request) {
-		st, err := s.store.Stats(r.Context())
+		var (
+			st  store.Stats
+			err error
+		)
+		if r.URL.Query().Get("refresh") == "1" {
+			st, err = s.store.StatsFresh(r.Context())
+		} else {
+			st, err = s.store.Stats(r.Context())
+		}
 		if err != nil {
 			writeErr(w, 500, err)
 			return
@@ -273,7 +312,15 @@ func (s *Server) routes() {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	st, err := s.store.Stats(r.Context())
+	var (
+		st  store.Stats
+		err error
+	)
+	if r.URL.Query().Get("refresh") == "1" {
+		st, err = s.store.StatsFresh(r.Context())
+	} else {
+		st, err = s.store.Stats(r.Context())
+	}
 	if err != nil {
 		writeErr(w, 500, err)
 		return
@@ -281,7 +328,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"status":           "ok",
 		"service":          "smashmemd",
-		"version":          "0.1.27",
+		"version":          "0.1.28",
 		"api_url":          s.cfg.APIBaseURL(),
 		"docs_url":         s.cfg.APIBaseURL() + "/docs",
 		"openapi_url":       s.cfg.APIBaseURL() + "/openapi.json",
@@ -665,7 +712,16 @@ func (s *Server) handleListThreads(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	q := r.URL.Query()
 	offset := queryInt(r, "offset", 0)
-	items, total, err := s.store.ThreadPage(r.Context(), q.Get("source"), q.Get("q"), queryInt(r, "limit", 50), offset)
+	summaryOnly := q.Get("summary") == "1" || strings.EqualFold(q.Get("summary"), "true") || strings.EqualFold(q.Get("view"), "summary")
+	favOnly := q.Get("favorite") == "1" || strings.EqualFold(q.Get("favorite"), "true")
+	items, total, err := s.store.ThreadPageWithOpts(r.Context(), store.ThreadPageOptions{
+		SourceKind:   q.Get("source"),
+		Query:        q.Get("q"),
+		Limit:        queryInt(r, "limit", 50),
+		Offset:       offset,
+		SummaryOnly:  summaryOnly,
+		FavoriteOnly: favOnly,
+	})
 	if err != nil {
 		writeErr(w, 500, err)
 		return

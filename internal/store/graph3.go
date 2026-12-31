@@ -52,6 +52,7 @@ type ThreeLayerGraph struct {
 	Counts    map[string]int `json:"counts"`
 	EdgeTypes []EdgeTypeDef  `json:"edge_types"`
 	Overlays  []OverlayDef   `json:"overlays"`
+	HasMore   bool           `json:"has_more,omitempty"`
 }
 
 // GraphQueryOptions filters which layers, overlays, and node caps are included in the 3-layer graph snapshot.
@@ -174,17 +175,19 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 
 	focusSession, focusArt := executionKey(opt.Focus)
 	// 1. Layer D: Active head memories in pm_documents + pm_entries.
-	// Fetch ordered candidates without calling per-row PL/pgSQL pm_entry_reason
-	// inside SQL, then verify Visible_T in a single MVCC-cached batch.
+	// Fetch ordered candidates in bounded batches (for progressive fast stages)
+	// without calling per-row PL/pgSQL pm_entry_reason inside SQL, then verify
+	// Visible_T in MVCC-cached batches so pre-LIMIT visibility stays fail-closed.
 	if opt.IncludeD {
 		type rawDRow struct {
 			doc, eid, body, title, unitType, origin string
 			rev                                     int
 		}
-		var dQuery string
+		var dBaseQuery string
 		var dArgs []any
 		if opt.Focus != "" {
-			dQuery = `
+			focusDoc := strings.TrimPrefix(opt.Focus, "D:")
+			dBaseQuery = `
 				WITH focus_entries AS MATERIALIZED (
 					SELECT DISTINCT em.doc_id, em.revision, em.eid
 					FROM pm_entry_manifest em
@@ -192,6 +195,17 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 					WHERE em.scope=$1 AND ('M0:'||p.source_id=$2 OR em.projection_id IN (
 						SELECT projection_id FROM pm_hg_artifacts WHERE scope=$1 AND session_id=$3 AND artifact_id=$4
 					))
+				),
+				focus_neighbors AS MATERIALIZED (
+					SELECT DISTINCT l.dst_doc AS doc_id
+					FROM pm_links l
+					JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision
+					WHERE l.scope=$1 AND $5 <> '' AND l.doc_id=$5
+					UNION
+					SELECT DISTINCT l.doc_id
+					FROM pm_links l
+					JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision
+					WHERE l.scope=$1 AND $5 <> '' AND l.dst_doc=$5
 				)
 				SELECT d.doc_id, d.head_revision, e.eid, e.body,
 					COALESCE(mm.title, ''), COALESCE(mm.unit_type, 'fact'), COALESCE(mm.origin, 'manual')
@@ -199,13 +213,18 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
 				LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
 				LEFT JOIN focus_entries fe ON fe.doc_id=d.doc_id AND fe.revision=d.head_revision AND fe.eid=e.eid
+				LEFT JOIN focus_neighbors fn ON fn.doc_id=d.doc_id
 				WHERE d.scope=$1 AND e.status='active'
 				ORDER BY ('D:'||d.doc_id=$2) DESC,
+					(fn.doc_id IS NOT NULL) DESC,
 					(fe.doc_id IS NOT NULL) DESC,
 					COALESCE(mm.created_at, now()) DESC, d.doc_id DESC`
-			dArgs = []any{s.scope, opt.Focus, focusSession, focusArt}
+			if !strings.HasPrefix(opt.Focus, "D:") {
+				focusDoc = ""
+			}
+			dArgs = []any{s.scope, opt.Focus, focusSession, focusArt, focusDoc}
 		} else {
-			dQuery = `
+			dBaseQuery = `
 				SELECT d.doc_id, d.head_revision, e.eid, e.body,
 					COALESCE(mm.title, ''), COALESCE(mm.unit_type, 'fact'), COALESCE(mm.origin, 'manual')
 				FROM pm_documents d
@@ -215,84 +234,158 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				ORDER BY COALESCE(mm.created_at, now()) DESC, d.doc_id DESC`
 			dArgs = []any{s.scope}
 		}
-		if qFilter == "" && !opt.VisibleDiaryOnly {
-			dQuery += fmt.Sprintf(" LIMIT %d", dLimit)
-		}
-		rows, err := s.db.Query(ctx, dQuery, dArgs...)
-		if err != nil {
-			return res, err
-		}
-		var dRows []rawDRow
-		var anchors []pgstore.Anchor
-		for rows.Next() {
-			var r rawDRow
-			if err := rows.Scan(&r.doc, &r.rev, &r.eid, &r.body, &r.title, &r.unitType, &r.origin); err != nil {
+
+		// When filtering by VisibleDiaryOnly without a text query and with a small stage
+		// cap (e.g. progressive Stage 1 limit=80), page through candidates in bounded SQL
+		// batches instead of verifying all 10,000 rows up front.
+		pagedVisible := qFilter == "" && opt.VisibleDiaryOnly && dLimit < 10000
+		addedD := 0
+		if pagedVisible {
+			batchSize := min(max(dLimit*2, 96), 2000)
+			offset := 0
+			for {
+				q := dBaseQuery + fmt.Sprintf(" LIMIT %d OFFSET %d", batchSize, offset)
+				rows, err := s.db.Query(ctx, q, dArgs...)
+				if err != nil {
+					return res, err
+				}
+				var batchRows []rawDRow
+				var anchors []pgstore.Anchor
+				for rows.Next() {
+					var r rawDRow
+					if err := rows.Scan(&r.doc, &r.rev, &r.eid, &r.body, &r.title, &r.unitType, &r.origin); err != nil {
+						rows.Close()
+						return res, err
+					}
+					batchRows = append(batchRows, r)
+					anchors = append(anchors, pgstore.Anchor{Doc: r.doc, Revision: r.rev, EID: r.eid})
+				}
 				rows.Close()
+				if err := rows.Err(); err != nil {
+					return res, err
+				}
+				if len(batchRows) == 0 {
+					break
+				}
+				reasons, err := s.entryReasonsBatch(ctx, s.db, anchors)
+				if err != nil {
+					return res, err
+				}
+				for i, r := range batchRows {
+					if reasons[anchors[i]] != "" {
+						continue
+					}
+					if addedD >= dLimit {
+						res.HasMore = true
+						break
+					}
+					title := r.title
+					if title == "" {
+						title = firstLine(r.body, 48)
+					}
+					addNode(GraphNode{
+						ID:       "D:" + r.doc,
+						RawID:    r.doc,
+						Layer:    "D",
+						SubKind:  r.unitType,
+						Label:    title,
+						Subtitle: fmt.Sprintf("rev %d %s", r.rev, r.origin),
+						Status:   "visible",
+						Properties: map[string]any{
+							"anchor":   pgstore.Anchor{Doc: r.doc, Revision: r.rev, EID: r.eid}.String(),
+							"doc":      r.doc,
+							"revision": r.rev,
+							"eid":      r.eid,
+						},
+					})
+					addedD++
+				}
+				if res.HasMore || len(batchRows) < batchSize {
+					break
+				}
+				offset += len(batchRows)
+			}
+		} else {
+			dQuery := dBaseQuery
+			if qFilter == "" && !opt.VisibleDiaryOnly && dLimit < 10000 {
+				dQuery += fmt.Sprintf(" LIMIT %d", dLimit+1)
+			}
+			rows, err := s.db.Query(ctx, dQuery, dArgs...)
+			if err != nil {
 				return res, err
 			}
-			// Pre-filter text query before proof verification (only doc_id or title+body).
-			// Withheld rows will still have title/body matching revoked below after proof check.
-			if qFilter != "" {
-				if !strings.Contains(strings.ToLower(r.doc), qFilter) &&
-					!strings.Contains(strings.ToLower(r.title+" "+r.body), qFilter) {
+			var dRows []rawDRow
+			var anchors []pgstore.Anchor
+			for rows.Next() {
+				var r rawDRow
+				if err := rows.Scan(&r.doc, &r.rev, &r.eid, &r.body, &r.title, &r.unitType, &r.origin); err != nil {
+					rows.Close()
+					return res, err
+				}
+				// Pre-filter text query before proof verification (only doc_id or title+body).
+				// Withheld rows will still have title/body matching revoked below after proof check.
+				if qFilter != "" {
+					if !strings.Contains(strings.ToLower(r.doc), qFilter) &&
+						!strings.Contains(strings.ToLower(r.title+" "+r.body), qFilter) {
+						continue
+					}
+				}
+				dRows = append(dRows, r)
+				anchors = append(anchors, pgstore.Anchor{Doc: r.doc, Revision: r.rev, EID: r.eid})
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return res, err
+			}
+
+			reasons, err := s.entryReasonsBatch(ctx, s.db, anchors)
+			if err != nil {
+				return res, err
+			}
+			for i, r := range dRows {
+				reason := reasons[anchors[i]]
+				if opt.VisibleDiaryOnly && reason != "" {
 					continue
 				}
+				if qFilter != "" && reason != "" && !strings.Contains(strings.ToLower(r.doc), qFilter) {
+					// Fail-closed: withheld entries must never match search via redacted body/title.
+					continue
+				}
+				if addedD >= dLimit {
+					res.HasMore = true
+					break
+				}
+				title := r.title
+				body := r.body
+				if title == "" {
+					title = firstLine(body, 48)
+				}
+				status := "visible"
+				why := ""
+				if reason != "" {
+					status = "withheld"
+					why = reason
+					title = "[withheld: " + r.doc + "]"
+					body = ""
+				}
+				addNode(GraphNode{
+					ID:       "D:" + r.doc,
+					RawID:    r.doc,
+					Layer:    "D",
+					SubKind:  r.unitType,
+					Label:    title,
+					Subtitle: fmt.Sprintf("rev %d %s", r.rev, r.origin),
+					Status:   status,
+					Reason:   why,
+					Properties: map[string]any{
+						"anchor":   pgstore.Anchor{Doc: r.doc, Revision: r.rev, EID: r.eid}.String(),
+						"doc":      r.doc,
+						"revision": r.rev,
+						"eid":      r.eid,
+					},
+				})
+				addedD++
 			}
-			dRows = append(dRows, r)
-			anchors = append(anchors, pgstore.Anchor{Doc: r.doc, Revision: r.rev, EID: r.eid})
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return res, err
-		}
-
-		reasons, err := s.entryReasonsBatch(ctx, s.db, anchors)
-		if err != nil {
-			return res, err
-		}
-		addedD := 0
-		for i, r := range dRows {
-			if addedD >= dLimit {
-				break
-			}
-			reason := reasons[anchors[i]]
-			if opt.VisibleDiaryOnly && reason != "" {
-				continue
-			}
-			if qFilter != "" && reason != "" && !strings.Contains(strings.ToLower(r.doc), qFilter) {
-				// Fail-closed: withheld entries must never match search via redacted body/title.
-				continue
-			}
-			title := r.title
-			body := r.body
-			if title == "" {
-				title = firstLine(body, 48)
-			}
-			status := "visible"
-			why := ""
-			if reason != "" {
-				status = "withheld"
-				why = reason
-				title = "[withheld: " + r.doc + "]"
-				body = ""
-			}
-			addNode(GraphNode{
-				ID:       "D:" + r.doc,
-				RawID:    r.doc,
-				Layer:    "D",
-				SubKind:  r.unitType,
-				Label:    title,
-				Subtitle: fmt.Sprintf("rev %d %s", r.rev, r.origin),
-				Status:   status,
-				Reason:   why,
-				Properties: map[string]any{
-					"anchor":   pgstore.Anchor{Doc: r.doc, Revision: r.rev, EID: r.eid}.String(),
-					"doc":      r.doc,
-					"revision": r.rev,
-					"eid":      r.eid,
-				},
-			})
-			addedD++
 		}
 	}
 
@@ -569,6 +662,14 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 	// plus fallback artifact LATERAL until AFTER LIMIT so multi-MB TOAST blobs are
 	// only touched for the returned page.
 	if opt.IncludeM0 {
+		hasChunkSchema, err := s.pg.HasSourceChunkSchema(ctx)
+		if err != nil {
+			return res, err
+		}
+		lenExpr := `COALESCE(octet_length(s.body), 0)`
+		if hasChunkSchema {
+			lenExpr = `CASE WHEN s.storage_mode = 'chunked' THEN COALESCE(s.body_bytes, 0) ELSE COALESCE(s.body_bytes, octet_length(s.body), 0) END`
+		}
 		rows, err := s.db.Query(ctx, `
 			WITH thread_stems AS MATERIALIZED (
 				SELECT DISTINCT
@@ -636,7 +737,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 					t.updated_at DESC NULLS LAST, s.source_id DESC
 				LIMIT $2
 			)
-			SELECT pg.source_id, octet_length(s.body), pg.withdrawn,
+			SELECT pg.source_id, `+lenExpr+`, pg.withdrawn,
 				pg.source_kind, pg.title, pg.workspace, pg.thread_id,
 				pg.agent_name, pg.turn_count,
 				COALESCE(fb.projection_id, ''), COALESCE(fb.body, '')
@@ -1113,6 +1214,14 @@ func (s *Store) SessionDirectoryGraph(ctx context.Context, query string, limit i
 		Counts: map[string]int{"D": 0, "E": 0, "M0": 0, "OVERLAY": 0},
 	}
 
+	hasChunkSchema, err := s.pg.HasSourceChunkSchema(ctx)
+	if err != nil {
+		return res, err
+	}
+	lenExpr := `COALESCE(octet_length(s.body), 0)`
+	if hasChunkSchema {
+		lenExpr = `CASE WHEN s.storage_mode = 'chunked' THEN COALESCE(s.body_bytes, 0) ELSE COALESCE(s.body_bytes, octet_length(s.body), 0) END`
+	}
 	rows, err := s.db.Query(ctx, `
 		WITH page AS MATERIALIZED (
 			SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
@@ -1126,7 +1235,7 @@ func (s *Store) SessionDirectoryGraph(ctx context.Context, query string, limit i
 			LIMIT $3
 		)
 		SELECT pg.thread_id, pg.source_kind, pg.source_id, pg.session_id, pg.title, pg.workspace,
-			pg.turn_count, pg.artifact_count, octet_length(s.body),
+			pg.turn_count, pg.artifact_count, `+lenExpr+`,
 			pg.agent_name,
 			COALESCE(fb.projection_id, ''), COALESCE(fb.body, '')
 		FROM page pg

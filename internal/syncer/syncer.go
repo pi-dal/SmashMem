@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,13 +16,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/store"
 )
 
 const (
-	BundleVersionLegacy = 1
-	BundleVersion       = 2 // adds compact pm_hg_vis_specs / pm_hg_vis_deltas; rejected by legacy v1 readers
+	BundleVersionLegacy     = 1
+	BundleVersionCompactVis = 2 // adds compact pm_hg_vis_specs / pm_hg_vis_deltas; rejected by legacy v1 readers
+	BundleVersion           = 3 // adds deduplicated M0 source chunks + manifests; rejected by v1/v2 readers
 )
 
 // Bundle is a portable, content-addressed snapshot of all three SMASH layers (M0 / E / D)
@@ -33,8 +36,10 @@ type Bundle struct {
 	GeneratedAt time.Time `json:"generated_at"`
 
 	// Layer M0 (immutable byte-anchored roots)
-	Sources     []SourceRow     `json:"sources"`
-	Projections []ProjectionRow `json:"projections"`
+	Sources         []SourceRow         `json:"sources"`
+	SourceChunks    []SourceChunkRow    `json:"source_chunks,omitempty"`
+	SourceManifests []SourceManifestRow `json:"source_manifests,omitempty"`
+	Projections     []ProjectionRow     `json:"projections"`
 
 	// Layer E (session execution hypergraph)
 	HGArtifacts   []HGArtifactRow   `json:"hg_artifacts"`
@@ -66,9 +71,26 @@ type Bundle struct {
 }
 
 type SourceRow struct {
-	SourceID  string `json:"source_id"`
-	Body      []byte `json:"body"`
-	Withdrawn bool   `json:"withdrawn"`
+	SourceID    string `json:"source_id"`
+	Body        []byte `json:"body,omitempty"`
+	Withdrawn   bool   `json:"withdrawn"`
+	StorageMode string `json:"storage_mode,omitempty"`
+	BodyBytes   int    `json:"body_bytes,omitempty"`
+	BodySHA256  []byte `json:"body_sha256,omitempty"`
+}
+
+type SourceChunkRow struct {
+	ChunkSHA256 []byte `json:"chunk_sha256"`
+	ByteLength  int    `json:"byte_length"`
+	Data        []byte `json:"data"`
+}
+
+type SourceManifestRow struct {
+	SourceID    string `json:"source_id"`
+	ChunkIdx    int    `json:"chunk_idx"`
+	ChunkSHA256 []byte `json:"chunk_sha256"`
+	ByteStart   int    `json:"byte_start"`
+	ByteEnd     int    `json:"byte_end"`
 }
 
 type ProjectionRow struct {
@@ -420,21 +442,107 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	}
 
 	// M0
-	sRows, err := db.Query(ctx, `SELECT source_id, body, withdrawn FROM pm_sources WHERE scope=$1 ORDER BY source_id`, scope)
+	hasChunkSchema, err := svc.store.PG().HasSourceChunkSchema(ctx)
 	if err != nil {
-		return Bundle{}, fmt.Errorf("export pm_sources: %w", err)
+		return Bundle{}, fmt.Errorf("check pm_source_chunks schema: %w", err)
 	}
-	for sRows.Next() {
-		var r SourceRow
-		if err := sRows.Scan(&r.SourceID, &r.Body, &r.Withdrawn); err != nil {
-			sRows.Close()
-			return Bundle{}, fmt.Errorf("scan pm_sources: %w", err)
+	hasChunkedSources := false
+	if hasChunkSchema {
+		sRows, err := db.Query(ctx, `
+			SELECT source_id, body, withdrawn, storage_mode, COALESCE(body_bytes, 0), body_sha256
+			FROM pm_sources WHERE scope=$1 ORDER BY source_id`, scope)
+		if err != nil {
+			return Bundle{}, fmt.Errorf("export pm_sources: %w", err)
 		}
-		b.Sources = append(b.Sources, r)
-	}
-	sRows.Close()
-	if err := sRows.Err(); err != nil {
-		return Bundle{}, fmt.Errorf("rows pm_sources: %w", err)
+		for sRows.Next() {
+			var r SourceRow
+			if err := sRows.Scan(&r.SourceID, &r.Body, &r.Withdrawn, &r.StorageMode, &r.BodyBytes, &r.BodySHA256); err != nil {
+				sRows.Close()
+				return Bundle{}, fmt.Errorf("scan pm_sources: %w", err)
+			}
+			if r.StorageMode == pgstore.SourceStorageChunked {
+				hasChunkedSources = true
+				// Fail closed on export if any chunked source has missing or corrupted chunks.
+				if _, _, err := svc.store.PG().GetSourceBody(ctx, scope, r.SourceID); err != nil {
+					sRows.Close()
+					return Bundle{}, fmt.Errorf("verify chunked pm_sources %s: %w", r.SourceID, err)
+				}
+				r.Body = nil
+			} else {
+				r.StorageMode = ""
+				r.BodyBytes = 0
+				r.BodySHA256 = nil
+			}
+			b.Sources = append(b.Sources, r)
+		}
+		sRows.Close()
+		if err := sRows.Err(); err != nil {
+			return Bundle{}, fmt.Errorf("rows pm_sources: %w", err)
+		}
+
+		if hasChunkedSources {
+			cRows, err := db.Query(ctx, `
+				SELECT DISTINCT c.chunk_sha256, c.byte_length, c.data
+				FROM pm_source_chunks c
+				JOIN pm_source_chunk_refs r ON r.scope = c.scope AND r.chunk_sha256 = c.chunk_sha256
+				JOIN pm_sources s ON s.scope = r.scope AND s.source_id = r.source_id
+				WHERE c.scope = $1 AND s.storage_mode = 'chunked'
+				ORDER BY c.chunk_sha256`, scope)
+			if err != nil {
+				return Bundle{}, fmt.Errorf("export pm_source_chunks: %w", err)
+			}
+			for cRows.Next() {
+				var c SourceChunkRow
+				if err := cRows.Scan(&c.ChunkSHA256, &c.ByteLength, &c.Data); err != nil {
+					cRows.Close()
+					return Bundle{}, fmt.Errorf("scan pm_source_chunks: %w", err)
+				}
+				b.SourceChunks = append(b.SourceChunks, c)
+			}
+			cRows.Close()
+			if err := cRows.Err(); err != nil {
+				return Bundle{}, fmt.Errorf("rows pm_source_chunks: %w", err)
+			}
+
+			mRows, err := db.Query(ctx, `
+				SELECT r.source_id, r.chunk_idx, r.chunk_sha256, r.byte_start, r.byte_end
+				FROM pm_source_chunk_refs r
+				JOIN pm_sources s ON s.scope = r.scope AND s.source_id = r.source_id
+				WHERE r.scope = $1 AND s.storage_mode = 'chunked'
+				ORDER BY r.source_id, r.chunk_idx`, scope)
+			if err != nil {
+				return Bundle{}, fmt.Errorf("export pm_source_chunk_refs: %w", err)
+			}
+			for mRows.Next() {
+				var m SourceManifestRow
+				if err := mRows.Scan(&m.SourceID, &m.ChunkIdx, &m.ChunkSHA256, &m.ByteStart, &m.ByteEnd); err != nil {
+					mRows.Close()
+					return Bundle{}, fmt.Errorf("scan pm_source_chunk_refs: %w", err)
+				}
+				b.SourceManifests = append(b.SourceManifests, m)
+			}
+			mRows.Close()
+			if err := mRows.Err(); err != nil {
+				return Bundle{}, fmt.Errorf("rows pm_source_chunk_refs: %w", err)
+			}
+		}
+	} else {
+		sRows, err := db.Query(ctx, `SELECT source_id, body, withdrawn FROM pm_sources WHERE scope=$1 ORDER BY source_id`, scope)
+		if err != nil {
+			return Bundle{}, fmt.Errorf("export pm_sources: %w", err)
+		}
+		for sRows.Next() {
+			var r SourceRow
+			if err := sRows.Scan(&r.SourceID, &r.Body, &r.Withdrawn); err != nil {
+				sRows.Close()
+				return Bundle{}, fmt.Errorf("scan pm_sources: %w", err)
+			}
+			b.Sources = append(b.Sources, r)
+		}
+		sRows.Close()
+		if err := sRows.Err(); err != nil {
+			return Bundle{}, fmt.Errorf("rows pm_sources: %w", err)
+		}
 	}
 
 	pRows, err := db.Query(ctx, `SELECT projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body FROM pm_projections WHERE scope=$1 ORDER BY seq ASC`, scope)
@@ -551,6 +659,13 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	if len(b.HGVisSpecs) > 0 || len(b.HGVisDeltas) > 0 {
 		// Bump bundle version when compact visibility rows are present so older v1 readers
 		// explicitly reject the bundle instead of silently ignoring hg_vis_specs/hg_vis_deltas.
+		if b.Version < BundleVersionCompactVis {
+			b.Version = BundleVersionCompactVis
+		}
+	}
+	if hasChunkedSources {
+		// Bump bundle version to v3 when chunked M0 sources are present so v1/v2 readers
+		// explicitly reject the bundle instead of importing empty/null pm_sources.body.
 		b.Version = BundleVersion
 	}
 
@@ -744,12 +859,73 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 
 // ApplyBundle idempotently merges a peer Bundle into local PostgreSQL while preserving all SMASH immutability invariants.
 func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, error) {
-	if b.Version != BundleVersionLegacy && b.Version != BundleVersion {
+	if b.Version != BundleVersionLegacy && b.Version != BundleVersionCompactVis && b.Version != BundleVersion {
 		return MergeStats{}, fmt.Errorf("unsupported sync bundle version %d", b.Version)
 	}
 	if b.Version == BundleVersionLegacy && (len(b.HGVisSpecs) > 0 || len(b.HGVisDeltas) > 0) {
-		return MergeStats{}, fmt.Errorf("invalid v1 sync bundle carrying compact visibility rows (expected version %d)", BundleVersion)
+		return MergeStats{}, fmt.Errorf("invalid v1 sync bundle carrying compact visibility rows (expected version >= %d)", BundleVersionCompactVis)
 	}
+	hasChunkedPayload := len(b.SourceChunks) > 0 || len(b.SourceManifests) > 0
+	for _, r := range b.Sources {
+		if r.StorageMode == pgstore.SourceStorageChunked {
+			hasChunkedPayload = true
+			break
+		}
+	}
+	if b.Version < BundleVersion && hasChunkedPayload {
+		return MergeStats{}, fmt.Errorf("invalid v%d sync bundle carrying chunked M0 sources (expected version %d)", b.Version, BundleVersion)
+	}
+
+	// Pre-verify every chunk and every chunked source manifest before beginning DB writes.
+	chunkMap := make(map[string]SourceChunkRow, len(b.SourceChunks))
+	for _, c := range b.SourceChunks {
+		if len(c.ChunkSHA256) != 32 || c.ByteLength <= 0 || len(c.Data) != c.ByteLength {
+			return MergeStats{}, fmt.Errorf("invalid source chunk metadata in sync bundle")
+		}
+		sum := sha256.Sum256(c.Data)
+		if !bytes.Equal(sum[:], c.ChunkSHA256) {
+			return MergeStats{}, fmt.Errorf("corrupted source chunk sha256 in sync bundle")
+		}
+		chunkMap[string(c.ChunkSHA256)] = c
+	}
+	manifestsBySource := make(map[string][]SourceManifestRow)
+	for _, m := range b.SourceManifests {
+		manifestsBySource[m.SourceID] = append(manifestsBySource[m.SourceID], m)
+	}
+	for _, r := range b.Sources {
+		if r.StorageMode != pgstore.SourceStorageChunked {
+			continue
+		}
+		if len(r.Body) != 0 || r.BodyBytes < 0 || len(r.BodySHA256) != 32 {
+			return MergeStats{}, fmt.Errorf("invalid chunked source metadata for %s", r.SourceID)
+		}
+		refs := manifestsBySource[r.SourceID]
+		h := sha256.New()
+		cursor := 0
+		for idx, m := range refs {
+			if m.ChunkIdx != idx || m.ByteStart != cursor || m.ByteEnd <= m.ByteStart {
+				return MergeStats{}, fmt.Errorf("non-contiguous manifest for chunked source %s at idx %d", r.SourceID, m.ChunkIdx)
+			}
+			c, ok := chunkMap[string(m.ChunkSHA256)]
+			if !ok || c.ByteLength != (m.ByteEnd-m.ByteStart) {
+				return MergeStats{}, fmt.Errorf("missing or mismatched chunk for %s idx %d", r.SourceID, m.ChunkIdx)
+			}
+			_, _ = h.Write(c.Data)
+			cursor = m.ByteEnd
+		}
+		if cursor != r.BodyBytes || !bytes.Equal(h.Sum(nil), r.BodySHA256) {
+			return MergeStats{}, fmt.Errorf("chunked source %s failed full sha256 verification", r.SourceID)
+		}
+	}
+
+	hasChunkSchema, err := svc.store.PG().HasSourceChunkSchema(ctx)
+	if err != nil {
+		return MergeStats{}, fmt.Errorf("check source chunk schema: %w", err)
+	}
+	if hasChunkedPayload && !hasChunkSchema {
+		return MergeStats{}, fmt.Errorf("sync bundle contains chunked M0 sources but target database lacks pm_source_chunks; run Migrate first")
+	}
+
 	scope := svc.store.Scope()
 	tx, err := svc.store.DB().Begin(ctx)
 	if err != nil {
@@ -760,7 +936,46 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 	var st MergeStats
 
 	// 1. Layer M0
+	for _, c := range b.SourceChunks {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO pm_source_chunks (scope, chunk_sha256, byte_length, data)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (scope, chunk_sha256) DO NOTHING`,
+			scope, c.ChunkSHA256, c.ByteLength, c.Data); err != nil {
+			return st, fmt.Errorf("merge pm_source_chunks: %w", err)
+		}
+	}
 	for _, r := range b.Sources {
+		if r.StorageMode == pgstore.SourceStorageChunked {
+			tag, err := tx.Exec(ctx, `
+				INSERT INTO pm_sources (scope, source_id, body, withdrawn, storage_mode, body_bytes, body_sha256)
+				VALUES ($1, $2, NULL, $3, 'chunked', $4, $5)
+				ON CONFLICT (scope, source_id) DO UPDATE
+				SET withdrawn = (pm_sources.withdrawn OR EXCLUDED.withdrawn)`,
+				scope, r.SourceID, r.Withdrawn, r.BodyBytes, r.BodySHA256)
+			if err != nil {
+				return st, fmt.Errorf("merge chunked pm_sources %s: %w", r.SourceID, err)
+			}
+			var curMode string
+			if err := tx.QueryRow(ctx, `SELECT storage_mode FROM pm_sources WHERE scope=$1 AND source_id=$2`, scope, r.SourceID).Scan(&curMode); err != nil {
+				return st, fmt.Errorf("check merged pm_sources %s: %w", r.SourceID, err)
+			}
+			if curMode == pgstore.SourceStorageChunked {
+				for _, m := range manifestsBySource[r.SourceID] {
+					if _, err := tx.Exec(ctx, `
+						INSERT INTO pm_source_chunk_refs (scope, source_id, chunk_idx, chunk_sha256, byte_start, byte_end)
+						VALUES ($1, $2, $3, $4, $5, $6)
+						ON CONFLICT (scope, source_id, chunk_idx) DO NOTHING`,
+						scope, r.SourceID, m.ChunkIdx, m.ChunkSHA256, m.ByteStart, m.ByteEnd); err != nil {
+						return st, fmt.Errorf("merge pm_source_chunk_refs %s/%d: %w", r.SourceID, m.ChunkIdx, err)
+					}
+				}
+			}
+			if tag.RowsAffected() > 0 {
+				st.SourcesAdded++
+			}
+			continue
+		}
 		tag, err := tx.Exec(ctx, `INSERT INTO pm_sources (scope, source_id, body, withdrawn)
 			VALUES ($1,$2,$3,$4)
 			ON CONFLICT (scope, source_id) DO UPDATE SET withdrawn = (pm_sources.withdrawn OR EXCLUDED.withdrawn)`,
@@ -988,6 +1203,7 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 	if err := tx.Commit(ctx); err != nil {
 		return st, err
 	}
+	svc.store.InvalidateStats()
 	return st, nil
 }
 

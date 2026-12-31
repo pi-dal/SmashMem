@@ -89,7 +89,7 @@ func (m Model) cmdReload() tea.Cmd {
 		_ = getJSON(client, apiURL+mq, &mems)
 		out.memories = mems.Memories
 
-		tq := "/api/v1/threads?limit=80"
+		tq := "/api/v1/threads?summary=1&limit=80"
 		if srcFilter != "" {
 			tq += "&source=" + url.QueryEscape(srcFilter)
 		}

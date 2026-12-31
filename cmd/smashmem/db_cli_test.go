@@ -114,4 +114,61 @@ func TestDBMaintenanceCommandsLifecycle(t *testing.T) {
 	if !rehRep.VerifiedEquivalent || rehRep.RowsInserted != 1769 {
 		t.Fatalf("unexpected rehydrate report: %+v", rehRep)
 	}
+
+	// 5. M0 source chunk compaction & rollback CLI guardrails + lifecycle.
+	s.PG().SetChunkedSourcesDisabled(true)
+	base := make([]byte, 140*1024)
+	for i := range base {
+		base[i] = byte('a' + (i*17+i/131)%26)
+	}
+	if err := s.PG().PutSource(ctx, s.Scope(), "src-cli-v1", base); err != nil {
+		t.Fatal(err)
+	}
+	v2 := append(append([]byte(nil), base...), []byte("tail-append-v2")...)
+	if err := s.PG().PutSource(ctx, s.Scope(), "src-cli-v2", v2); err != nil {
+		t.Fatal(err)
+	}
+	s.PG().SetChunkedSourcesDisabled(false)
+
+	for _, badArgs := range [][]string{
+		{"--prune-orphans"},
+		{"--vacuum-full"},
+		{"--apply", "--vacuum-full", "--scope", s.Scope()},
+		{"--apply", "--vacuum-full", "--source", "src-cli-v1"},
+		{"--apply", "--vacuum-full", "--max-sources", "1"},
+	} {
+		if _, err := executeDBCommand(ctx, s, "compact-sources", badArgs); err == nil {
+			t.Fatalf("expected compact-sources %v to be rejected", badArgs)
+		}
+	}
+	if _, err := executeDBCommand(ctx, s, "rehydrate-sources", []string{"--prune-orphans"}); err == nil {
+		t.Fatal("expected rehydrate-sources --prune-orphans without --apply to fail")
+	}
+
+	srcDryOut, err := executeDBCommand(ctx, s, "compact-sources", []string{"--scope", s.Scope()})
+	if err != nil {
+		t.Fatalf("compact-sources dry-run: %v", err)
+	}
+	srcDry := srcDryOut.(pgstore.CompactSourcesReport)
+	if !srcDry.DryRun || srcDry.CandidateSources != 2 || srcDry.CompactedSources != 0 || srcDry.SavedLogicalBytes <= 0 {
+		t.Fatalf("unexpected compact-sources dry-run report: %+v", srcDry)
+	}
+
+	srcApplyOut, err := executeDBCommand(ctx, s, "compact-sources", []string{"--apply", "--vacuum-full"})
+	if err != nil {
+		t.Fatalf("compact-sources --apply --vacuum-full: %v", err)
+	}
+	srcApply := srcApplyOut.(pgstore.CompactSourcesReport)
+	if srcApply.CompactedSources != 2 || !srcApply.VacuumedFull || !srcApply.VerifiedExact {
+		t.Fatalf("unexpected compact-sources apply report: %+v", srcApply)
+	}
+
+	srcRehOut, err := executeDBCommand(ctx, s, "rehydrate-sources", []string{"--apply", "--scope", s.Scope(), "--prune-orphans"})
+	if err != nil {
+		t.Fatalf("rehydrate-sources --apply: %v", err)
+	}
+	srcReh := srcRehOut.(pgstore.RehydrateSourcesReport)
+	if srcReh.RehydratedSources != 2 || !srcReh.VerifiedExact || srcReh.OrphansPruned == 0 {
+		t.Fatalf("unexpected rehydrate-sources report: %+v", srcReh)
+	}
 }

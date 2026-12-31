@@ -161,6 +161,10 @@ type application struct {
 	diaryState, evidenceState, sourceState diaryCamera
 	graph3D                                bool
 	graphLoading                           bool
+	graphExpanding                         bool
+	graphExpandErr                         string
+	graphPreserveViewport                  bool
+	graphCancel                            context.CancelFunc
 	pressedGraphNode                       string
 	graphFailed                            bool
 	graphSearch                            string
@@ -579,7 +583,11 @@ func (a *application) moveTo(index int) {
 	a.memLinkDst = ""
 	a.memoryRequest++
 	a.collectionRequest++
+	a.cancelGraphRequest()
 	a.graphRequest++
+	a.graphExpanding = false
+	a.graphExpandErr = ""
+	a.graphPreserveViewport = false
 	a.clearAnalysis()
 	a.collectionQuery = dest.collectionQuery
 	a.searchOpen = false
@@ -912,7 +920,7 @@ func (a *application) loadPageData(p string, request uint64) {
 			}()
 			go func() {
 				defer wg.Done()
-				recordErr(a.getJSON("/api/v1/threads?limit=16", &threads))
+				recordErr(a.getJSON("/api/v1/threads?summary=1&limit=16", &threads))
 			}()
 		}
 		wg.Wait()
@@ -1052,7 +1060,7 @@ func (a *application) runGlobalSearch() {
 		path := "/api/v1/memories?limit=16&q=" + q
 		switch tab {
 		case pageThreads:
-			path = "/api/v1/threads?limit=16&q=" + q
+			path = "/api/v1/threads?summary=1&limit=16&q=" + q
 		case pageLibrary, pageArtifacts:
 			path = collectionPath(tab, q)
 		}
@@ -1242,7 +1250,7 @@ func (a *application) refreshThreads() {
 	detail := a.selectedThread
 	offset := a.threadPage * threadPageSize
 	filters := "&source=" + url.QueryEscape(a.threadFilter) + "&q=" + url.QueryEscape(strings.TrimSpace(a.threadListSearch))
-	path := fmt.Sprintf("/api/v1/threads?limit=%d&offset=%d", threadPageSize, offset) + filters
+	path := fmt.Sprintf("/api/v1/threads?summary=1&limit=%d&offset=%d", threadPageSize, offset) + filters
 	if detail != nil {
 		path = "/api/v1/threads/" + url.PathEscape(detail.ThreadID)
 	}
@@ -1261,7 +1269,7 @@ func (a *application) refreshThreads() {
 		// returned. Read their bounded result and paginate it locally.
 		capped := false
 		if err == nil && detail == nil && out.Offset == nil && len(out.Threads) == threadPageSize {
-			err = a.getJSON("/api/v1/threads?limit=200"+filters, &out)
+			err = a.getJSON("/api/v1/threads?summary=1&limit=200"+filters, &out)
 			out.Total = len(out.Threads)
 			capped = out.Total == 200
 			out.Threads = out.Threads[min(offset, out.Total):min(offset+threadPageSize, out.Total)]
@@ -1501,8 +1509,23 @@ func (a *application) sendAPIInspectorRequest() {
 	}()
 }
 
+func (a *application) cancelGraphRequest() {
+	if a.graphCancel != nil {
+		a.graphCancel()
+		a.graphCancel = nil
+	}
+}
+
 func (a *application) getJSON(path string, dst any) error {
-	resp, err := a.client.Get(a.apiURL + path)
+	return a.getJSONCtx(context.Background(), path, dst)
+}
+
+func (a *application) getJSONCtx(ctx context.Context, path string, dst any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.apiURL+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := a.client.Do(req)
 	if err != nil {
 		return err
 	}

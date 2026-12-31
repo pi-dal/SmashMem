@@ -181,6 +181,9 @@ func (s *Store) UpsertOverlay(ctx context.Context, ov OverlayDef) (OverlayDef, e
 			name=EXCLUDED.name, kind=EXCLUDED.kind, description=EXCLUDED.description,
 			enabled=EXCLUDED.enabled, color=EXCLUDED.color`,
 		s.scope, ov.OverlayID, ov.Name, ov.Kind, ov.Description, ov.Enabled, ov.Color)
+	if err == nil {
+		s.InvalidateStats()
+	}
 	return ov, err
 }
 
@@ -207,6 +210,9 @@ func (s *Store) UpsertOverlayNode(ctx context.Context, n OverlayNode) error {
 			label=EXCLUDED.label, node_type=EXCLUDED.node_type, anchor_layer=EXCLUDED.anchor_layer,
 			anchor_id=EXCLUDED.anchor_id, properties=EXCLUDED.properties`,
 		s.scope, n.OverlayID, n.NodeID, n.Label, n.NodeType, n.AnchorLayer, n.AnchorID, props)
+	if err == nil {
+		s.InvalidateStats()
+	}
 	return err
 }
 
@@ -286,6 +292,9 @@ func (s *Store) AddExtLink(ctx context.Context, l ExtLink) (ExtLink, error) {
 	err := s.db.QueryRow(ctx, `INSERT INTO sm_ext_links (scope, src_layer, src_id, dst_layer, dst_id, edge_type, weight, metadata)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
 		s.scope, strings.ToUpper(l.SrcLayer), l.SrcID, strings.ToUpper(l.DstLayer), l.DstID, l.EdgeType, l.Weight, meta).Scan(&l.ID)
+	if err == nil {
+		s.InvalidateStats()
+	}
 	return l, err
 }
 

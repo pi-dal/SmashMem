@@ -101,7 +101,10 @@ func (a *application) threadRow(c *ui.Context, p deskColors, t store.Thread) {
 					softTag(c, p, tagKind, smashCallLabel(t.SmashCallCount))
 				}
 			})
-			preview, _ := t.Metadata["summary"].(string)
+			preview := strings.TrimSpace(t.Summary)
+			if preview == "" {
+				preview, _ = t.Metadata["summary"].(string)
+			}
 			if strings.TrimSpace(preview) == "" {
 				preview = t.SourceKind + " · " + shortWorkspaceName(t.Workspace)
 			}

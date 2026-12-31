@@ -135,10 +135,13 @@ func TestPiImportPreservesLosslessRawEvidenceBeyond160StepsAnd4000Chars(t *testi
 		t.Fatalf("ThreadDetail: %v", err)
 	}
 
-	// 1. M0 pm_sources MUST hold the verbatim raw Pi JSONL bytes so raw evidence is independently verifiable.
-	var storedRaw []byte
-	if err := s.DB().QueryRow(ctx, `SELECT body FROM pm_sources WHERE scope=$1 AND source_id=$2`, s.Scope(), th.SourceID).Scan(&storedRaw); err != nil {
-		t.Fatalf("query pm_sources: %v", err)
+	// 1. M0 source MUST hold the verbatim raw Pi JSONL bytes (inline or 64 KiB chunked) so raw evidence is independently verifiable.
+	storedRaw, wd, err := s.PG().GetSourceBody(ctx, s.Scope(), th.SourceID)
+	if err != nil {
+		t.Fatalf("GetSourceBody: %v", err)
+	}
+	if wd {
+		t.Fatalf("source %s unexpectedly withdrawn", th.SourceID)
 	}
 	if !bytes.Equal(storedRaw, expectedRaw) {
 		t.Fatalf("M0 source bytes drifted from verbatim Pi JSONL (got %d bytes, want %d bytes)", len(storedRaw), len(expectedRaw))
@@ -638,13 +641,21 @@ func TestPiImportOversizedTsvectorChunkedProjectionsGiantImagesAndPartialRetry(t
 		t.Fatalf("ThreadDetail: %v", err)
 	}
 
-	// 1. Verbatim raw JSONL bytes MUST be preserved in pm_sources.
-	var storedRaw []byte
-	if err := s.DB().QueryRow(ctx, `SELECT body FROM pm_sources WHERE scope=$1 AND source_id=$2`, s.Scope(), th.SourceID).Scan(&storedRaw); err != nil {
-		t.Fatal(err)
+	// 1. Verbatim raw JSONL bytes MUST be preserved (content-addressed chunked when >=64 KiB, with pm_sources.body IS NULL).
+	storedRaw, wd, err := s.PG().GetSourceBody(ctx, s.Scope(), th.SourceID)
+	if err != nil || wd {
+		t.Fatalf("GetSourceBody: wd=%v err=%v", wd, err)
 	}
 	if !bytes.Equal(storedRaw, expectedRaw) {
 		t.Fatalf("pm_sources raw JSONL altered (got %d bytes, want %d bytes)", len(storedRaw), len(expectedRaw))
+	}
+	var storageMode string
+	var bodyIsNull bool
+	if err := s.DB().QueryRow(ctx, `SELECT storage_mode, body IS NULL FROM pm_sources WHERE scope=$1 AND source_id=$2`, s.Scope(), th.SourceID).Scan(&storageMode, &bodyIsNull); err != nil {
+		t.Fatal(err)
+	}
+	if storageMode != "chunked" || !bodyIsNull {
+		t.Fatalf("expected >1MB source stored chunked with body IS NULL, got mode=%q bodyIsNull=%v", storageMode, bodyIsNull)
 	}
 
 	// 2. Zero silent record drop: all 7 logical artifacts (h1 user, h2 text, tc_img, tc_dump, h3 img return, h4 dump return, h5 final) must exist

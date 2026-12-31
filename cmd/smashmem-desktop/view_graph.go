@@ -84,15 +84,58 @@ func (a *application) renderNetwork(c *ui.Context, p deskColors, route graphLoca
 		}
 	}
 
-	state.sync(c, p, route, a.graphData, a.selectedNodeID, highlights, a.graph3D, c.Theme().Dark)
+	state.sync(c, p, route, a.graphData, a.selectedNodeID, highlights, a.graph3D, c.Theme().Dark, a.graphPreserveViewport)
+	a.graphPreserveViewport = false
 
 	frame := styleGraphStage(ui.Box(c).Fill(), p, a.graph3D)
 	frame.Children(func() {
-		canvas := ui.Box(c.Key("smashmem.graph.canvas")).Fill().Role(ui.RoleImage).Label("Diary network").Cursor(state.cursor())
+		canvas := ui.Box(c.Key("smashmem.graph.canvas")).Fill().Focusable().Role(ui.RoleImage).Label("Diary network").Cursor(state.cursor())
 		if !canvas.Hovered() && state.gesture == geGestureNone {
 			state.hovered = -1
 		}
 		state.nav.Handle(c, canvas, state.handleNavigate, func(ev ui.InputEvent) bool {
+			if ev.Kind == ui.InputKeyDown && ev.Mods == 0 {
+				switch ev.Key {
+				case ui.KeyEqual:
+					state.ZoomBy(1.25)
+					return true
+				case ui.KeyMinus:
+					state.ZoomBy(0.8)
+					return true
+				case ui.Key0:
+					state.Fit()
+					return true
+				case ui.KeyRight, ui.KeyDown:
+					if len(a.graphData.Nodes) > 0 {
+						idx := 0
+						for i, n := range a.graphData.Nodes {
+							if n.ID == a.selectedNodeID {
+								idx = (i + 1) % len(a.graphData.Nodes)
+								break
+							}
+						}
+						a.inspectNode(a.graphData.Nodes[idx].ID)
+						return true
+					}
+				case ui.KeyLeft, ui.KeyUp:
+					if len(a.graphData.Nodes) > 0 {
+						idx := len(a.graphData.Nodes) - 1
+						for i, n := range a.graphData.Nodes {
+							if n.ID == a.selectedNodeID {
+								idx = (i - 1 + len(a.graphData.Nodes)) % len(a.graphData.Nodes)
+								break
+							}
+						}
+						a.inspectNode(a.graphData.Nodes[idx].ID)
+						return true
+					}
+				case ui.KeyEnter:
+					if a.selectedNodeID != "" {
+						a.dig(a.selectedNodeID)
+						return true
+					}
+				}
+			}
 			return state.handleInput(ev, func(id string) {
 				a.inspectNode(id)
 			}, func(id string) {
@@ -105,6 +148,7 @@ func (a *application) renderNetwork(c *ui.Context, p deskColors, route graphLoca
 		})
 
 		a.graphCanvasLegend(c, p, route, state, matchedHighlights, highlightKind)
+		a.graphCanvasProgress(c, p)
 		a.graphCanvasStatus(c, p, route, state)
 		a.graphCanvasHUD(c, p, state)
 	})
@@ -139,15 +183,19 @@ func (a *application) graphCanvasLegend(c *ui.Context, p deskColors, route graph
 		} else if state.ClusterCount() > 1 {
 			// Community owns node color on clustered Diary graphs: show top
 			// cluster tints instead of repeating a single "Fact" subkind.
+			maxLegend := 4
+			if (a.graphExpanding || a.graphExpandErr != "") && (state.width == 0 || state.width < 680) {
+				maxLegend = 2
+			}
 			for _, cl := range state.Clusters() {
 				if cl.Layer == "ISOLATED" || cl.Count < 2 {
 					continue
 				}
 				items = append(items, legendEntry{
-					label: firstSingleLine(cl.Label, 16),
+					label: firstSingleLine(cl.Label, 14),
 					color: cl.Color,
 				})
-				if len(items) == 4 {
+				if len(items) == maxLegend {
 					break
 				}
 			}
@@ -225,6 +273,33 @@ func (a *application) graphCanvasLegend(c *ui.Context, p deskColors, route graph
 	})
 }
 
+func (a *application) graphCanvasProgress(c *ui.Context, p deskColors) {
+	if !a.graphExpanding && a.graphExpandErr == "" {
+		return
+	}
+	hasRecovery := a.graphExpandErr != ""
+	pill := ui.Row(c.Key("graph-canvas-progress")).Absolute().Top(12).Right(12).
+		AlignItems(ui.Center).Gap(8).Padding(5, 10).Radius(12).
+		Background(p.Card.Alpha(0.94)).Border(1, p.Border)
+	if !hasRecovery {
+		pill.PassThrough()
+	}
+	pill.Children(func() {
+		if a.graphExpanding {
+			sunbeam.Spinner(c).Label("Loading full graph")
+			ui.Text(c, "Loading full graph…").FontSize(12).TextColor(p.Muted).SingleLine()
+			return
+		}
+		ui.Text(c, "Partial graph").FontSize(12).TextColor(p.Warn).SingleLine()
+		retryBtn := ui.ButtonBase(c.Key("graph-retry-full")).Height(22).Padding(0, 8).Radius(11).
+			Center().Focusable().Cursor(ui.CursorPointer).Label("Retry full").
+			OnClick(a.retryGraphFullLoad)
+		sunbeam.Face(c, retryBtn).Children(func() {
+			ui.Text(c, "Retry full").FontSize(11.5).FontWeight(500).TextColor(p.Ink).SingleLine()
+		})
+	})
+}
+
 func (a *application) graphCanvasStatus(c *ui.Context, p deskColors, route graphLocation, state *clusterGraphState) {
 	hoveredID := state.Hovered()
 	var hovered *store.GraphNode
@@ -236,9 +311,9 @@ func (a *application) graphCanvasStatus(c *ui.Context, p deskColors, route graph
 			}
 		}
 	}
-	ui.Row(c).Absolute().Bottom(12).Left(12).PassThrough().
+	ui.Row(c.Key("graph-canvas-status")).Absolute().Bottom(12).Left(12).PassThrough().
 		AlignItems(ui.Center).Gap(8).Padding(6, 12).Radius(12).
-		Background(p.Card.Alpha(0.90)).Border(1, p.Border).Children(func() {
+		Background(p.Card.Alpha(0.92)).Border(1, p.Border).Children(func() {
 		if hovered != nil {
 			col, _ := diaryNodeStyleForRoute(p, route, *hovered, hovered.ID == a.selectedNodeID)
 			ui.Box(c).Size(7, 7).Radius(4).Background(col).Shrink(0)

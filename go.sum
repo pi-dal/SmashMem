@@ -4,10 +4,10 @@ github.com/atotto/clipboard v0.1.4 h1:EH0zSVneZPSuFR11BlR9YppQTVDbh5+16AmcJi4g1z
 github.com/atotto/clipboard v0.1.4/go.mod h1:ZY9tmq7sm5xIbd9bOK4onWV4S6X0u6GY7Vn0Yu86PYI=
 github.com/aymanbagabas/go-osc52/v2 v2.0.1 h1:HwpRHbFMcZLEVr42D4p7XBqjyuxQH5SMiErDT4WkJ2k=
 github.com/aymanbagabas/go-osc52/v2 v2.0.1/go.mod h1:uYgXzlJ7ZpABp8OJ+exZzJJhRNQ2ASbcXHWsFqH8hp8=
-github.com/buildsense-ai/pledge-mem/core v0.0.0-20261231141052-eae2b42c7aec h1:gmIbMDbnQnD9PHGCt3176JOKtx3zgoyKfSu7QnrTPJ8=
-github.com/buildsense-ai/pledge-mem/core v0.0.0-20261231141052-eae2b42c7aec/go.mod h1:aAZZ9AKT8YTqeQe9q7l67qckKpAqXmvbrOdS0xgMl24=
-github.com/buildsense-ai/pledge-mem/pgstore v0.0.0-20261231141052-eae2b42c7aec h1:T7ufhEcZ+Qtn1DFbNOZS0CQfl3y+2rZmKQWNdlwu+d8=
-github.com/buildsense-ai/pledge-mem/pgstore v0.0.0-20261231141052-eae2b42c7aec/go.mod h1:CwXKyNdwsTOBMAWmcDqKp8cfAvL1AmCE7mR3WrTYzPU=
+github.com/buildsense-ai/pledge-mem/core v0.0.0-20261231150506-1966f3c41bef h1:O/bUwMcpc//OQ2EGbMhltVx/ISgV5a14ud6nqG7Qsy4=
+github.com/buildsense-ai/pledge-mem/core v0.0.0-20261231150506-1966f3c41bef/go.mod h1:aAZZ9AKT8YTqeQe9q7l67qckKpAqXmvbrOdS0xgMl24=
+github.com/buildsense-ai/pledge-mem/pgstore v0.0.0-20261231150506-1966f3c41bef h1:v4MCdUPzAHceuFpxVK4y2+Qa20CV7HZWCa14bAs9sV8=
+github.com/buildsense-ai/pledge-mem/pgstore v0.0.0-20261231150506-1966f3c41bef/go.mod h1:CwXKyNdwsTOBMAWmcDqKp8cfAvL1AmCE7mR3WrTYzPU=
 github.com/charmbracelet/bubbles v0.21.0 h1:9TdC97SdRVg/1aaXNVWfFH3nnLAwOXr8Fn6u6mfQdFs=
 github.com/charmbracelet/bubbles v0.21.0/go.mod h1:HF+v6QUR4HkEpz62dx7ym2xc71/KBHg+zKwJtMw+qtg=
 github.com/charmbracelet/bubbletea v1.3.11 h1:WwUn0joW0ZisQUYyXsBHcl2LJTOzq9vSevGgDLe0KXk=

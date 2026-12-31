@@ -102,7 +102,7 @@ func OpenAPISpec(baseURL string) map[string]any {
 		"openapi": "3.1.0",
 		"info": map[string]any{
 			"title":       "SmashMem Local API",
-			"version":     "0.1.27",
+			"version":     "0.1.28",
 			"description": "Local REST & MCP API for SmashMem — Extensible Three-Layer Graph (M0 / E / D) built on SMASH.",
 		},
 		"servers": []map[string]any{{"url": baseURL}},
@@ -145,6 +145,9 @@ func enrichOpenAPIOperation(method, path string, op map[string]any) {
 			{"name": "q", "in": "query", "schema": map[string]any{"type": "string"}},
 			{"name": "limit", "in": "query", "schema": map[string]any{"type": "integer"}},
 			{"name": "offset", "in": "query", "schema": map[string]any{"type": "integer"}},
+			{"name": "summary", "in": "query", "description": "Set to 1/true to return lightweight summaries without reading large metadata JSONB blobs", "schema": map[string]any{"type": "boolean"}},
+			{"name": "view", "in": "query", "description": "Optional view mode ('summary' omits large metadata)", "schema": map[string]any{"type": "string", "enum": []string{"full", "summary"}}},
+			{"name": "favorite", "in": "query", "description": "Set to 1/true to filter favorite threads only", "schema": map[string]any{"type": "boolean"}},
 		}
 	case "GET /api/v1/threads/{id}/contrasts":
 		op["parameters"] = []map[string]any{

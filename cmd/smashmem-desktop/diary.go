@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -9,6 +10,11 @@ import (
 	"strings"
 
 	"github.com/pi-dal/smashmem/internal/store"
+)
+
+const (
+	diaryProgressiveStageLimit    = 80
+	reactProgressiveStageSessions = 16
 )
 
 // Navigation keeps identifiers only. Reopening a projection must recheck both
@@ -38,6 +44,7 @@ func (a *application) openDiary(doc, anchor string) {
 }
 
 func (a *application) refreshGraph() {
+	a.cancelGraphRequest()
 	a.graphRequest++
 	a.clearAnalysis()
 	a.graphData = store.ThreeLayerGraph{}
@@ -46,10 +53,43 @@ func (a *application) refreshGraph() {
 	a.reactFocusedThread = ""
 	a.reactFailed = false
 	a.graphLoading, a.graphFailed = true, false
+	a.graphExpanding = false
+	a.graphExpandErr = ""
+	a.graphPreserveViewport = false
 	a.errMsg = ""
+	a.noticeMsg = ""
 	route := a.graphLocation()
 	route.query, route.selected = a.graphSearch, a.selectedNodeID
-	go a.loadDiary(a.graphRequest, route)
+	ctx, cancel := context.WithCancel(context.Background())
+	a.graphCancel = cancel
+	go a.loadDiary(ctx, a.graphRequest, route)
+}
+
+// retryGraphFullLoad retries only the background Stage 2 full-scope expansion
+// while keeping the already-visible Stage 1 partial graph, selection, and viewport intact.
+func (a *application) retryGraphFullLoad() {
+	if a.graphLoading {
+		return
+	}
+	if len(a.graphData.Nodes) == 0 && len(a.reactGraph.Nodes) == 0 {
+		a.refreshGraph()
+		return
+	}
+	a.cancelGraphRequest()
+	a.graphRequest++
+	req := a.graphRequest
+	a.graphExpanding = true
+	a.graphExpandErr = ""
+	route := a.graphLocation()
+	route.query, route.selected = a.graphSearch, a.selectedNodeID
+	ctx, cancel := context.WithCancel(context.Background())
+	a.graphCancel = cancel
+	if a.isReActGraph() && strings.TrimSpace(route.reactThread) == "" {
+		mode := a.activeGraphTab()
+		go a.expandReActFull(ctx, req, mode)
+		return
+	}
+	go a.expandDiaryFull(ctx, req, route)
 }
 
 // activeGraphTab returns the canonical 3-layer SMASH / Catslog graph view:
@@ -97,11 +137,17 @@ func (a *application) openReActSession(scope, threadID string, offset int) {
 	}})
 }
 
-func (a *application) loadDiary(request uint64, route graphLocation) {
+func (a *application) loadDiary(ctx context.Context, request uint64, route graphLocation) {
 	if route.root() && (route.scope == "session" || route.scope == "memory") {
-		rg, err := a.fetchReAct(route.scope, route.reactThread)
+		merged := strings.TrimSpace(route.reactThread) == ""
+		stage1Sessions := 10000
+		if merged {
+			stage1Sessions = reactProgressiveStageSessions
+		}
+		rg, err := a.fetchReActCtx(ctx, route.scope, route.reactThread, stage1Sessions)
+		needsFull := err == nil && merged && (rg.HasMore || len(rg.Sessions) >= reactProgressiveStageSessions)
 		a.post(func() {
-			if request != a.graphRequest {
+			if request != a.graphRequest || ctx.Err() != nil {
 				return
 			}
 			a.graphLoading = false
@@ -117,24 +163,39 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 			a.reactGraph = rg
 			a.reactState = reactCanvasState{}
 			a.reactFocusedThread = route.reactThread
+			a.graphExpanding = needsFull
+			a.graphExpandErr = ""
 			if a.booting && a.page == pageGraph {
 				a.finishBoot()
 			}
 		})
+		if needsFull {
+			a.expandReActFull(ctx, request, route.scope)
+		}
 		return
 	}
 
-	g, err := a.fetchDiary(route)
+	progressiveDiary := route.root() && route.scope != "sessions"
+	stage1Limit := 10000
+	if progressiveDiary {
+		stage1Limit = diaryProgressiveStageLimit
+	}
+	g, err := a.fetchDiaryStage(ctx, route, stage1Limit)
 	var fallbackReAct store.ReActGraph
+	fallbackNeedsFull := false
 	if err == nil && route.root() && route.scope == "" && route.query == "" && route.selected == "" && len(g.Nodes) == 0 {
 		// Align with SMASH §3.1 & Catslog §04-05: when no Diary projections exist
-		// yet, open directly on the unified merged Session ReAct Graph (no pagination).
-		if rg, rerr := a.fetchReAct("session", ""); rerr == nil && len(rg.Nodes) > 0 {
+		// yet, open directly on the unified merged Session ReAct Graph progressively.
+		if rg, rerr := a.fetchReActCtx(ctx, "session", "", reactProgressiveStageSessions); rerr == nil && len(rg.Nodes) > 0 {
 			fallbackReAct = rg
+			fallbackNeedsFull = rg.HasMore || len(rg.Sessions) >= reactProgressiveStageSessions
 		}
 	}
+	needsFullDiary := err == nil && progressiveDiary && len(fallbackReAct.Nodes) == 0 &&
+		(g.HasMore || len(g.Nodes) >= diaryProgressiveStageLimit)
+
 	a.post(func() {
-		if request != a.graphRequest {
+		if request != a.graphRequest || ctx.Err() != nil {
 			return
 		}
 		a.graphLoading = false
@@ -150,12 +211,16 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 			a.reactGraph = fallbackReAct
 			a.reactState = reactCanvasState{}
 			a.reactFocusedThread = ""
+			a.graphExpanding = fallbackNeedsFull
+			a.graphExpandErr = ""
 			if a.booting && a.page == pageGraph {
 				a.finishBoot()
 			}
 			return
 		}
 		a.graphData = g
+		a.graphExpanding = needsFullDiary
+		a.graphExpandErr = ""
 		if a.booting && a.page == pageGraph {
 			a.finishBoot()
 		}
@@ -166,7 +231,7 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 			}
 		}
 		a.inspectNode("")
-		if route.selected != "" {
+		if route.selected != "" && !needsFullDiary {
 			a.noticeMsg = "The selected revision is unavailable. Choose a current entry."
 		}
 		if route.focus != "" && len(g.Nodes) > 0 {
@@ -175,19 +240,101 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 			a.inspectNode(g.Nodes[1].ID)
 		}
 	})
+
+	if fallbackNeedsFull {
+		a.expandReActFull(ctx, request, "session")
+		return
+	}
+	if needsFullDiary {
+		a.expandDiaryFull(ctx, request, route)
+	}
 }
 
-func (a *application) fetchReAct(mode, threadID string) (store.ReActGraph, error) {
+func (a *application) expandDiaryFull(ctx context.Context, request uint64, route graphLocation) {
+	full, err := a.fetchDiaryStage(ctx, route, 10000)
+	a.post(func() {
+		if request != a.graphRequest || ctx.Err() != nil {
+			return
+		}
+		a.graphExpanding = false
+		if err != nil {
+			// Keep the already-usable Stage 1 partial graph visible and offer recovery.
+			a.graphExpandErr = err.Error()
+			return
+		}
+		liveSelected := a.selectedNodeID
+		a.graphExpandErr = ""
+		a.graphPreserveViewport = true
+		a.graphData = full
+
+		// Preserve live user selection made while Stage 2 loaded, or resolve deferred route selection.
+		if liveSelected != "" {
+			for _, n := range full.Nodes {
+				if n.ID == liveSelected {
+					a.selectedNodeID = liveSelected
+					return
+				}
+			}
+		}
+		if route.selected != "" {
+			for _, n := range full.Nodes {
+				if n.ID == route.selected && (!route.root() || route.anchor == "" || n.Properties["anchor"] == route.anchor) {
+					a.inspectNode(n.ID)
+					return
+				}
+			}
+			a.inspectNode("")
+			a.noticeMsg = "The selected revision is unavailable. Choose a current entry."
+		}
+	})
+}
+
+func (a *application) expandReActFull(ctx context.Context, request uint64, mode string) {
+	full, err := a.fetchReActCtx(ctx, mode, "", 10000)
+	a.post(func() {
+		if request != a.graphRequest || ctx.Err() != nil {
+			return
+		}
+		a.graphExpanding = false
+		if err != nil {
+			a.graphExpandErr = err.Error()
+			return
+		}
+		liveSelected := a.reactSelectedID
+		liveFocused := a.reactFocusedThread
+		a.graphExpandErr = ""
+		a.graphPreserveViewport = true
+		a.reactGraph = full
+		if liveSelected != "" {
+			found := false
+			for _, nd := range full.Nodes {
+				if nd.ID == liveSelected {
+					found = true
+					break
+				}
+			}
+			if !found {
+				a.reactSelectedID = ""
+			}
+		}
+		a.reactFocusedThread = liveFocused
+	})
+}
+
+func (a *application) fetchReActCtx(ctx context.Context, mode, threadID string, sessions int) (store.ReActGraph, error) {
 	var rg store.ReActGraph
 	var path string
 	if strings.TrimSpace(threadID) == "" {
-		path = fmt.Sprintf("/api/v1/graph/react?mode=%s&sessions=10000&per_session=12",
-			url.QueryEscape(mode))
+		if sessions <= 0 {
+			sessions = 10000
+		}
+		path = fmt.Sprintf("/api/v1/graph/react?mode=%s&sessions=%d&per_session=12",
+			url.QueryEscape(mode), sessions)
 	} else {
 		path = fmt.Sprintf("/api/v1/graph/react?mode=%s&limit=2000&thread_id=%s",
 			url.QueryEscape(mode), url.QueryEscape(threadID))
 	}
-	err := a.getJSON(path, &rg)
+	err := a.getJSONCtx(ctx, path, &rg)
 	return rg, err
 }
 
@@ -202,9 +349,12 @@ func (a *application) setGraphScope(scope string) {
 	a.navigate(location{page: pageGraph, graph: graphLocation{scope: scope}})
 }
 
-func (a *application) fetchDiary(route graphLocation) (store.ThreeLayerGraph, error) {
+func (a *application) fetchDiaryStage(ctx context.Context, route graphLocation, rootLimit int) (store.ThreeLayerGraph, error) {
 	var g store.ThreeLayerGraph
-	limit := 10000
+	limit := rootLimit
+	if limit <= 0 {
+		limit = 10000
+	}
 	if route.focus != "" || route.diary != "" {
 		limit = 200
 	}
@@ -213,13 +363,13 @@ func (a *application) fetchDiary(route graphLocation) (store.ThreeLayerGraph, er
 	}
 	path := fmt.Sprintf("/api/v1/graph/layers?limit=%d&overlays=none", limit)
 	if route.focus != "" {
-		if err := a.getJSON(path+"&d=0&e=1&m0=1&focus="+url.QueryEscape(route.focus), &g); err != nil {
+		if err := a.getJSONCtx(ctx, path+"&d=0&e=1&m0=1&focus="+url.QueryEscape(route.focus), &g); err != nil {
 			return store.ThreeLayerGraph{}, err
 		}
 		if route.diary != "" {
 			// An explicit source link from a memory must still refer to the
 			// same revision and the same projection on every visit.
-			m, err := a.readDiary(route.diary)
+			m, err := a.readDiaryCtx(ctx, route.diary)
 			if err != nil {
 				return store.ThreeLayerGraph{}, err
 			}
@@ -230,7 +380,7 @@ func (a *application) fetchDiary(route graphLocation) (store.ThreeLayerGraph, er
 		return focusedEvidence(g, route)
 	}
 	if route.root() && route.scope == "sessions" {
-		if err := a.getJSON("/api/v1/graph/sessions?limit=64&q="+url.QueryEscape(route.query), &g); err != nil {
+		if err := a.getJSONCtx(ctx, "/api/v1/graph/sessions?limit=64&q="+url.QueryEscape(route.query), &g); err != nil {
 			return store.ThreeLayerGraph{}, err
 		}
 		return g, nil
@@ -241,25 +391,26 @@ func (a *application) fetchDiary(route graphLocation) (store.ThreeLayerGraph, er
 		if route.query == "" && route.selected != "" {
 			path += "&focus=" + url.QueryEscape(route.selected)
 		}
-		if err := a.getJSON(path, &g); err != nil {
+		if err := a.getJSONCtx(ctx, path, &g); err != nil {
 			return g, err
 		}
 		out := diaryOnly(g)
+		out.HasMore = g.HasMore
 		return out, nil
 	}
-	if err := a.getJSON(path+"&e=1&m0=1&focus="+url.QueryEscape(route.diary), &g); err != nil {
+	if err := a.getJSONCtx(ctx, path+"&e=1&m0=1&focus="+url.QueryEscape(route.diary), &g); err != nil {
 		return g, err
 	}
-	m, err := a.readDiary(route.diary)
+	m, err := a.readDiaryCtx(ctx, route.diary)
 	if err != nil {
 		return store.ThreeLayerGraph{}, err
 	}
 	return diaryProjection(g, route, m)
 }
 
-func (a *application) readDiary(id string) (store.Memory, error) {
+func (a *application) readDiaryCtx(ctx context.Context, id string) (store.Memory, error) {
 	var m store.Memory
-	err := a.getJSON("/api/v1/memories/"+url.PathEscape(strings.TrimPrefix(id, "D:")), &m)
+	err := a.getJSONCtx(ctx, "/api/v1/memories/"+url.PathEscape(strings.TrimPrefix(id, "D:")), &m)
 	return m, err
 }
 

@@ -272,7 +272,9 @@ func topologyHash(nodes []store.GraphNode, edges []store.GraphEdge, isRoot bool)
 }
 
 // sync reconciles application graph data, clustering, styling, and mode with
-// the retained simulation and camera state.
+// the retained simulation and camera state. When preserveViewport is true and
+// the user already adjusted the camera during a progressive Stage 1 -> Stage 2
+// upgrade, the camera pan/zoom/orbit is preserved instead of snapping back.
 func (s *clusterGraphState) sync(
 	c *ui.Context,
 	p deskColors,
@@ -282,6 +284,7 @@ func (s *clusterGraphState) sync(
 	highlights map[string]bool,
 	is3D bool,
 	dark bool,
+	preserveViewport bool,
 ) {
 	s.init()
 	s.reduceMotion = c.Preferences().ReduceMotion || c.Instant()
@@ -293,11 +296,15 @@ func (s *clusterGraphState) sync(
 	key := topologyHash(g.Nodes, g.Edges, isRoot)
 	topoChanged := key != s.topoKey || len(s.nodes) != len(g.Nodes)
 	if topoChanged {
+		keepCamera := preserveViewport && s.ready && s.userInteracted
 		s.rebuildTopology(p, route, g)
 		s.topoKey = key
 		s.isRoot = isRoot
-		s.ready = false
-		s.userInteracted = false
+		if !keepCamera {
+			s.ready = false
+			s.userInteracted = false
+		}
+		s.lastAdv = time.Time{}
 		s.hovered = -1
 		s.simAlpha = 1.0
 		s.settled = false

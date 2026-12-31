@@ -32,7 +32,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/tui"
 )
 
-var version = "0.1.27"
+var version = "0.1.28"
 
 const usageText = `SmashMem CLI — Three-Layer Graph Memory System (M0 / E / D) built on SMASH.
 
@@ -59,7 +59,7 @@ Commands:
   working-memory    Daily Working Memory briefing (show|refresh|set)
   llm               Hybrid LLM operations (status|magpie|use-magpie|distill|suggest-links|feynman)
   sync              Cross-device memory sync (status|now|export|import)
-  db                Database storage maintenance (compact-vis|rehydrate-vis|restore-vis-backup)
+  db                Database storage maintenance (compact-vis|rehydrate-vis|restore-vis-backup|compact-sources|rehydrate-sources)
   config            Show or initialize ~/.smashmem/config.json (show|init|path)
   api               Inspect HTTP API (routes|spec|logs)
   mcp               Serve MCP JSON-RPC 2.0 over stdio (4-tool Lite default; --full for all tools)
@@ -236,9 +236,14 @@ func runDoctor(cfg config.Config, opts cliOpts) {
 			"atif":   pathExists(cfg.Sources.AtifDir),
 		},
 	}
-	if resp, err := callAPI(opts, http.MethodGet, "/status", nil); err == nil {
+	if health, err := callAPI(opts, http.MethodGet, "/health", nil); err == nil {
 		checks["daemon_reachable"] = true
-		checks["daemon_status"] = resp
+		checks["daemon_health"] = health
+		if resp, err := callAPI(opts, http.MethodGet, "/status", nil); err == nil {
+			checks["daemon_status"] = resp
+		} else {
+			checks["daemon_status_error"] = err.Error()
+		}
 	} else {
 		checks["daemon_reachable"] = false
 		checks["daemon_error"] = err.Error()
@@ -735,7 +740,7 @@ func runSync(ctx context.Context, cfg config.Config, opts cliOpts, args []string
 
 func runDB(ctx context.Context, cfg config.Config, opts cliOpts, args []string) {
 	if len(args) == 0 {
-		fatalf("usage: smashmem db <compact-vis|rehydrate-vis|restore-vis-backup> [flags]")
+		fatalf("usage: smashmem db <compact-vis|rehydrate-vis|restore-vis-backup|compact-sources|rehydrate-sources> [flags]")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -837,8 +842,57 @@ func executeDBCommand(ctx context.Context, s *store.Store, sub string, rest []st
 			return nil, err
 		}
 		return map[string]any{"restored": true, "table": "pm_hg_vis"}, nil
+	case "compact-sources":
+		fs := flag.NewFlagSet("db compact-sources", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		apply := fs.Bool("apply", false, "Apply 64 KiB M0 source chunk compaction (default is read-only dry-run)")
+		scope := fs.String("scope", "", "Optional scope filter (empty = all scopes)")
+		sourceID := fs.String("source", "", "Optional source_id filter")
+		minBytes := fs.Int("min-bytes", pgstore.DefaultSourceChunkSize, "Minimum inline byte size to compact (default 65536)")
+		maxSources := fs.Int("max-sources", 0, "Optional batch cap on number of sources (0 = all)")
+		pruneOrphans := fs.Bool("prune-orphans", false, "Prune unreferenced pm_source_chunks rows after compaction")
+		vacuumFull := fs.Bool("vacuum-full", false, "Run VACUUM FULL pm_sources after compaction to reclaim OS disk space")
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		if (*pruneOrphans || *vacuumFull) && !*apply {
+			return nil, errors.New("--prune-orphans and --vacuum-full require --apply")
+		}
+		if *vacuumFull && (strings.TrimSpace(*scope) != "" || strings.TrimSpace(*sourceID) != "" || *maxSources > 0) {
+			return nil, errors.New("--vacuum-full rewrites pm_sources for the entire database and cannot be combined with --scope, --source, or --max-sources")
+		}
+		return s.PG().CompactHistoricalSources(ctx, pgstore.CompactSourcesOptions{
+			Scope:             *scope,
+			SourceID:          *sourceID,
+			MinBytes:          *minBytes,
+			MaxSources:        *maxSources,
+			DryRun:            !*apply,
+			PruneOrphanChunks: *apply && *pruneOrphans,
+			VacuumFull:        *apply && *vacuumFull,
+		})
+	case "rehydrate-sources":
+		fs := flag.NewFlagSet("db rehydrate-sources", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		apply := fs.Bool("apply", false, "Apply verified rollback from chunked M0 sources back into inline pm_sources.body (default is dry-run)")
+		scope := fs.String("scope", "", "Optional scope filter (empty = all scopes)")
+		sourceID := fs.String("source", "", "Optional source_id filter")
+		maxSources := fs.Int("max-sources", 0, "Optional batch cap on number of sources (0 = all)")
+		pruneOrphans := fs.Bool("prune-orphans", false, "Prune pm_source_chunks rows no longer referenced by any source")
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		if *pruneOrphans && !*apply {
+			return nil, errors.New("--prune-orphans requires --apply")
+		}
+		return s.PG().RehydrateHistoricalSources(ctx, pgstore.RehydrateSourcesOptions{
+			Scope:             *scope,
+			SourceID:          *sourceID,
+			MaxSources:        *maxSources,
+			DryRun:            !*apply,
+			PruneOrphanChunks: *apply && *pruneOrphans,
+		})
 	default:
-		return nil, fmt.Errorf("unknown db subcommand %q (expected compact-vis|rehydrate-vis|restore-vis-backup)", sub)
+		return nil, fmt.Errorf("unknown db subcommand %q (expected compact-vis|rehydrate-vis|restore-vis-backup|compact-sources|rehydrate-sources)", sub)
 	}
 }
 

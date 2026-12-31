@@ -195,7 +195,7 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 	recentRows, err := s.db.Query(ctx, `
 		SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
 		       t.turn_count, t.artifact_count, t.started_at, t.updated_at,
-		       COALESCE(t.metadata->>'agent_name', '')
+		       COALESCE(t.agent_name, '')
 		FROM sm_threads t
 		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
 		WHERE t.scope=$1 AND NOT s.withdrawn AND t.artifact_count > 0
@@ -228,7 +228,7 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		row := s.db.QueryRow(ctx, `
 			SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
 			       t.turn_count, t.artifact_count, t.started_at, t.updated_at,
-			       COALESCE(t.metadata->>'agent_name', '')
+			       COALESCE(t.agent_name, '')
 			FROM sm_threads t
 			JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
 			WHERE t.scope=$1 AND (t.thread_id=$2 OR t.source_id=$2 OR 'M0:'||t.source_id=$2)
@@ -816,15 +816,19 @@ func (s *Store) BuildMergedReActGraph(ctx context.Context, mode string, maxSessi
 		Merged: true,
 	}
 
+	fetchLimit := maxSessions
+	if maxSessions < 10000 {
+		fetchLimit = maxSessions + 1
+	}
 	rows, err := s.db.Query(ctx, `
 		SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
 		       t.turn_count, t.artifact_count, t.started_at, t.updated_at,
-		       COALESCE(t.metadata->>'agent_name', '')
+		       COALESCE(t.agent_name, '')
 		FROM sm_threads t
 		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
 		WHERE t.scope=$1 AND NOT s.withdrawn AND t.artifact_count > 0
 		ORDER BY t.updated_at DESC, t.thread_id DESC
-		LIMIT $2`, s.scope, maxSessions)
+		LIMIT $2`, s.scope, fetchLimit)
 	if err != nil {
 		return out, err
 	}
@@ -844,13 +848,21 @@ func (s *Store) BuildMergedReActGraph(ctx context.Context, mode string, maxSessi
 	if len(threads) == 0 {
 		return out, nil
 	}
+	hasMore := false
+	if len(threads) > maxSessions {
+		hasMore = true
+		threads = threads[:maxSessions]
+	}
+	out.HasMore = hasMore
 	out.RecentThreads = threads
 	out.Thread = threads[0]
 
 	// Large multi-session galaxy (>24 sessions): use 4 batched SQL queries so
 	// thousands of sessions load in ~150ms instead of N*10 sequential queries.
 	if len(threads) > 24 {
-		return s.buildMergedReActGraphBatched(ctx, mode, threads, perSessionLimit)
+		batched, err := s.buildMergedReActGraphBatched(ctx, mode, threads, perSessionLimit)
+		batched.HasMore = hasMore
+		return batched, err
 	}
 
 	edgeSeq := 0

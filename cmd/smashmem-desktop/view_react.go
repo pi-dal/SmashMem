@@ -167,11 +167,12 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 	rg := a.reactGraph
 	memoryMode := a.isMemoryFilterGraph()
 	state := &a.reactState
-	state.sync(c, p, rg, memoryMode, a.reactShowPruned, a.reactSelectedID, a.reactFocusedThread, a.graph3D, c.Theme().Dark)
+	state.sync(c, p, rg, memoryMode, a.reactShowPruned, a.reactSelectedID, a.reactFocusedThread, a.graph3D, c.Theme().Dark, a.graphPreserveViewport)
+	a.graphPreserveViewport = false
 
 	frame := styleGraphStage(ui.Box(c).Fill(), p, a.graph3D)
 	frame.Children(func() {
-		canvas := ui.Box(c.Key("smashmem.react.canvas")).Fill().Role(ui.RoleImage).Label("Session ReAct graph").Cursor(state.cursor())
+		canvas := ui.Box(c.Key("smashmem.react.canvas")).Fill().Focusable().Role(ui.RoleImage).Label("Session ReAct graph").Cursor(state.cursor())
 		if !canvas.Hovered() && state.gesture == geGestureNone {
 			state.hovered = -1
 		}
@@ -213,6 +214,7 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 				}
 			}
 		}
+		a.graphCanvasProgress(c, p)
 		ui.Text(c, stats).Absolute().Bottom(18).Left(18).PassThrough().
 			FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").MaxWidth(320)
 

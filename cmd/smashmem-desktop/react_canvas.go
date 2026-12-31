@@ -126,6 +126,7 @@ func (s *reactCanvasState) sync(
 	focusedThread string,
 	is3D bool,
 	dark bool,
+	preserveViewport bool,
 ) {
 	s.init()
 	s.reduceMotion = c.Preferences().ReduceMotion || c.Instant()
@@ -138,11 +139,15 @@ func (s *reactCanvasState) sync(
 	hidePruned := memoryMode && !showPruned
 	key := fmt.Sprintf("%v:%s:%d:%d:%v:%d", rg.Merged, rg.Thread.ThreadID, len(rg.Sessions), len(rg.Nodes), hidePruned, len(rg.Edges))
 	if key != s.topoKey {
+		keepCamera := preserveViewport && s.ready && s.userInteracted
 		s.rebuild(p, rg, hidePruned)
 		s.topoKey = key
 		s.styleKey = ""
-		s.ready = false
-		s.userInteracted = false
+		if !keepCamera {
+			s.ready = false
+			s.userInteracted = false
+		}
+		s.lastAdv = time.Time{}
 		s.hovered = -1
 	} else if modeChanged {
 		s.userInteracted = false

@@ -231,3 +231,32 @@ CREATE INDEX IF NOT EXISTS pm_hg_artifacts_scope_idx ON pm_hg_artifacts (scope);
 CREATE INDEX IF NOT EXISTS pm_hg_hyperedges_scope_idx ON pm_hg_hyperedges (scope);
 CREATE INDEX IF NOT EXISTS pm_projections_scope_source_idx ON pm_projections (scope, source_id);
 CREATE INDEX IF NOT EXISTS pm_projections_scope_active_idx ON pm_projections (scope, is_meta, branch_state);
+
+-- Lightweight thread listing projection columns so summary list queries never read or detoast large metadata JSONB.
+ALTER TABLE sm_threads ADD COLUMN IF NOT EXISTS list_summary TEXT;
+ALTER TABLE sm_threads ADD COLUMN IF NOT EXISTS agent_name TEXT;
+
+CREATE OR REPLACE FUNCTION sm_threads_sync_summary_cols() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.list_summary := left(COALESCE(NEW.metadata->>'summary', ''), 280);
+    NEW.agent_name   := left(COALESCE(NEW.metadata->>'agent_name', ''), 120);
+    RETURN NEW;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgname = 'sm_threads_sync_summary_cols_trg'
+          AND tgrelid = 'sm_threads'::regclass
+    ) THEN
+        CREATE TRIGGER sm_threads_sync_summary_cols_trg
+            BEFORE INSERT OR UPDATE OF metadata ON sm_threads
+            FOR EACH ROW EXECUTE FUNCTION sm_threads_sync_summary_cols();
+    END IF;
+END $$;
+
+UPDATE sm_threads
+SET list_summary = left(COALESCE(metadata->>'summary', ''), 280),
+    agent_name   = left(COALESCE(metadata->>'agent_name', ''), 120)
+WHERE list_summary IS NULL OR agent_name IS NULL;

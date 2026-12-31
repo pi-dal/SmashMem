@@ -54,6 +54,10 @@ func New(db *pgxpool.Pool, scope string) *Store {
 		strings.EqualFold(strings.TrimSpace(os.Getenv("SMASHMEM_LEGACY_VIS")), "true") {
 		s.pg.SetCompactVisDisabled(true)
 	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("SMASHMEM_LEGACY_SOURCES")), "1") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("SMASHMEM_LEGACY_SOURCES")), "true") {
+		s.pg.SetChunkedSourcesDisabled(true)
+	}
 	s.registerBuiltinAnalyzers()
 	return s
 }
@@ -84,6 +88,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		if err := s.pg.UpgradeVisCompactSchema(ctx); err != nil {
 			return fmt.Errorf("upgrade pm_* schema for compact vis: %w", err)
+		}
+		if err := s.pg.UpgradeSourceChunkSchema(ctx); err != nil {
+			return fmt.Errorf("upgrade pm_* schema for chunked sources: %w", err)
 		}
 	}
 	if _, err := s.db.Exec(ctx, smSchemaSQL); err != nil {
@@ -202,8 +209,13 @@ type Stats struct {
 	WorkingMemoryDays   int            `json:"working_memory_days"`
 }
 
-// Stats returns live counts across M0, E, D, overlays, threads, and proposals.
+// Stats returns live (or xid8-verified cached & singleflight-coalesced) counts across
+// M0, E, D, overlays, threads, and proposals for this scope.
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
+	return s.statsCached(ctx, false)
+}
+
+func (s *Store) computeStats(ctx context.Context) (Stats, error) {
 	st := Stats{
 		Scope:           s.scope,
 		ThreadsBySource: map[string]int{},
@@ -468,6 +480,7 @@ func (s *Store) AddMemory(ctx context.Context, in AddMemoryInput) (Memory, error
 			ON CONFLICT (scope, overlay_id, node_id) DO NOTHING`,
 			s.scope, "lbl:"+lbl, lbl, anchorStr)
 	}
+	s.InvalidateStats()
 	return s.GetMemory(ctx, doc, rev, eid)
 }
 
@@ -981,12 +994,16 @@ func (s *Store) WithdrawMemory(ctx context.Context, doc string) (int, error) {
 		_ = s.pg.PutProjection(ctx, s.scope, pgstore.Projection{ID: projID, Source: srcID, Start: 0, End: 9, Body: "withdrawn"})
 		manifest = []string{projID}
 	}
-	return s.pg.CommitEntries(ctx, s.scope, doc, []pgstore.EntrySpec{{
+	rev, err := s.pg.CommitEntries(ctx, s.scope, doc, []pgstore.EntrySpec{{
 		EID:      src.EID,
 		Body:     src.Body,
 		Status:   "withdrawn",
 		Manifest: manifest,
 	}}, nil)
+	if err == nil {
+		s.InvalidateStats()
+	}
+	return rev, err
 }
 
 // ReadDelivery computes SMASH's all-or-nothing dependency closure Cl_T(S) or multi-seed delivery.
@@ -1059,7 +1076,21 @@ type Thread struct {
 	StartedAt        time.Time      `json:"started_at"`
 	UpdatedAt        time.Time      `json:"updated_at"`
 	ImportedAt       time.Time      `json:"imported_at"`
+	Summary          string         `json:"summary,omitempty"`
+	AgentName        string         `json:"agent_name,omitempty"`
 	Metadata         map[string]any `json:"metadata,omitempty"`
+}
+
+// ThreadPageOptions configures thread directory listing.
+// When SummaryOnly is true, the SQL query avoids reading sm_threads.metadata entirely,
+// returning concise Summary and AgentName columns instead of large JSONB payloads.
+type ThreadPageOptions struct {
+	SourceKind   string
+	Query        string
+	Limit        int
+	Offset       int
+	SummaryOnly  bool
+	FavoriteOnly bool
 }
 
 // UpsertThread stores or updates thread metadata linked to M0 source_id and E session_id.
@@ -1081,6 +1112,7 @@ func (s *Store) UpsertThread(ctx context.Context, t Thread) error {
 	if err != nil {
 		return err
 	}
+	s.InvalidateStats()
 	s.syncThreadAgentHits(ctx, t)
 	return nil
 }
@@ -1091,47 +1123,101 @@ func (s *Store) ListThreads(ctx context.Context, sourceKind, query string, limit
 	return threads, err
 }
 
-// ThreadPage returns a stable slice and the total matching the same filters.
+// ThreadPage returns a stable slice and the total matching the same filters (default full metadata).
 func (s *Store) ThreadPage(ctx context.Context, sourceKind, query string, limit, offset int) ([]Thread, int, error) {
+	return s.ThreadPageWithOpts(ctx, ThreadPageOptions{
+		SourceKind: sourceKind,
+		Query:      query,
+		Limit:      limit,
+		Offset:     offset,
+	})
+}
+
+// ThreadPageWithOpts returns a paginated thread slice matching opts.
+// In SummaryOnly mode, sm_threads.metadata is never referenced in SQL, eliminating TOAST detoasting
+// and large JSON marshaling while preserving search, filtering, pagination, favorites, title formatting,
+// and concise list summaries.
+func (s *Store) ThreadPageWithOpts(ctx context.Context, opts ThreadPageOptions) ([]Thread, int, error) {
+	limit := opts.Limit
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
+	offset := max(0, opts.Offset)
 	qLike := ""
-	if strings.TrimSpace(query) != "" {
-		qLike = "%" + strings.TrimSpace(query) + "%"
+	if strings.TrimSpace(opts.Query) != "" {
+		qLike = "%" + strings.TrimSpace(opts.Query) + "%"
 	}
 	const filter = ` FROM sm_threads t
 		WHERE scope=$1
 			AND EXISTS (SELECT 1 FROM pm_sources s WHERE s.scope=t.scope AND s.source_id=t.source_id AND NOT s.withdrawn)
 			AND ($2 = '' OR source_kind = $2)
-			AND ($3 = '' OR title ILIKE $3 OR workspace ILIKE $3 OR thread_id ILIKE $3)`
-	rows, err := s.db.Query(ctx, `
-		WITH matched AS (
-			SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
-				turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata,
-				count(*) OVER () AS total_cnt`+filter+`
-			ORDER BY updated_at DESC, thread_id
-			LIMIT $4 OFFSET $5
-		)
-		SELECT m.thread_id, m.source_kind, m.source_id, m.session_id, m.title, m.workspace, m.source_path,
-			m.turn_count, m.artifact_count, m.favorite, m.started_at, m.updated_at, m.imported_at, m.metadata,
-			COALESCE(fb.projection_id, '') AS fallback_proj_id,
-			COALESCE(fb.body, '') AS fallback_body,
-			m.total_cnt
-		FROM matched m
-		LEFT JOIN LATERAL (
-			SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
-			FROM pm_hg_artifacts a
-			LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
-			WHERE (btrim(COALESCE(m.title, '')) = '' OR length(btrim(m.title)) = 36 OR m.title LIKE 'src-%')
-				AND m.session_id <> ''
-				AND a.scope=$1 AND a.session_id=m.session_id
-				AND COALESCE(p.is_meta, false) = false
-				AND btrim(a.body) <> ''
-			ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
-			LIMIT 1
-		) fb ON true
-		ORDER BY m.updated_at DESC, m.thread_id`, s.scope, sourceKind, qLike, limit, max(0, offset))
+			AND ($3 = '' OR title ILIKE $3 OR workspace ILIKE $3 OR thread_id ILIKE $3)
+			AND ($4 = false OR t.favorite = true)`
+
+	var rows pgx.Rows
+	var err error
+	if opts.SummaryOnly {
+		rows, err = s.db.Query(ctx, `
+			WITH matched AS (
+				SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
+					turn_count, artifact_count, favorite, started_at, updated_at, imported_at,
+					COALESCE(list_summary, '') AS list_summary,
+					COALESCE(agent_name, '') AS agent_name,
+					count(*) OVER () AS total_cnt`+filter+`
+				ORDER BY updated_at DESC, thread_id
+				LIMIT $5 OFFSET $6
+			)
+			SELECT m.thread_id, m.source_kind, m.source_id, m.session_id, m.title, m.workspace, m.source_path,
+				m.turn_count, m.artifact_count, m.favorite, m.started_at, m.updated_at, m.imported_at,
+				m.list_summary, m.agent_name,
+				COALESCE(fb.projection_id, '') AS fallback_proj_id,
+				COALESCE(fb.body, '') AS fallback_body,
+				m.total_cnt
+			FROM matched m
+			LEFT JOIN LATERAL (
+				SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
+				FROM pm_hg_artifacts a
+				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+				WHERE (btrim(COALESCE(m.title, '')) = '' OR length(btrim(m.title)) = 36 OR m.title LIKE 'src-%')
+					AND m.session_id <> ''
+					AND a.scope=$1 AND a.session_id=m.session_id
+					AND COALESCE(p.is_meta, false) = false
+					AND btrim(a.body) <> ''
+				ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
+				LIMIT 1
+			) fb ON true
+			ORDER BY m.updated_at DESC, m.thread_id`,
+			s.scope, opts.SourceKind, qLike, opts.FavoriteOnly, limit, offset)
+	} else {
+		rows, err = s.db.Query(ctx, `
+			WITH matched AS (
+				SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
+					turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata,
+					count(*) OVER () AS total_cnt`+filter+`
+				ORDER BY updated_at DESC, thread_id
+				LIMIT $5 OFFSET $6
+			)
+			SELECT m.thread_id, m.source_kind, m.source_id, m.session_id, m.title, m.workspace, m.source_path,
+				m.turn_count, m.artifact_count, m.favorite, m.started_at, m.updated_at, m.imported_at, m.metadata,
+				COALESCE(fb.projection_id, '') AS fallback_proj_id,
+				COALESCE(fb.body, '') AS fallback_body,
+				m.total_cnt
+			FROM matched m
+			LEFT JOIN LATERAL (
+				SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
+				FROM pm_hg_artifacts a
+				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+				WHERE (btrim(COALESCE(m.title, '')) = '' OR length(btrim(m.title)) = 36 OR m.title LIKE 'src-%')
+					AND m.session_id <> ''
+					AND a.scope=$1 AND a.session_id=m.session_id
+					AND COALESCE(p.is_meta, false) = false
+					AND btrim(a.body) <> ''
+				ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
+				LIMIT 1
+			) fb ON true
+			ORDER BY m.updated_at DESC, m.thread_id`,
+			s.scope, opts.SourceKind, qLike, opts.FavoriteOnly, limit, offset)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1143,13 +1229,22 @@ func (s *Store) ThreadPage(ctx context.Context, sourceKind, query string, limit,
 	var gateIDs []string
 	for rows.Next() {
 		var t Thread
-		var meta []byte
 		var fbPID, fallbackBody string
-		if err := rows.Scan(&t.ThreadID, &t.SourceKind, &t.SourceID, &t.SessionID, &t.Title, &t.Workspace,
-			&t.SourcePath, &t.TurnCount, &t.ArtifactCount, &t.Favorite, &t.StartedAt, &t.UpdatedAt, &t.ImportedAt, &meta, &fbPID, &fallbackBody, &total); err != nil {
-			return nil, 0, err
+		if opts.SummaryOnly {
+			if err := rows.Scan(&t.ThreadID, &t.SourceKind, &t.SourceID, &t.SessionID, &t.Title, &t.Workspace,
+				&t.SourcePath, &t.TurnCount, &t.ArtifactCount, &t.Favorite, &t.StartedAt, &t.UpdatedAt, &t.ImportedAt,
+				&t.Summary, &t.AgentName, &fbPID, &fallbackBody, &total); err != nil {
+				return nil, 0, err
+			}
+		} else {
+			var meta []byte
+			if err := rows.Scan(&t.ThreadID, &t.SourceKind, &t.SourceID, &t.SessionID, &t.Title, &t.Workspace,
+				&t.SourcePath, &t.TurnCount, &t.ArtifactCount, &t.Favorite, &t.StartedAt, &t.UpdatedAt, &t.ImportedAt,
+				&meta, &fbPID, &fallbackBody, &total); err != nil {
+				return nil, 0, err
+			}
+			_ = json.Unmarshal(meta, &t.Metadata)
 		}
-		_ = json.Unmarshal(meta, &t.Metadata)
 		fbPIDs = append(fbPIDs, fbPID)
 		fbBodies = append(fbBodies, fallbackBody)
 		if fbPID != "" {
@@ -1172,12 +1267,16 @@ func (s *Store) ThreadPage(ctx context.Context, sourceKind, query string, limit,
 		if fbPIDs[i] != "" && allowed[fbPIDs[i]] {
 			fb = fbBodies[i]
 		}
-		out[i].Title = FormatSessionDisplayTitle(out[i].Title, out[i].Workspace, out[i].SourceKind, AgentNameFromMetadata(out[i].Metadata), fb)
+		agentName := out[i].AgentName
+		if agentName == "" {
+			agentName = AgentNameFromMetadata(out[i].Metadata)
+		}
+		out[i].Title = FormatSessionDisplayTitle(out[i].Title, out[i].Workspace, out[i].SourceKind, agentName, fb)
 	}
 	s.populateThreadSmashCounts(ctx, out)
 	// An offset beyond the last match has no row carrying the window count.
 	if len(out) == 0 && offset > 0 {
-		err = s.db.QueryRow(ctx, "SELECT count(*)"+filter, s.scope, sourceKind, qLike).Scan(&total)
+		err = s.db.QueryRow(ctx, "SELECT count(*)"+filter, s.scope, opts.SourceKind, qLike, opts.FavoriteOnly).Scan(&total)
 	}
 	return out, total, err
 }
@@ -1543,6 +1642,9 @@ func (s *Store) PutWorkingMemory(ctx context.Context, dayKey, content, source st
 		VALUES ($1,$2,$3,$4,now())
 		ON CONFLICT (scope, day_key) DO UPDATE SET content=EXCLUDED.content, source=EXCLUDED.source, updated_at=now()
 		RETURNING updated_at`, s.scope, dayKey, content, source).Scan(&wm.UpdatedAt)
+	if err == nil {
+		s.InvalidateStats()
+	}
 	return wm, err
 }
 
@@ -1701,6 +1803,9 @@ func (s *Store) AddProposal(ctx context.Context, p Proposal) (Proposal, error) {
 		RETURNING created_at`,
 		p.ProposalID, s.scope, p.Kind, p.Status, p.Title, p.Body, p.UnitType, p.Labels,
 		p.ProjectionID, p.Manifest, p.ThreadID, p.LinkSrc, p.LinkKind, p.LinkDst).Scan(&p.CreatedAt)
+	if err == nil {
+		s.InvalidateStats()
+	}
 	return p, err
 }
 
@@ -1788,6 +1893,9 @@ func (s *Store) ResolveProposal(ctx context.Context, proposalID string, approve 
 	now := time.Now()
 	_, err = s.db.Exec(ctx, `UPDATE sm_proposals SET status=$3, result_doc=$4, resolved_at=$5 WHERE scope=$1 AND proposal_id=$2`,
 		s.scope, proposalID, newStatus, resultDoc, now)
+	if err == nil {
+		s.InvalidateStats()
+	}
 	p.Status = newStatus
 	p.ResultDoc = resultDoc
 	p.ResolvedAt = &now
@@ -1806,10 +1914,18 @@ type APIAuditEntry struct {
 }
 
 func (s *Store) RecordAudit(ctx context.Context, e APIAuditEntry) {
-	_, _ = s.db.Exec(ctx, `INSERT INTO sm_api_audit (scope, transport, method, path, status_code, duration_ms) VALUES ($1,$2,$3,$4,$5,$6)`,
+	// Single-statement CTE keeps the audit ring bounded to the latest 500 entries while
+	// consuming exactly one PostgreSQL transaction ID (xid8) per recorded request.
+	_, _ = s.db.Exec(ctx, `
+		WITH ins AS (
+			INSERT INTO sm_api_audit (scope, transport, method, path, status_code, duration_ms)
+			VALUES ($1,$2,$3,$4,$5,$6)
+			RETURNING id
+		), pruned AS (
+			DELETE FROM sm_api_audit WHERE id < (SELECT id - 500 FROM ins)
+		)
+		SELECT id FROM ins`,
 		s.scope, e.Transport, e.Method, e.Path, e.StatusCode, e.DurationMs)
-	// Keep audit ring bounded to latest 500 entries.
-	_, _ = s.db.Exec(ctx, `DELETE FROM sm_api_audit WHERE id IN (SELECT id FROM sm_api_audit ORDER BY id DESC OFFSET 500)`)
 }
 
 func (s *Store) ListAudit(ctx context.Context, limit int) ([]APIAuditEntry, error) {
