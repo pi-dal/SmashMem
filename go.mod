@@ -4,8 +4,8 @@ go 1.27.5
 
 require (
 	github.com/AstraFoundry/design/packages/mygo v0.2.0
-	github.com/buildsense-ai/pledge-mem/core v0.0.0
-	github.com/buildsense-ai/pledge-mem/pgstore v0.0.0
+	github.com/buildsense-ai/pledge-mem/core v0.0.0-20261231141052-eae2b42c7aec
+	github.com/buildsense-ai/pledge-mem/pgstore v0.0.0-20261231141052-eae2b42c7aec
 	github.com/charmbracelet/bubbles v0.21.0
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.1
@@ -51,9 +51,4 @@ require (
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
-)
-
-replace (
-	github.com/buildsense-ai/pledge-mem/core => ../SMASH/.worktrees/issue-46/core
-	github.com/buildsense-ai/pledge-mem/pgstore => ../SMASH/.worktrees/issue-46/pgstore
 )

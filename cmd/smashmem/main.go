@@ -32,7 +32,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/tui"
 )
 
-var version = "0.1.26"
+var version = "0.1.27"
 
 const usageText = `SmashMem CLI — Three-Layer Graph Memory System (M0 / E / D) built on SMASH.
 
