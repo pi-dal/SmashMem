@@ -1,7 +1,7 @@
 {
   "name": "pi-smashmem",
-  "version": "0.1.0",
-  "description": "Thin, fail-open Pi extension complementing pi-vcc and Magpie: post-compaction SMASH Layer-D constraint re-pinning, immediate checkpoint sync, and local write-tool WriteGuard.",
+  "version": "0.2.0",
+  "description": "Seamless, fail-open Pi extension for SmashMem: session-start workspace Cl_T micro-briefing (<=600B), 4 native top-level tools (smash_recall/raw/trace/remember), post-compaction re-pinning, and deterministic WriteGuard.",
   "type": "module",
   "license": "MIT",
   "author": "pi-dal <hi@pi-dal.com>",
