@@ -572,9 +572,35 @@ func runLLM(ctx context.Context, cfg config.Config, opts cliOpts, args []string)
 		printResult(opts, mustAPI(opts, http.MethodPost, "/api/v1/llm/suggest-links/"+url.PathEscape(args[1]), map[string]any{}))
 	case "feynman":
 		runLLMFeynman(ctx, cfg, opts, args[1:])
+	case "cleanup-links":
+		runLLMCleanupLinks(ctx, cfg, opts, args[1:])
 	default:
 		fatalf("unknown llm subcommand %q", args[0])
 	}
+}
+
+func runLLMCleanupLinks(ctx context.Context, cfg config.Config, opts cliOpts, args []string) {
+	fs := flag.NewFlagSet("llm cleanup-links", flag.ExitOnError)
+	dryRun := fs.Bool("dry-run", false, "Preview cleanup counts without writing new revisions")
+	withdrawEphemeral := fs.Bool("withdraw-ephemeral", false, "Also withdraw transient LLM status noise memories")
+	_ = fs.Parse(args)
+
+	pg, err := runtime.Start(ctx, cfg)
+	if err != nil {
+		fatalf("llm cleanup-links postgres: %v", err)
+	}
+	defer pg.Stop()
+
+	s := store.New(pg.Pool(), cfg.Scope)
+	rep, err := daemon.CleanupInferredClosureLinks(ctx, s, daemon.CleanupOptions{
+		DryRun:            *dryRun,
+		WithdrawEphemeral: *withdrawEphemeral,
+	})
+	if err != nil {
+		printResult(opts, rep)
+		fatalf("llm cleanup-links: %v", err)
+	}
+	printResult(opts, rep)
 }
 
 func runLLMFeynman(ctx context.Context, cfg config.Config, opts cliOpts, args []string) {

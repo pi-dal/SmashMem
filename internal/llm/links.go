@@ -206,6 +206,7 @@ func (svc *Service) validateLinkDrafts(
 	srcText := linkEvidenceText(src)
 	srcToks := tokenSet(contentTokens(srcText))
 	srcIdents := extractTechnicalIdents(srcText)
+	srcWS := svc.resolveMemoryWorkspace(ctx, src)
 
 	var out []linkDraft
 	seenInBatch := map[string]bool{}
@@ -227,6 +228,9 @@ func (svc *Service) validateLinkDrafts(
 		}
 		dst, ok := othersByDoc[dstDoc]
 		if !ok {
+			continue
+		}
+		if workspacesConflict(srcWS, svc.resolveMemoryWorkspace(ctx, dst)) {
 			continue
 		}
 		if alreadyLinked[dstDoc+"|"+kind] || seenInBatch[dstDoc] {
@@ -694,13 +698,25 @@ func buildLinkFTSQuery(src store.Memory) string {
 	return strings.Join(terms, " | ")
 }
 
+func workspacesConflict(a, b string) bool {
+	na := store.NormalizeWorkspacePath(a)
+	nb := store.NormalizeWorkspacePath(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	return !store.MatchesWorkspace(na, nb) && !store.MatchesWorkspace(nb, na)
+}
+
 func (svc *Service) resolveMemoryWorkspace(ctx context.Context, src store.Memory) string {
+	if ws := store.NormalizeWorkspacePath(src.Workspace); ws != "" {
+		return ws
+	}
 	if src.ThreadID != "" {
 		var ws string
 		if err := svc.store.DB().QueryRow(ctx,
 			`SELECT workspace FROM sm_threads WHERE scope=$1 AND thread_id=$2 AND workspace <> '' LIMIT 1`,
 			svc.store.Scope(), src.ThreadID).Scan(&ws); err == nil && strings.TrimSpace(ws) != "" {
-			return strings.TrimSpace(ws)
+			return store.NormalizeWorkspacePath(ws)
 		}
 	}
 	var ws string
@@ -711,12 +727,13 @@ func (svc *Service) resolveMemoryWorkspace(ctx context.Context, src store.Memory
 		JOIN sm_threads t ON t.scope=p.scope AND t.source_id=p.source_id
 		WHERE em.scope=$1 AND em.doc_id=$2 AND em.revision=$3 AND em.eid=$4 AND t.workspace <> ''
 		LIMIT 1`, svc.store.Scope(), src.Doc, src.Revision, src.EID).Scan(&ws)
-	return strings.TrimSpace(ws)
+	return store.NormalizeWorkspacePath(ws)
 }
 
 // selectLinkCandidates combines three complementary pools — GIN full-text OR search across full history,
-// same-workspace project neighbors, and recent global fallback — then re-ranks locally by technical
-// identifier and bilingual (ASCII + CJK bigram) token overlap.
+// same-workspace project neighbors, and recent global fallback — enforcing workspace isolation whenever
+// the source memory is bound to a workspace, then re-ranking locally by technical identifier and
+// bilingual (ASCII + CJK bigram) token overlap.
 func (svc *Service) selectLinkCandidates(ctx context.Context, src store.Memory) ([]store.Memory, error) {
 	const (
 		ftsLimit       = 35
@@ -725,6 +742,7 @@ func (svc *Service) selectLinkCandidates(ctx context.Context, src store.Memory) 
 		maxCandidates  = 36
 	)
 
+	srcWS := svc.resolveMemoryWorkspace(ctx, src)
 	byDoc := map[string]store.Memory{}
 	ftsHits := map[string]bool{}
 	wsHits := map[string]bool{}
@@ -744,6 +762,9 @@ func (svc *Service) selectLinkCandidates(ctx context.Context, src store.Memory) 
 		}
 		m, err := svc.store.GetMemory(ctx, docID, 0, "e1")
 		if err != nil || !m.Visible || m.Status != "active" || strings.TrimSpace(m.Body) == "" {
+			return
+		}
+		if workspacesConflict(srcWS, svc.resolveMemoryWorkspace(ctx, m)) {
 			return
 		}
 		byDoc[docID] = m
@@ -778,7 +799,7 @@ func (svc *Service) selectLinkCandidates(ctx context.Context, src store.Memory) 
 	}
 
 	// Pool 2: Same-workspace neighbors (captures CJK/project-scoped history even without shared ASCII FTS lexemes).
-	if ws := svc.resolveMemoryWorkspace(ctx, src); ws != "" {
+	if srcWS != "" {
 		rows, err := svc.store.DB().Query(ctx, `
 			SELECT d.doc_id
 			FROM pm_documents d
@@ -791,7 +812,7 @@ func (svc *Service) selectLinkCandidates(ctx context.Context, src store.Memory) 
 			  AND t.workspace=$3
 			  AND pm_entry_reason($1, e.doc_id, e.revision, e.eid) IS NULL
 			ORDER BY mm.created_at DESC, d.doc_id DESC
-			LIMIT $4`, svc.store.Scope(), src.Doc, ws, workspaceLimit)
+			LIMIT $4`, svc.store.Scope(), src.Doc, srcWS, workspaceLimit)
 		if err == nil {
 			var docIDs []string
 			for rows.Next() {
@@ -807,8 +828,12 @@ func (svc *Service) selectLinkCandidates(ctx context.Context, src store.Memory) 
 		}
 	}
 
-	// Pool 3: Recent global fallback.
-	recent, err := svc.store.ListMemories(ctx, "", "", "", recentLimit)
+	// Pool 3: Recent fallback (workspace-isolated when srcWS is set).
+	recent, err := svc.store.ListMemoriesWithOpts(ctx, store.ListMemoriesOptions{
+		Workspace:     srcWS,
+		AllWorkspaces: srcWS == "",
+		Limit:         recentLimit,
+	})
 	if err != nil {
 		if len(byDoc) == 0 {
 			return nil, err
@@ -816,6 +841,9 @@ func (svc *Service) selectLinkCandidates(ctx context.Context, src store.Memory) 
 	} else {
 		for _, m := range recent {
 			if m.Doc == "" || m.Doc == src.Doc || !m.Visible || m.Status != "active" || strings.TrimSpace(m.Body) == "" {
+				continue
+			}
+			if workspacesConflict(srcWS, svc.resolveMemoryWorkspace(ctx, m)) {
 				continue
 			}
 			if _, exists := byDoc[m.Doc]; !exists {

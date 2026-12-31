@@ -67,8 +67,11 @@ func TestRunAutoMemoryPassDistillsLinksAndCommitsAutomatically(t *testing.T) {
 	if rep.DistilledThreads != 1 || rep.CommittedMemories < 1 {
 		t.Fatalf("expected 1 auto-distilled thread & >=1 auto-committed memory, got %+v", rep)
 	}
-	if rep.CommittedLinks < 1 {
-		t.Fatalf("expected >=1 auto-committed SMASH link between old and new lease policy, got %+v", rep)
+	if rep.PendingStrongLinks < 1 {
+		t.Fatalf("expected >=1 closure-propagating link proposal held pending for human approval, got %+v", rep)
+	}
+	if rep.CommittedLinks != 0 {
+		t.Fatalf("expected 0 auto-committed closure-propagating links, got %+v", rep)
 	}
 	if !rep.RefreshedBrief {
 		t.Fatal("expected working memory brief to refresh after auto-commit")
@@ -78,11 +81,11 @@ func TestRunAutoMemoryPassDistillsLinksAndCommitsAutomatically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.PendingProposals != 0 {
-		t.Errorf("expected 0 pending proposals after auto-commit, got %d", st.PendingProposals)
+	if st.PendingProposals < 1 {
+		t.Errorf("expected >=1 pending closure-propagating link proposal awaiting approval, got %d", st.PendingProposals)
 	}
-	if st.MemoriesD < 2 || st.LinksD < 1 {
-		t.Errorf("expected >=2 D memories and >=1 D link, got memories=%d links=%d", st.MemoriesD, st.LinksD)
+	if st.MemoriesD < 2 || st.LinksD != 0 {
+		t.Errorf("expected >=2 D memories and 0 unapproved strong D links, got memories=%d links=%d", st.MemoriesD, st.LinksD)
 	}
 
 	// Second pass must be idempotent (zero duplicate work).

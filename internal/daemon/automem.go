@@ -11,17 +11,19 @@ import (
 
 // AutoMemoryReport summarizes one background Feynman auto-distill & auto-link pass.
 type AutoMemoryReport struct {
-	DistilledThreads  int
-	CommittedMemories int
-	LinkedDocs        int
-	CommittedLinks    int
-	RefreshedBrief    bool
+	DistilledThreads   int
+	CommittedMemories  int
+	LinkedDocs         int
+	CommittedLinks     int
+	PendingStrongLinks int
+	RefreshedBrief     bool
 }
 
 // startAutoMemoryLoop runs the background Feynman pipeline when the watcher and
-// LLM are enabled: settled sessions are automatically distilled into Layer D,
-// validated typed SMASH edges (requires/corrects/supplements/related) are built
-// automatically, and Working Memory refreshes with zero manual approval bottleneck.
+// LLM are enabled: settled sessions are distilled into durable Layer-D memories,
+// soft `related` associations auto-commit without polluting formal dependency
+// closures, and closure-propagating edge proposals (requires/corrects/supplements/
+// supersedes) remain pending in sm_proposals for explicit human approval.
 func startAutoMemoryLoop(ctx context.Context, s *store.Store, llmSvc *llm.Service) {
 	go func() {
 		// Defer first background pass so startup stays snappy and low-power.
@@ -169,6 +171,13 @@ func RunAutoMemoryPass(
 		}
 		rep.LinkedDocs++
 		for _, prop := range props {
+			// Only auto-commit non-closure-propagating soft associations (`related`).
+			// Closure-propagating links (requires/corrects/supplements/supersedes) carry
+			// hard ReadDelivery/W^up/WriteGuard authority and remain pending for human approval.
+			if prop.LinkKind != pgstore.Related {
+				rep.PendingStrongLinks++
+				continue
+			}
 			if _, _, rerr := s.ResolveProposal(ctx, prop.ProposalID, true); rerr == nil {
 				rep.CommittedLinks++
 			}

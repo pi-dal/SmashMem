@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/pi-dal/smashmem/internal/importers"
 	"github.com/pi-dal/smashmem/internal/llm"
 	"github.com/pi-dal/smashmem/internal/store"
@@ -55,11 +56,12 @@ type FeynmanReport struct {
 	DistillErrors     int                       `json:"distill_errors"`
 	CommittedMemories int                       `json:"committed_memories"`
 	TotalLinkDocs     int                       `json:"total_link_docs"`
-	LinkedDocs        int                       `json:"linked_docs"`
-	LinkSkipped       int                       `json:"link_skipped"`
-	LinkErrors        int                       `json:"link_errors"`
-	CommittedLinks    int                       `json:"committed_links"`
-	RefreshedBrief    bool                      `json:"refreshed_brief"`
+	LinkedDocs         int                       `json:"linked_docs"`
+	LinkSkipped        int                       `json:"link_skipped"`
+	LinkErrors         int                       `json:"link_errors"`
+	CommittedLinks     int                       `json:"committed_links"`
+	PendingStrongLinks int                       `json:"pending_strong_links"`
+	RefreshedBrief     bool                      `json:"refreshed_brief"`
 }
 
 // RunFeynmanBackfill imports all pending sessions across the configured sources and runs
@@ -201,6 +203,7 @@ func RunFeynmanBackfill(
 				skippedCnt    atomic.Int64
 				errCnt        atomic.Int64
 				linkCommitted atomic.Int64
+				pendingStrong atomic.Int64
 				resolveMu     sync.Mutex
 			)
 			jobs := make(chan string, len(docs))
@@ -233,6 +236,12 @@ func RunFeynmanBackfill(
 							if len(props) > 0 {
 								resolveMu.Lock()
 								for _, prop := range props {
+									// Never auto-commit LLM-inferred closure-propagating edges into Layer D;
+									// leave requires/corrects/supplements/supersedes pending for explicit approval.
+									if prop.LinkKind != pgstore.Related {
+										pendingStrong.Add(1)
+										continue
+									}
 									if _, _, rerr := s.ResolveProposal(ctx, prop.ProposalID, true); rerr == nil {
 										linkCommitted.Add(1)
 									}
@@ -260,6 +269,7 @@ func RunFeynmanBackfill(
 			rep.LinkSkipped = int(skippedCnt.Load())
 			rep.LinkErrors = int(errCnt.Load())
 			rep.CommittedLinks = int(linkCommitted.Load())
+			rep.PendingStrongLinks = int(pendingStrong.Load())
 		}
 	}
 
@@ -395,4 +405,232 @@ func listUnlinkedDocs(ctx context.Context, s *store.Store, maxDocs int) ([]strin
 		}
 	}
 	return docs, rows.Err()
+}
+
+// CleanupOptions configures append-only Layer-D hygiene cleanup for previously
+// auto-committed LLM closure links and ephemeral status memories.
+type CleanupOptions struct {
+	DryRun            bool
+	WithdrawEphemeral bool
+}
+
+// CleanupReport summarizes an append-only Layer-D hygiene cleanup pass.
+type CleanupReport struct {
+	DryRun                bool    `json:"dry_run"`
+	DurationMs            float64 `json:"duration_ms"`
+	DocsScanned           int     `json:"docs_scanned"`
+	DocsRewritten         int     `json:"docs_rewritten"`
+	DowngradedToRelated   int     `json:"downgraded_to_related"`
+	CrossWorkspaceDropped int     `json:"cross_workspace_dropped"`
+	AuthoredPreserved     int     `json:"authored_preserved"`
+	EphemeralWithdrawn    int     `json:"ephemeral_withdrawn"`
+	Errors                int     `json:"errors"`
+}
+
+// CleanupInferredClosureLinks cleanly restores SMASH Layer-D closure hygiene using
+// strictly append-only revisions (never mutating pm_* rows):
+//   - Authored links (not originating from approved sm_proposals) are preserved verbatim.
+//   - Cross-workspace LLM-inferred links are dropped.
+//   - Same-workspace LLM-inferred closure-propagating links (requires/corrects/supplements/supersedes)
+//     are downgraded to non-closure-propagating `related` associations.
+//   - When WithdrawEphemeral is true, transient LLM-distilled status memories
+//     ("Focused verification passed", "Exact reply completed", etc.) are withdrawn via WithdrawMemory.
+func CleanupInferredClosureLinks(ctx context.Context, s *store.Store, opts CleanupOptions) (CleanupReport, error) {
+	start := time.Now()
+	rep := CleanupReport{DryRun: opts.DryRun}
+
+	// 1. Load all approved LLM link proposals so authored links are never touched.
+	inferred := map[string]bool{}
+	pRows, err := s.DB().Query(ctx, `
+		SELECT link_src, link_kind, link_dst
+		FROM sm_proposals
+		WHERE scope=$1 AND kind='link' AND status='approved'`, s.Scope())
+	if err != nil {
+		return rep, fmt.Errorf("load approved link proposals: %w", err)
+	}
+	for pRows.Next() {
+		var src, kind, dst string
+		if pRows.Scan(&src, &kind, &dst) == nil {
+			inferred[src+"|"+kind+"|"+dst] = true
+		}
+	}
+	pRows.Close()
+	if err := pRows.Err(); err != nil {
+		return rep, err
+	}
+
+	// 2. Load normalized workspace per doc (latest head revision).
+	docWS := map[string]string{}
+	wRows, err := s.DB().Query(ctx, `
+		SELECT d.doc_id, COALESCE(NULLIF(mm.workspace, ''), t.workspace, '')
+		FROM pm_documents d
+		JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+		LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
+		LEFT JOIN sm_threads t ON t.scope=mm.scope AND t.thread_id=mm.thread_id
+		WHERE d.scope=$1 AND e.status='active'`, s.Scope())
+	if err != nil {
+		return rep, fmt.Errorf("load doc workspaces: %w", err)
+	}
+	for wRows.Next() {
+		var doc, ws string
+		if wRows.Scan(&doc, &ws) == nil {
+			docWS[doc] = store.NormalizeWorkspacePath(ws)
+		}
+	}
+	wRows.Close()
+	if err := wRows.Err(); err != nil {
+		return rep, err
+	}
+
+	wsConflict := func(a, b string) bool {
+		if a == "" || b == "" {
+			return false
+		}
+		return !store.MatchesWorkspace(a, b) && !store.MatchesWorkspace(b, a)
+	}
+
+	// 3. Find all active head docs that currently carry at least one head pm_link.
+	dRows, err := s.DB().Query(ctx, `
+		SELECT DISTINCT d.doc_id
+		FROM pm_documents d
+		JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+		JOIN pm_links l ON l.scope=d.scope AND l.doc_id=d.doc_id AND l.revision=d.head_revision
+		WHERE d.scope=$1 AND e.status='active'
+		ORDER BY d.doc_id`, s.Scope())
+	if err != nil {
+		return rep, fmt.Errorf("list linked docs: %w", err)
+	}
+	var linkedDocs []string
+	for dRows.Next() {
+		var doc string
+		if dRows.Scan(&doc) == nil {
+			linkedDocs = append(linkedDocs, doc)
+		}
+	}
+	dRows.Close()
+	if err := dRows.Err(); err != nil {
+		return rep, err
+	}
+
+	rep.DocsScanned = len(linkedDocs)
+	for _, docID := range linkedDocs {
+		if ctx.Err() != nil {
+			rep.DurationMs = float64(time.Since(start).Milliseconds())
+			return rep, ctx.Err()
+		}
+		m, err := s.GetMemory(ctx, docID, 0, "e1")
+		if err != nil || !m.Visible || m.Status != "active" || len(m.Links) == 0 {
+			continue
+		}
+		srcWS := docWS[docID]
+		var cleaned []pgstore.Link
+		seenKey := map[string]bool{}
+		changed := false
+
+		for _, l := range m.Links {
+			isInferred := inferred[docID+"|"+l.Kind+"|"+l.Dst.Doc]
+			if !isInferred {
+				key := l.Kind + "|" + l.Dst.Doc
+				if !seenKey[key] {
+					seenKey[key] = true
+					cleaned = append(cleaned, l)
+					rep.AuthoredPreserved++
+				}
+				continue
+			}
+
+			dstWS := docWS[l.Dst.Doc]
+			if wsConflict(srcWS, dstWS) {
+				changed = true
+				rep.CrossWorkspaceDropped++
+				continue
+			}
+
+			if l.Kind != pgstore.Related {
+				changed = true
+				rep.DowngradedToRelated++
+				downgraded := pgstore.Link{
+					Src:  l.Src,
+					Kind: pgstore.Related,
+					Dst:  l.Dst,
+				}
+				key := downgraded.Kind + "|" + downgraded.Dst.Doc
+				if !seenKey[key] {
+					seenKey[key] = true
+					cleaned = append(cleaned, downgraded)
+				}
+				continue
+			}
+
+			key := l.Kind + "|" + l.Dst.Doc
+			if !seenKey[key] {
+				seenKey[key] = true
+				cleaned = append(cleaned, l)
+			}
+		}
+
+		if !changed {
+			continue
+		}
+		if !opts.DryRun {
+			if _, err := s.AddMemory(ctx, store.AddMemoryInput{
+				Doc:        m.Doc,
+				Title:      m.Title,
+				Body:       m.Body,
+				UnitType:   m.UnitType,
+				Importance: m.Importance,
+				Labels:     m.Labels,
+				Origin:     m.Origin,
+				ThreadID:   m.ThreadID,
+				Workspace:  m.Workspace,
+				Manifest:   m.Projections,
+				Links:      cleaned,
+			}); err != nil {
+				rep.Errors++
+				continue
+			}
+		}
+		rep.DocsRewritten++
+	}
+
+	// 4. Optional append-only withdrawal of transient LLM-distilled status noise.
+	if opts.WithdrawEphemeral && ctx.Err() == nil {
+		eRows, err := s.DB().Query(ctx, `
+			SELECT d.doc_id, COALESCE(mm.title, ''), e.body
+			FROM pm_documents d
+			JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+			JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
+			WHERE d.scope=$1 AND e.status='active' AND mm.origin='llm_distill'`, s.Scope())
+		if err != nil {
+			return rep, fmt.Errorf("scan ephemeral memories: %w", err)
+		}
+		var toWithdraw []string
+		for eRows.Next() {
+			var docID, title, body string
+			if eRows.Scan(&docID, &title, &body) == nil {
+				if llm.IsEphemeralStatusMemory(title, body) {
+					toWithdraw = append(toWithdraw, docID)
+				}
+			}
+		}
+		eRows.Close()
+		if err := eRows.Err(); err != nil {
+			return rep, err
+		}
+		for _, docID := range toWithdraw {
+			if ctx.Err() != nil {
+				break
+			}
+			if !opts.DryRun {
+				if _, err := s.WithdrawMemory(ctx, docID); err != nil {
+					rep.Errors++
+					continue
+				}
+			}
+			rep.EphemeralWithdrawn++
+		}
+	}
+
+	rep.DurationMs = float64(time.Since(start).Milliseconds())
+	return rep, ctx.Err()
 }
