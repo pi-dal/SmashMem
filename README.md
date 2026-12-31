@@ -1,15 +1,23 @@
-# SmashMem
+<p align="center">
+  <img src="cmd/smashmem-desktop/assets/dock_icon.png" alt="SmashMem" width="112" height="112" />
+</p>
 
-English · [中文](README.zh-CN.md)
+<h1 align="center">SmashMem</h1>
 
-Local graph memory workbench for coding agents on macOS — captures local agent sessions out-of-band, tracks project decisions with byte-level provenance, and serves pull-only recall across Desktop, TUI, CLI, HTTP, and MCP.
+<p align="center">
+  English · <a href="README.zh-CN.md">中文</a>
+</p>
+
+<p align="center">
+  Local graph memory workbench for coding agents on macOS — captures agent sessions out-of-band, verifies project decisions by dependency closure, and serves recall across Desktop, TUI, CLI, HTTP, and MCP.
+</p>
 
 ## How It Works
 
-Most agent memory tools inject prompt hooks on every turn or search flat vector chunks without knowing whether a past note was superseded or retracted. SmashMem stays out of the agent hot path and organizes local history as a three-layer causal graph (`D → E → M0`) on PostgreSQL:
+Most agent memory tools either inject unbounded prompt context on every turn or search flat vector chunks without knowing whether an older note was superseded or withdrawn. SmashMem stays out of the agent hot path and organizes local history as a three-layer causal graph (`D → E → M0`) on PostgreSQL:
 
-- **Zero-hook background capture**: Watches local session stores for **Claude Code**, **OpenAI Codex**, **Pi**, **Google Antigravity (`agy`)**, and **Harbor ATIF** in the background — no agent hooks and no startup context dumps.
-- **Layer `D` (Decisions & Memories)**: Project-scoped decisions, facts, preferences, plans, insights, and procedures connected by typed links (`requires`, `corrects`, `supplements`, `supersedes`, `related`). Reads verify dependency closure fail-closed: required dependencies are delivered inline, while broken or withdrawn dependencies withhold the stale claim and state why.
+- **Out-of-band background capture**: Watches local session stores for **Claude Code**, **OpenAI Codex**, **Pi**, **Google Antigravity (`agy`)**, and **Harbor ATIF** in the background — no required agent hooks and no startup Working Memory dumps.
+- **Layer `D` (Decisions & Memories)**: Project-scoped decisions, facts, preferences, plans, insights, and procedures connected by typed links (`requires`, `corrects`, `supplements`, `supersedes`, `related`). Reads verify dependency closure (`Cl_T`) fail-closed: valid dependencies are delivered inline, while broken or withdrawn dependencies withhold the stale claim and state why.
 - **Layer `E` (Execution Hypergraph)**: Session-scoped model turns, paired tool calls and returns, compaction checkpoints, rewound branches, and subagent delegations — enabling causal backtraces and deterministic write-guard checks before destructive tool calls.
 - **Layer `M0` (Immutable Raw Sources)**: Lossless, SHA-256 byte-anchored session transcripts searchable via PostgreSQL full-text search without embeddings.
 
@@ -17,16 +25,16 @@ Most agent memory tools inject prompt hooks on every turn or search flat vector 
 
 ### 1. Start the Workbench
 
-Launching the Desktop app, TUI, or headless daemon automatically initializes and boots a managed PostgreSQL cluster in `~/.smashmem/pgdata` (port `14344`) and serves the local API, OpenAPI explorer (`/docs`), and MCP endpoint (`/mcp`) on `127.0.0.1:14343`:
+Launching the Desktop app, TUI, or headless daemon automatically initializes and boots a managed PostgreSQL cluster in `~/.smashmem/pgdata` (port `14344`) and serves the local API, interactive OpenAPI explorer (`/docs`), and Streamable HTTP MCP endpoint (`/mcp`) on `127.0.0.1:14343`:
 
 ```bash
-# Launch native macOS Desktop workbench (menu bar tray + embedded engine)
+# Native macOS Desktop workbench (menu bar tray, Diary Graph, and embedded engine)
 open /Applications/SmashMem.app
 
-# Or launch the interactive terminal UI (auto-starts embedded engine if offline)
+# Interactive terminal workbench (auto-starts embedded engine if offline)
 smashmem tui
 
-# Or run the headless daemon
+# Headless daemon only
 smashmem serve
 ```
 
@@ -39,7 +47,7 @@ smashmem doctor
 # Incrementally import sessions from all 5 built-in adapters (or target one: claude|codex|pi|agy|atif)
 smashmem import all --limit 30
 
-# Record a project-scoped decision and search verified Layer-D memories
+# Record a project-scoped decision and search closure-verified Layer-D memories
 smashmem memories add --workspace . --type decision --title "PG16 Closure" --labels smash,pg \
   "Use REPEATABLE READ transactions when reproving dependency closures."
 smashmem memories search --workspace . "REPEATABLE READ"
@@ -53,9 +61,26 @@ smashmem graph backtrace D:<doc_id>
 smashmem guard check --tool restore_snapshot --arg cluster=db1 --ident cluster
 ```
 
-### 3. Connect Coding Agents (Zero-Hook Lite MCP)
+When an agent queries Layer `D` via `smash_recall`, closure-verified dependencies are delivered inline (or withheld fail-closed with explicit reasons if an upstream link is broken or retracted):
 
-Install the pull-only agent skill (`~/.agents/skills/smashmem/SKILL.md`) and inspect or register the 4-tool Lite MCP endpoint:
+```text
+[smash_recall] 1 memories (workspace=~/Developer/my-repo)
+1. mem-1a2b [decision] PG16 Closure (closure:ok, +1 deps)
+   Use REPEATABLE READ transactions when reproving dependency closures.
+   dep mem-0f9e: Run closure proofs inside read-only PostgreSQL snapshots.
+```
+
+### 3. Connect Coding Agents
+
+Choose the integration that matches your agent runtime. The core MCP profile is pull-only with zero hooks; the optional Magpie and Pi integrations add bounded Turn-1 workspace micro-briefing (`≤ 600 B`, keeping Turn `2..N` prompt-cache-identical) and fail open when `smashmemd` is offline.
+
+| Client / Runtime | Setup | What You Get |
+| --- | --- | --- |
+| **Any MCP Agent** (Claude Code, Codex, Antigravity, …) | `smashmem agent install` + `smashmem agent mcp-config` (or `--mcp-file <path>`) | Installs the agent skill ([`SKILL.md`](skills/smashmem/SKILL.md)) into `~/.agents/skills/smashmem/` and connects the 4-tool Lite HTTP MCP (`http://127.0.0.1:14343/mcp`) or stdio MCP (`smashmem mcp`) with zero hooks. |
+| **Magpie** ([`integrations/smashmem`](integrations/smashmem/README.md)) | `magpie plugin add github:pi-dal/SmashMem` or `smashmem agent install --magpie` | Registers `smashmem__recall/raw/trace/remember` on Magpie's MCP Hub, adds a one-shot Turn-1 workspace micro-brief (`≤ 600 B`), opens the live Agent Hit Kanban (`Plugins › SmashMem`), and offers opt-in gateway recall/capture. `--magpie` also syncs a 6-line guidance block into Magpie Library Instructions (`--instructions=false` to skip). |
+| **Pi** ([`pi-smashmem`](integrations/pi-smashmem/README.md) · [npm](https://www.npmjs.com/package/pi-smashmem)) | `pi install npm:pi-smashmem` | Zero-dependency extension complementing `pi-vcc`: one-shot Turn-1 workspace micro-brief (`≤ 600 B`), 4 native Pi top-level tools (`smash_*`), post-compaction Layer-D constraint re-pinning (`≤ 2000 B`, never overrides `session_before_compact`), debounced import sync, and deterministic `WriteGuard` on `write`/`edit`/mutating `bash`. |
+
+Quick setup for direct Lite MCP:
 
 ```bash
 smashmem agent install
@@ -73,18 +98,6 @@ Output:
   }
 }
 ```
-
-You can also merge directly into an MCP config file (`smashmem agent install --mcp-file <path>`), install the native Magpie plugin [`integrations/smashmem`](integrations/smashmem) (`magpie plugin add ./integrations/smashmem` or `smashmem agent install --magpie` for Magpie MCP Hub tools, the `Plugins › SmashMem` live memory-flow stage & settings page, and opt-in gateway recall/capture), or run stdio MCP without a running daemon (`smashmem mcp`).
-
-#### Optional Thin Pi Extension: `pi-smashmem`
-
-If you use [Pi](https://github.com/earendil-works/pi) (including alongside `pi-vcc` for local JSONL compaction), you can install the standalone zero-dependency, fail-open extension [`pi-smashmem`](integrations/pi-smashmem) ([npm](https://www.npmjs.com/package/pi-smashmem)):
-
-```bash
-pi install npm:pi-smashmem
-```
-
-It never overrides `session_before_compact` (`pi-vcc` / Pi native compaction stays in charge) and adds only three Pi-exclusive hooks: one-shot post-compaction re-pinning of closure-verified Layer-D workspace constraints (`≤ 2000 B`), debounced non-blocking session import sync on `session_compact` / `agent_settled`, and deterministic `WriteGuard` checks on local write tools (`write` / `edit` / mutating `bash`). When `smashmemd` is offline, it fails open with zero impact on Pi.
 
 ## Install
 
@@ -112,7 +125,7 @@ smashmem version
 
 ### Build from Source
 
-Building from source requires Go `1.27.5` and a sibling checkout of the SMASH kernel (`pledge-mem`). See [CONTRIBUTING.md](CONTRIBUTING.md) for source setup and `mise` tasks.
+Building from source requires Go `1.27.5` and a sibling checkout of the SMASH kernel (`../SMASH`, per [`go.mod`](go.mod)). See [CONTRIBUTING.md](CONTRIBUTING.md) for source setup and `mise` tasks.
 
 ## Reference
 
@@ -122,10 +135,10 @@ Building from source requires Go `1.27.5` and a sibling checkout of the SMASH ke
 
 | Tool | Purpose | Key Arguments |
 | --- | --- | --- |
-| `smash_recall` | Search or list Layer-D memories with fail-closed closure verification (`Cl_T`) and inline dependencies | `query`, `workspace`, `all_workspaces`, `unit_type`, `limit` |
-| `smash_raw` | Search raw Layer-M0 session transcripts (`320B` excerpts by default) | `query`, `workspace`, `verbatim`, `exclude_source_id`, `cursor`, `limit` |
+| `smash_recall` | Search or list Layer-D memories with fail-closed closure verification (`Cl_T`), inline dependencies, and optional compact 1-line micro-briefing | `query`, `workspace`, `all_workspaces`, `unit_type`, `limit`, `compact` |
+| `smash_raw` | Search raw Layer-M0 session transcripts (`320B` excerpts by default) | `query`, `workspace`, `all_workspaces`, `verbatim`, `exclude_source_id`, `cursor`, `limit` |
 | `smash_trace` | Inspect dependency closure, revision history, `D → E → M0` backtrace, blast radius, or rewound branch contrasts | `target`, `mode` (`closure` \| `history` \| `backtrace` \| `blast_radius` \| `contrasts`), `artifact_id` |
-| `smash_remember` | Explicitly add, link, or withdraw a Layer-D memory when instructed by the user | `action` (`add` \| `link` \| `withdraw`), `body`, `title`, `unit_type`, `workspace`, `doc`, `link_kind`, `dst_doc` |
+| `smash_remember` | Add, link, or withdraw a durable Layer-D memory scoped to a workspace | `action` (`add` \| `link` \| `withdraw`), `body`, `title`, `unit_type`, `labels`, `workspace`, `doc`, `link_kind`, `dst_doc` |
 
 ### Session Importers
 
@@ -155,9 +168,9 @@ Global flags: `--api-url <url>` (default `http://127.0.0.1:14343`), `--json` (`-
 | `smashmem sql "<SELECT ...>"` | Run read-only closure SQL over `v_active_d` and `v_visible_m0` |
 | `smashmem guard check --tool <name> [--arg k=v] [--ident k]` | Evaluate deterministic `pledge-guard` checks for write tools |
 | `smashmem working-memory <show\|refresh\|set>` | View, refresh, or update the daily Working Memory briefing (alias: `wm`) |
-| `smashmem llm <status\|magpie\|use-magpie\|distill\|suggest-links\|feynman>` | Optional OpenAI-compatible / Magpie session distillation, link suggestion, and backfill |
+| `smashmem llm <status\|magpie\|use-magpie\|distill\|suggest-links\|feynman\|cleanup-links>` | Optional OpenAI-compatible / Magpie distillation, link suggestion, backfill, and link hygiene |
 | `smashmem sync <status\|now\|export\|import>` | Cross-device three-layer sync via folder/iCloud or remote HTTP peer |
-| `smashmem agent <status\|mcp-config\|install>` | Zero-hook skill installer and MCP configuration generator |
+| `smashmem agent <status\|mcp-config\|install>` | Zero-hook skill installer, MCP config generator, and `--magpie` integration |
 | `smashmem config <show\|init\|path>` | Inspect or initialize `~/.smashmem/config.json` |
 | `smashmem api <routes\|spec\|logs>` | Inspect registered HTTP endpoints, OpenAPI 3.1 JSON, and local request audit log |
 | `smashmem mcp [--full]` | Run stdio MCP JSON-RPC 2.0 server directly against managed/configured PostgreSQL |
@@ -165,15 +178,15 @@ Global flags: `--api-url <url>` (default `http://127.0.0.1:14343`), `--json` (`-
 ### HTTP API & Configuration
 
 - **Interactive API Docs**: While Desktop or `smashmem serve` is running, open `http://127.0.0.1:14343/docs` (OpenAPI 3.1 spec at `http://127.0.0.1:14343/openapi.json`, or run `smashmem api spec`).
-- **Configuration File**: `~/.smashmem/config.json` (override home directory with `SMASHMEM_HOME`). Key environment overrides: `SMASHMEM_DSN` (or `PGSTORE_DSN`), `SMASHMEM_API_ADDR`, `SMASHMEM_API_URL`, `SMASHMEM_LLM_BASE_URL`, `SMASHMEM_LLM_API_KEY`, `SMASHMEM_LLM_MODEL`, `SMASHMEM_SYNC_FOLDER`, `SMASHMEM_SYNC_REMOTE_URL`, `SMASHMEM_SYNC_TOKEN`.
+- **Configuration File**: `~/.smashmem/config.json` (override home directory with `SMASHMEM_HOME`). Key environment overrides: `SMASHMEM_DSN` (or `PGSTORE_DSN`), `SMASHMEM_API_ADDR`, `SMASHMEM_API_URL`, `SMASHMEM_ATIF_DIR`, `SMASHMEM_LLM_BASE_URL`, `SMASHMEM_LLM_API_KEY`, `SMASHMEM_LLM_MODEL`, `SMASHMEM_SYNC_FOLDER`, `SMASHMEM_SYNC_REMOTE_URL`, `SMASHMEM_SYNC_TOKEN`.
 
 ## Caveats
 
 - **macOS-only Desktop UI**: `SmashMem.app` (`smashmem-desktop`) is a native macOS 13+ app built with MyGo ([`PRODUCT.md`](PRODUCT.md), [`DESIGN.md`](DESIGN.md)). The CLI, TUI, headless server, and MCP server are pure Go (`CGO_ENABLED=0`).
-- **Local PostgreSQL binaries required unless `SMASHMEM_DSN` is set**: Managed database startup looks for `initdb` and `pg_ctl` on `PATH` or standard Homebrew paths (`postgresql@16` / `postgresql@17`).
-- **Exact full-text retrieval, optional LLM**: Search uses PostgreSQL `tsvector` GIN indexes rather than vector embeddings; background LLM distillation (`llm.enabled`) is off by default until connected to Magpie, OpenAI, or Ollama.
+- **Managed PostgreSQL binary discovery**: Without `SMASHMEM_DSN`, managed database startup searches `PATH` and standard Homebrew paths (`postgresql@16` / `postgresql@17`) for `initdb` and `pg_ctl`.
+- **Exact full-text retrieval, optional LLM**: Search uses PostgreSQL `tsvector` GIN indexes rather than vector embeddings; background LLM distillation (`llm.enabled`) stays off by default until connected to Magpie, OpenAI, or Ollama.
 - **Localhost trust model**: `smashmemd` binds to `127.0.0.1:14343` without authentication on local REST/MCP routes and sets permissive CORS headers for local tooling. Do not bind `api_addr` to a public interface without an authenticating proxy.
-- **Source builds depend on a sibling `SMASH` repo**: Because [`go.mod`](go.mod) uses local `replace` paths to `../SMASH`, `go install github.com/pi-dal/smashmem/...@latest` will not work standalone; use [GitHub Releases](https://github.com/pi-dal/SmashMem/releases) unless hacking on both repos.
+- **No standalone `go install`**: Because [`go.mod`](go.mod) uses local `replace` directives to `../SMASH`, `go install github.com/pi-dal/smashmem/...@latest` will not work standalone; use [GitHub Releases](https://github.com/pi-dal/SmashMem/releases) unless hacking on both repos.
 
 ## Contributing
 

@@ -62,8 +62,8 @@ For Desktop UI changes (`cmd/smashmem-desktop`), verify both light and dark Sunb
 
 ```bash
 # Local unsigned / ad-hoc packaging check
-SKIP_NOTARIZE=1 ./scripts/package-release.sh 0.1.14
+SKIP_NOTARIZE=1 ./scripts/package-release.sh 0.1.24
 
 # Signed & Apple-notarized release artifacts in ./dist/
-REQUIRE_DEVELOPER_ID=1 ./scripts/package-release.sh 0.1.14
+REQUIRE_DEVELOPER_ID=1 ./scripts/package-release.sh 0.1.24
 ```

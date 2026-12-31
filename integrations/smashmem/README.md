@@ -1,10 +1,14 @@
-# SmashMem Plugin for Magpie (`tools-smashmem`)
+<p align="center">
+  <img src="page/icon.png" alt="SmashMem" width="80" height="80" />
+</p>
+
+<h1 align="center">SmashMem Plugin for Magpie (<code>tools-smashmem</code>)</h1>
 
 Brings [SmashMem](../../README.md)'s three-layer graph memory (`M0 / E / D`) into [Magpie](https://usemagpie.ai) in one zero-dependency package, without installing per-harness hooks or dumping global Working Memory bundles into every prompt.
 
 ## What You Get
 
-1. **4 Pull-Only Closure-Verified Tools (`smashmem_recall`, `smashmem_raw`, `smashmem_trace`, `smashmem_remember`)**:
+1. **4 Pull-Only Closure-Verified Tools (`smashmem__recall`, `smashmem__raw`, `smashmem__trace`, `smashmem__remember`)**:
    - Served automatically on Magpie's `/mcp/magpie/tools` and Magpie's Library MCP Hub across every connected agent (`claude`, `codex`, `agy`, `pi`, `opencode`, `zed`, `dsh`, `kimi`, `alma`, …).
    - Default overhead in Magpie's Lazy MCP Hub is near zero.
 2. **Seamless Workspace Micro-Briefing (`sessionBrief: true` by default, `briefMaxBytes: 600`)**:
@@ -26,11 +30,15 @@ Brings [SmashMem](../../README.md)'s three-layer graph memory (`M0 / E / D`) int
 Start `SmashMem.app` (`smashmem-desktop`) or `smashmem serve` (`http://127.0.0.1:14343`), then load the plugin into Magpie:
 
 ```bash
+# Directly from GitHub (recommended)
+magpie plugin add github:pi-dal/SmashMem
+
+# Or from a local checkout
 magpie plugin add /path/to/SmashMem/integrations/smashmem
 ```
 
-Or via SmashMem CLI:
+Or via SmashMem CLI (also syncs the 6-line SmashMem guidance block into Magpie Library Instructions):
 
 ```bash
-./bin/smashmem agent install --magpie
+smashmem agent install --magpie
 ```
