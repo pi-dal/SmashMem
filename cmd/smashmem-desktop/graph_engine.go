@@ -108,10 +108,11 @@ type clusterGraphState struct {
 	is3D        bool
 	dark        bool
 
-	nodes    []simNode
-	edges    []simEdge
-	clusters []simCluster
-	adj      [][]int
+	nodes     []simNode
+	nodeIndex map[string]int
+	edges     []simEdge
+	clusters  []simCluster
+	adj       [][]int
 
 	// 2D & 3D camera state
 	panX, panY           float64
@@ -211,10 +212,8 @@ func (s *clusterGraphState) Fit() {
 
 // NodeColor returns the resolved display color for node id on the canvas.
 func (s *clusterGraphState) NodeColor(id string) (ui.Color, bool) {
-	for _, nd := range s.nodes {
-		if nd.id == id {
-			return nd.baseColor, true
-		}
+	if idx, ok := s.nodeIndex[id]; ok && idx >= 0 && idx < len(s.nodes) {
+		return s.nodes[idx].baseColor, true
 	}
 	return ui.Color{}, false
 }
@@ -300,8 +299,15 @@ func (s *clusterGraphState) sync(
 		s.settled = false
 		// Run deterministic initial ticks so layout starts clustered immediately.
 		ticks := 150
-		if len(s.nodes) <= 3 {
+		switch {
+		case len(s.nodes) <= 3:
 			ticks = 60
+		case len(s.nodes) > 2000:
+			ticks = 14
+		case len(s.nodes) > 800:
+			ticks = 36
+		case len(s.nodes) > 250:
+			ticks = 70
 		}
 		for range ticks {
 			s.stepSimulation()
@@ -371,6 +377,7 @@ func (s *clusterGraphState) rebuildTopology(p deskColors, route graphLocation, g
 	}
 
 	s.nodes = nodes
+	s.nodeIndex = index
 	s.edges = edges
 	s.adj = adj
 	s.clusters = detectClusters(p, route.root(), nodes, edges)
@@ -977,43 +984,90 @@ func (s *clusterGraphState) stepSimulation() {
 		}
 	}
 
-	// 4. Node charge repulsion & soft collision.
+	// 4. Node charge repulsion & soft collision (O(N) bounded spatial hash grid when N > 120).
 	charge := 260.0
 	maxDist := 360.0
 	minR := 34.0
 	if !s.isRoot {
 		charge = 320.0
+	} else if n > 1500 {
+		charge = 280.0
+		maxDist = 140.0
+		minR = 24.0
 	} else if dense {
 		charge = 380.0
 		maxDist = 480.0
 		minR = 28.0
 	}
-	for i := 0; i < n; i++ {
-		for j := i + 1; j < n; j++ {
-			a := &s.nodes[i]
-			b := &s.nodes[j]
-			dx, dy := b.x-a.x, b.y-a.y
-			d2 := dx*dx + dy*dy
-			if d2 > maxDist*maxDist {
-				continue
+	maxDist2 := maxDist * maxDist
+	applyPair := func(i, j int) {
+		a := &s.nodes[i]
+		b := &s.nodes[j]
+		dx, dy := b.x-a.x, b.y-a.y
+		d2 := dx*dx + dy*dy
+		if d2 > maxDist2 {
+			return
+		}
+		dist := math.Sqrt(d2 + 16.0)
+		ux, uy := dx/dist, dy/dist
+		f := (charge / (d2 + 48.0)) * alpha * 10.0
+		if a.cluster != b.cluster {
+			f *= 1.18
+		}
+		if dist < minR {
+			f += (minR - dist) * 0.28 * alpha
+		}
+		fx, fy := ux*f, uy*f
+		if !a.pinned {
+			a.vx -= fx
+			a.vy -= fy
+		}
+		if !b.pinned {
+			b.vx += fx
+			b.vy += fy
+		}
+	}
+	if n <= 120 {
+		for i := 0; i < n; i++ {
+			for j := i + 1; j < n; j++ {
+				applyPair(i, j)
 			}
-			dist := math.Sqrt(d2 + 16.0)
-			ux, uy := dx/dist, dy/dist
-			f := (charge / (d2 + 48.0)) * alpha * 10.0
-			if a.cluster != b.cluster {
-				f *= 1.18
+		}
+	} else {
+		type cellKey struct{ gx, gy int }
+		cellSize := maxDist
+		if n > 600 && cellSize > 120.0 {
+			cellSize = 120.0
+		}
+		maxChecks := 0
+		if n > 1000 {
+			maxChecks = 24
+		}
+		grid := make(map[cellKey][]int, n)
+		cells := make([]cellKey, n)
+		for i := range s.nodes {
+			ck := cellKey{
+				gx: int(math.Floor(s.nodes[i].x / cellSize)),
+				gy: int(math.Floor(s.nodes[i].y / cellSize)),
 			}
-			if dist < minR {
-				f += (minR - dist) * 0.28 * alpha
-			}
-			fx, fy := ux*f, uy*f
-			if !a.pinned {
-				a.vx -= fx
-				a.vy -= fy
-			}
-			if !b.pinned {
-				b.vx += fx
-				b.vy += fy
+			cells[i] = ck
+			grid[ck] = append(grid[ck], i)
+		}
+		for i := 0; i < n; i++ {
+			c0 := cells[i]
+			checks := 0
+			for dy := -1; dy <= 1 && (maxChecks == 0 || checks < maxChecks); dy++ {
+				for dx := -1; dx <= 1 && (maxChecks == 0 || checks < maxChecks); dx++ {
+					for _, j := range grid[cellKey{c0.gx + dx, c0.gy + dy}] {
+						if j > i {
+							applyPair(i, j)
+							checks++
+							if maxChecks > 0 && checks >= maxChecks {
+								break
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1217,7 +1271,10 @@ func (s *clusterGraphState) applyStyling(
 		nd.labelColor = labelCol
 		nd.diameter = size
 
-		if nd.measuredFor != nd.label {
+		// Measure labels eagerly only for small graphs or hubs/selected nodes;
+		// large graphs measure lazily inside paintDeclutteredLabels to avoid
+		// shaping thousands of off-screen strings on first frame.
+		if (len(s.nodes) <= 250 || nd.isHub || nd.selected || nd.highlighted) && nd.measuredFor != nd.label {
 			nd.fitted, nd.fittedWidth = fitGraphLabel(c, nd.label, geLabelMaxWidth, geLabelSize, 500)
 			nd.measuredFor = nd.label
 		}
@@ -1774,15 +1831,33 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 		}
 	}
 
-	// 2. Edges: curved quadratic arcs for inter-cluster bridges, clean lines inside clusters.
+	// 2. Edges: frustum-culled; curved/dashed paths when small or zoomed in,
+	// crisp GPU segments under massive zoomed-out LOD to sustain 60 FPS.
+	vpMinX, vpMaxX := ox-32, ox+float64(r.W)+32
+	vpMinY, vpMaxY := oy-32, oy+float64(r.H)+32
+	massiveLOD := len(s.nodes) > 1000 && s.zoom < 1.15
 	for _, e := range s.edges {
 		a := s.screenPts[e.source]
 		b := s.screenPts[e.target]
 		x0, y0 := a.sx+ox, a.sy+oy
 		x1, y1 := b.sx+ox, b.sy+oy
+		if (x0 < vpMinX && x1 < vpMinX) || (x0 > vpMaxX && x1 > vpMaxX) ||
+			(y0 < vpMinY && y1 < vpMinY) || (y0 > vpMaxY && y1 > vpMaxY) {
+			continue
+		}
+		isFocusEdge := (s.hovered >= 0 && (e.source == s.hovered || e.target == s.hovered)) ||
+			s.nodes[e.source].selected || s.nodes[e.target].selected
 		col := e.color.Alpha(e.opacity)
 		if s.hovered >= 0 && (e.source == s.hovered || e.target == s.hovered) {
 			col = p.Ink.Alpha(0.85)
+		}
+		if massiveLOD && !isFocusEdge {
+			dx, dy := x1-x0, y1-y0
+			if dx*dx+dy*dy < 6.0 {
+				continue
+			}
+			drawSegment(pt, x0, y0, x1, y1, e.width, col)
+			continue
 		}
 		if e.interCluster && s.isRoot && len(s.clusters) > 1 {
 			mx, my := (x0+x1)/2, (y0+y1)/2
@@ -1813,11 +1888,14 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 		drawSegment(pt, x0, y0, x1, y1, e.width, col)
 	}
 
-	// 3. Nodes: Sunbeam shaded solids + crisp concentric focus ring on selected/hovered.
+	// 3. Nodes: frustum-culled Sunbeam shaded solids + crisp concentric focus ring.
 	for i, nd := range s.nodes {
 		sp := s.screenPts[i]
 		cx, cy := sp.sx+ox, sp.sy+oy
 		rad := s.nodeScreenRadius(i)
+		if cx+rad < vpMinX || cx-rad > vpMaxX || cy+rad < vpMinY || cy-rad > vpMaxY {
+			continue
+		}
 		drawSunbeamNode(pt, cx, cy, rad, nd.fillColor, p.Ink, canvasBg, nd.selected, i == s.hovered, 0)
 	}
 
@@ -2036,27 +2114,38 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 	}
 	sort.Slice(dEdges, func(i, j int) bool { return dEdges[i].camZ > dEdges[j].camZ })
 
+	vpMinX3, vpMaxX3 := ox-32, ox+float64(r.W)+32
+	vpMinY3, vpMaxY3 := oy-32, oy+float64(r.H)+32
+	massiveLOD3 := len(s.nodes) > 1000 && s.zoom < 1.15
 	for _, de := range dEdges {
 		e := s.edges[de.idx]
 		a := s.screenPts[e.source]
 		b := s.screenPts[e.target]
+		x0, y0 := a.sx+ox, a.sy+oy
+		x1, y1 := b.sx+ox, b.sy+oy
+		if (x0 < vpMinX3 && x1 < vpMinX3) || (x0 > vpMaxX3 && x1 > vpMaxX3) ||
+			(y0 < vpMinY3 && y1 < vpMinY3) || (y0 > vpMaxY3 && y1 > vpMaxY3) {
+			continue
+		}
 		depthFade := float32(clampF(1.0-(de.camZ+140)/980.0, 0.35, 1.0))
 		col := e.color.Alpha(e.opacity * depthFade)
+		isFocusEdge := (s.hovered >= 0 && (e.source == s.hovered || e.target == s.hovered)) ||
+			s.nodes[e.source].selected || s.nodes[e.target].selected
 		if s.hovered >= 0 && (e.source == s.hovered || e.target == s.hovered) {
 			col = p.Ink.Alpha(0.88)
 		}
-		if e.origin == "inferred" {
+		if e.origin == "inferred" && (!massiveLOD3 || isFocusEdge) {
 			path := new(ui.Path)
 			path.Dash(0, 5, 4)
-			path.MoveTo(float32(a.sx+ox), float32(a.sy+oy))
-			path.LineTo(float32(b.sx+ox), float32(b.sy+oy))
+			path.MoveTo(float32(x0), float32(y0))
+			path.LineTo(float32(x1), float32(y1))
 			pt.StrokePath(path, e.width, col)
 			continue
 		}
-		drawSegment(pt, a.sx+ox, a.sy+oy, b.sx+ox, b.sy+oy, e.width, col)
+		drawSegment(pt, x0, y0, x1, y1, e.width, col)
 	}
 
-	// 3. Depth-sorted nodes (back-to-front, Sunbeam 3D shaded solids with depth soften).
+	// 3. Depth-sorted nodes (back-to-front, frustum-culled Sunbeam 3D shaded solids).
 	order := make([]int, len(s.nodes))
 	for i := range order {
 		order[i] = i
@@ -2067,12 +2156,16 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 	for _, i := range order {
 		nd := s.nodes[i]
 		sp := s.screenPts[i]
+		cx, cy := sp.sx+ox, sp.sy+oy
 		rad := s.nodeScreenRadius(i)
+		if cx+rad < vpMinX3 || cx-rad > vpMaxX3 || cy+rad < vpMinY3 || cy-rad > vpMaxY3 {
+			continue
+		}
 		soften := float32(clampF((sp.camZ+60)/520.0*0.28, 0, 0.30))
 		if nd.selected || i == s.hovered || nd.highlighted {
 			soften = 0
 		}
-		drawSunbeamNode(pt, sp.sx+ox, sp.sy+oy, rad, nd.fillColor, p.Ink, canvasBg, nd.selected, i == s.hovered, soften)
+		drawSunbeamNode(pt, cx, cy, rad, nd.fillColor, p.Ink, canvasBg, nd.selected, i == s.hovered, soften)
 	}
 
 	// 4. Priority-decluttered labels (foreground nodes win collisions).
@@ -2134,7 +2227,7 @@ func drawSunbeamNode(pt *ui.Painter, cx, cy, rad float64, fill, ink, canvasBg ui
 	}
 
 	box := ui.Rect{X: float32(cx - rad), Y: float32(cy - rad), W: float32(2 * rad), H: float32(2 * rad)}
-	if rad < 2.5 {
+	if rad < 3.8 && !selected && !hovered {
 		pt.Fill(box, fill, float32(rad))
 		return
 	}
@@ -2149,25 +2242,47 @@ func drawSunbeamNode(pt *ui.Painter, cx, cy, rad float64, fill, ink, canvasBg ui
 func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p deskColors, reserved []ui.Rect, clusterTitled map[int]bool) {
 	ox, oy := float64(r.X), float64(r.Y)
 	w, h := float64(r.W), float64(r.H)
+	denseOverview := len(s.nodes) > 40 && s.zoom < 0.95
 
 	type candidate struct {
 		idx      int
 		priority float64
 		force    bool
 	}
-	cands := make([]candidate, 0, len(s.nodes))
-	for i, nd := range s.nodes {
+	cands := make([]candidate, 0, min(len(s.nodes), 256))
+	for i := range s.nodes {
+		nd := &s.nodes[i]
+		if nd.label == "" {
+			continue
+		}
+		sp := s.screenPts[i]
+		if sp.sx < -80 || sp.sx > w+80 || sp.sy < 24 || sp.sy > h-24 {
+			continue
+		}
+		force := nd.selected || i == s.hovered
+		if denseOverview && !force && !nd.highlighted {
+			if nd.degree == 0 || (nd.isHub && clusterTitled[nd.cluster]) || nd.degree < 4 {
+				continue
+			}
+		}
+		if nd.measuredFor != nd.label {
+			// Lightweight approximate width for lazy off-hub nodes without re-shaping 8K strings.
+			fitted := nd.label
+			if len([]rune(fitted)) > 26 {
+				fitted = string([]rune(fitted)[:25]) + "…"
+			}
+			nd.fitted = fitted
+			nd.fittedWidth = float32(len([]rune(fitted))) * geLabelSize * 0.58
+			nd.measuredFor = nd.label
+		}
 		if nd.fitted == "" {
 			continue
 		}
 		pri := float64(nd.degree) * 10
-		force := false
 		if nd.selected {
 			pri += 10000
-			force = true
 		} else if i == s.hovered {
 			pri += 8000
-			force = true
 		} else if nd.highlighted {
 			pri += 4000
 		} else if nd.isHub {
@@ -2175,7 +2290,7 @@ func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p 
 		}
 		if s.is3D {
 			// Closer nodes get higher label priority in 3D.
-			pri -= s.screenPts[i].camZ * 0.25
+			pri -= sp.camZ * 0.25
 		}
 		cands = append(cands, candidate{idx: i, priority: pri, force: force})
 	}
@@ -2186,22 +2301,16 @@ func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p 
 		return s.nodes[cands[a].idx].id < s.nodes[cands[b].idx].id
 	})
 
-	denseOverview := len(s.nodes) > 40 && s.zoom < 0.95
-	placed := make([]ui.Rect, 0, len(reserved)+len(cands))
+	const maxDrawnLabels = 48
+	drawnLabels := 0
+	placed := make([]ui.Rect, 0, len(reserved)+min(len(cands), maxDrawnLabels))
 	placed = append(placed, reserved...)
 	for _, cand := range cands {
+		if drawnLabels >= maxDrawnLabels && !cand.force {
+			break
+		}
 		nd := s.nodes[cand.idx]
 		sp := s.screenPts[cand.idx]
-		if sp.sx < -80 || sp.sx > w+80 || sp.sy < 24 || sp.sy > h-24 {
-			continue
-		}
-		if denseOverview && !cand.force && !nd.highlighted {
-			// Say it once: on dense overview, cluster titles already name each
-			// major hub, and unlinked/small nodes stay clean until hover or zoom.
-			if nd.degree == 0 || (nd.isHub && clusterTitled[nd.cluster]) || nd.degree < 4 {
-				continue
-			}
-		}
 		rad := s.nodeScreenRadius(cand.idx)
 		lx := float32(sp.sx+ox) - nd.fittedWidth/2
 		ly := float32(sp.sy + oy + rad + geLabelGap)
@@ -2244,6 +2353,7 @@ func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p 
 			Weight: weight,
 			Color:  col,
 		})
+		drawnLabels++
 	}
 }
 

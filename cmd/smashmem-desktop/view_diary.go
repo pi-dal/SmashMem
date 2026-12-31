@@ -599,23 +599,52 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 	}
 
 	// Overview on clustered Diary graph: group entries by detected cluster.
+	// Cap visible sidebar rows on large graphs so 8K-node constellations never
+	// materialize tens of thousands of off-screen rows per frame.
 	if route.root() && sel.ID == "" && state.ClusterCount() > 1 {
 		clusters := state.Clusters()
+		const maxClustersShown = 32
+		const maxMembersPerCluster = 8
+		const maxTotalRows = 120
 		ui.Column(c).FillWidth().Gap(16).Children(func() {
+			totalRows := 0
+			shownClusters := 0
 			for _, cl := range clusters {
+				if shownClusters >= maxClustersShown || totalRows >= maxTotalRows {
+					break
+				}
 				cl := cl
+				shownClusters++
 				ui.Column(c.Key(fmt.Sprintf("cluster-%d", cl.ID))).FillWidth().Gap(4).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Padding(0, 4, 2, 4).Children(func() {
 						ui.Box(c).Size(6, 6).Radius(3).Background(cl.Color).Shrink(0)
 						ui.Text(c, cl.Label).FontSize(12).FontWeight(500).TextColor(p.Muted).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
 						ui.Text(c, fmt.Sprint(cl.Count)).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).SingleLine()
 					})
+					memberLimit := maxMembersPerCluster
+					if len(a.graphData.Nodes) <= 120 {
+						memberLimit = len(cl.Members)
+					}
+					drawnInCluster := 0
 					for _, id := range cl.Members {
+						if drawnInCluster >= memberLimit || totalRows >= maxTotalRows {
+							break
+						}
 						if n, ok := nodeByID[id]; ok {
 							renderEntryRow(n, nil)
+							drawnInCluster++
+							totalRows++
 						}
 					}
+					if remaining := cl.Count - drawnInCluster; remaining > 0 {
+						ui.Text(c, fmt.Sprintf("+%d more in cluster · click canvas or search", remaining)).
+							FontSize(11).TextColor(p.Tertiary).Padding(2, 8)
+					}
 				})
+			}
+			if len(clusters) > shownClusters {
+				ui.Text(c, fmt.Sprintf("+%d more clusters · click canvas or search to inspect", len(clusters)-shownClusters)).
+					FontSize(12).TextColor(p.Muted)
 			}
 		})
 		return
@@ -639,12 +668,23 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 		}
 
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			const maxSidebarRows = 120
+			shown := 0
+			totalMatching := 0
 			for _, n := range a.graphData.Nodes {
 				relations := links[n.ID]
 				if sel.ID != "" && (len(a.graphData.Nodes) == 1 || (route.root() && len(relations) == 0)) {
 					continue
 				}
-				renderEntryRow(n, relations)
+				totalMatching++
+				if shown < maxSidebarRows || n.ID == sel.ID {
+					renderEntryRow(n, relations)
+					shown++
+				}
+			}
+			if totalMatching > shown {
+				ui.Text(c, fmt.Sprintf("Showing %d of %d entries · click canvas or search to inspect any node", shown, totalMatching)).
+					FontSize(12).TextColor(p.Muted)
 			}
 		})
 	})

@@ -273,7 +273,7 @@ func (a *application) graphCanvasStatus(c *ui.Context, p deskColors, route graph
 				stats += fmt.Sprintf("  ·  %d\u00A0clusters", state.ClusterCount())
 			}
 		}
-		if a.graphData.Counts["D"] == 200 || a.graphData.Counts["E"] == 200 || a.graphData.Counts["M0"] == 200 {
+		if a.graphData.Counts["D"] >= 10000 || a.graphData.Counts["E"] >= 2000 || a.graphData.Counts["M0"] >= 2000 {
 			stats += "  ·  Limit reached"
 		}
 		ui.Text(c, stats).FontSize(12).TextColor(p.Muted).SingleLine()

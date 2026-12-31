@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -35,6 +34,7 @@ type Store struct {
 	mu        sync.RWMutex
 	analyzers map[string]GraphAnalyzer
 	adapters  map[string]AdapterInfo
+	projCache *projVerifyCache
 }
 
 // New wraps an open pgxpool.Pool with SMASH/pgstore and SmashMem companion capabilities.
@@ -48,6 +48,7 @@ func New(db *pgxpool.Pool, scope string) *Store {
 		scope:     scope,
 		analyzers: map[string]GraphAnalyzer{},
 		adapters:  map[string]AdapterInfo{},
+		projCache: newProjVerifyCache(),
 	}
 	s.registerBuiltinAnalyzers()
 	return s
@@ -200,43 +201,138 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 		Scope:           s.scope,
 		ThreadsBySource: map[string]int{},
 	}
-	queries := []struct {
-		sql  string
-		dest *int
-	}{
-		{`SELECT COUNT(*) FROM pm_sources WHERE scope=$1`, &st.SourcesM0},
-		{`SELECT COUNT(*) FROM pm_projections WHERE scope=$1`, &st.ProjectionsM0},
-		{`SELECT COUNT(*) FROM pm_projections WHERE scope=$1 AND NOT is_meta AND branch_state='active'`, &st.ActiveProjectionsM0},
-		{`SELECT COUNT(*) FROM pm_hg_artifacts WHERE scope=$1`, &st.HGArtifactsE},
-		{`SELECT COUNT(*) FROM pm_hg_hyperedges WHERE scope=$1`, &st.HGHyperedgesE},
-		{`SELECT COUNT(*) FROM pm_hg_delegations WHERE scope=$1`, &st.DelegationsE},
-		{`SELECT COUNT(*) FROM pm_documents d JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision WHERE d.scope=$1 AND e.status='active'`, &st.MemoriesD},
-		{`SELECT COUNT(*) FROM pm_links l JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision WHERE l.scope=$1`, &st.LinksD},
-		{`SELECT COUNT(*) FROM sm_ext_links WHERE scope=$1`, &st.ExtLinks},
-		{`SELECT COUNT(*) FROM sm_threads WHERE scope=$1`, &st.Threads},
-		{`SELECT COUNT(*) FROM sm_overlays WHERE scope=$1`, &st.Overlays},
-		{`SELECT COUNT(*) FROM sm_overlay_nodes WHERE scope=$1`, &st.OverlayNodes},
-		{`SELECT COUNT(*) FROM sm_proposals WHERE scope=$1 AND status='pending'`, &st.PendingProposals},
-		{`SELECT COUNT(*) FROM sm_working_memory WHERE scope=$1`, &st.WorkingMemoryDays},
-	}
-	for _, q := range queries {
-		if err := s.db.QueryRow(ctx, q.sql, s.scope).Scan(q.dest); err != nil {
-			return st, err
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
+	setErr := func(err error) {
+		if err == nil {
+			return
 		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
 	}
-	if cnt, err := s.pg.CountClosureAware(ctx, s.scope, ""); err == nil {
-		st.ClosureVisibleD = cnt
-	}
-	rows, err := s.db.Query(ctx, `SELECT source_kind, COUNT(*) FROM sm_threads WHERE scope=$1 GROUP BY source_kind`, s.scope)
-	if err == nil {
+
+	// 1. Small/medium table counts bundled in a single round-trip.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var sources, delegations, memories, links, extLinks, threads, overlays, ovNodes, pending, wmDays int
+		err := s.db.QueryRow(ctx, `
+			SELECT
+				(SELECT COUNT(*) FROM pm_sources WHERE scope=$1),
+				(SELECT COUNT(*) FROM pm_hg_delegations WHERE scope=$1),
+				(SELECT COUNT(*) FROM pm_documents d JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision WHERE d.scope=$1 AND e.status='active'),
+				(SELECT COUNT(*) FROM pm_links l JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision WHERE l.scope=$1),
+				(SELECT COUNT(*) FROM sm_ext_links WHERE scope=$1),
+				(SELECT COUNT(*) FROM sm_threads WHERE scope=$1),
+				(SELECT COUNT(*) FROM sm_overlays WHERE scope=$1),
+				(SELECT COUNT(*) FROM sm_overlay_nodes WHERE scope=$1),
+				(SELECT COUNT(*) FROM sm_proposals WHERE scope=$1 AND status='pending'),
+				(SELECT COUNT(*) FROM sm_working_memory WHERE scope=$1)`, s.scope).Scan(
+			&sources, &delegations, &memories, &links, &extLinks,
+			&threads, &overlays, &ovNodes, &pending, &wmDays)
+		if err != nil {
+			setErr(err)
+			return
+		}
+		mu.Lock()
+		st.SourcesM0 = sources
+		st.DelegationsE = delegations
+		st.MemoriesD = memories
+		st.LinksD = links
+		st.ExtLinks = extLinks
+		st.Threads = threads
+		st.Overlays = overlays
+		st.OverlayNodes = ovNodes
+		st.PendingProposals = pending
+		st.WorkingMemoryDays = wmDays
+		mu.Unlock()
+	}()
+
+	// 2. Large-table counts in parallel (single pass over pm_projections).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var total, active int
+		if err := s.db.QueryRow(ctx, `
+			SELECT COUNT(*), COUNT(*) FILTER (WHERE NOT is_meta AND branch_state='active')
+			FROM pm_projections WHERE scope=$1`, s.scope).Scan(&total, &active); err != nil {
+			setErr(err)
+			return
+		}
+		mu.Lock()
+		st.ProjectionsM0 = total
+		st.ActiveProjectionsM0 = active
+		mu.Unlock()
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var n int
+		if err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM pm_hg_artifacts WHERE scope=$1`, s.scope).Scan(&n); err != nil {
+			setErr(err)
+			return
+		}
+		mu.Lock()
+		st.HGArtifactsE = n
+		mu.Unlock()
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var n int
+		if err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM pm_hg_hyperedges WHERE scope=$1`, s.scope).Scan(&n); err != nil {
+			setErr(err)
+			return
+		}
+		mu.Lock()
+		st.HGHyperedgesE = n
+		mu.Unlock()
+	}()
+
+	// 3. Closure-aware visible count via batch MVCC verification + in-memory closure BFS.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if cnt, err := s.countClosureVisibleFast(ctx); err == nil {
+			mu.Lock()
+			st.ClosureVisibleD = cnt
+			mu.Unlock()
+		}
+	}()
+
+	// 4. Threads grouped by source kind.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rows, err := s.db.Query(ctx, `SELECT source_kind, COUNT(*) FROM sm_threads WHERE scope=$1 GROUP BY source_kind`, s.scope)
+		if err != nil {
+			return
+		}
 		defer rows.Close()
+		bySrc := map[string]int{}
 		for rows.Next() {
 			var k string
 			var n int
 			if rows.Scan(&k, &n) == nil {
-				st.ThreadsBySource[k] = n
+				bySrc[k] = n
 			}
 		}
+		mu.Lock()
+		st.ThreadsBySource = bySrc
+		mu.Unlock()
+	}()
+
+	wg.Wait()
+	if firstErr != nil {
+		return st, firstErr
 	}
 	return st, nil
 }
@@ -596,47 +692,185 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 		return out, nil
 	}
 
-	sqlLimit := limit
+	// Page through ordered active head entries and verify Visible_T in batches
+	// strictly BEFORE filling limit so withdrawn/drifted memories never leak and
+	// we avoid hashing all 8K+ rows when only the newest page is needed.
+	batchSize := max(limit*2, 64)
 	if wsFilter != "" {
-		sqlLimit = 500
+		batchSize = max(limit*4, 250)
 	}
-	// Enforce Visible_T (pm_entry_reason IS NULL) strictly BEFORE LIMIT so withdrawn/drifted memories never leak into normal reads or LLM prompts.
-	rows, err := s.db.Query(ctx, `
-		SELECT d.doc_id, d.head_revision, e.eid
-		FROM pm_documents d
-		JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
-		LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
-		WHERE d.scope=$1 AND e.status='active'
-			AND pm_entry_reason($1, e.doc_id, e.revision, e.eid) IS NULL
-			AND ($2 = '' OR COALESCE(mm.unit_type, 'fact') = $2)
-			AND ($3 = '' OR $3 = ANY(COALESCE(mm.labels, '{}')))
-		ORDER BY COALESCE(mm.created_at, now()) DESC, d.doc_id DESC
-		LIMIT $4`, s.scope, opts.UnitType, opts.Label, sqlLimit)
+	if batchSize > 500 {
+		batchSize = 500
+	}
+	out := make([]Memory, 0, limit)
+	for offset := 0; len(out) < limit; offset += batchSize {
+		rows, err := s.db.Query(ctx, `
+			SELECT d.doc_id, d.head_revision, e.eid, e.body, e.status,
+				COALESCE(mm.title, ''), COALESCE(mm.unit_type, 'fact'), COALESCE(mm.importance, 0.6),
+				COALESCE(mm.labels, '{}'), COALESCE(mm.origin, 'manual'), COALESCE(mm.thread_id, ''),
+				COALESCE(NULLIF(mm.workspace, ''), t.workspace, ''),
+				COALESCE(mm.created_at, now())
+			FROM pm_documents d
+			JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+			LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
+			LEFT JOIN sm_threads t ON t.scope=e.scope AND mm.thread_id <> '' AND t.thread_id=mm.thread_id
+			WHERE d.scope=$1 AND e.status='active'
+				AND ($2 = '' OR COALESCE(mm.unit_type, 'fact') = $2)
+				AND ($3 = '' OR $3 = ANY(COALESCE(mm.labels, '{}')))
+			ORDER BY COALESCE(mm.created_at, now()) DESC, d.doc_id DESC
+			LIMIT $4 OFFSET $5`, s.scope, opts.UnitType, opts.Label, batchSize, offset)
+		if err != nil {
+			return nil, err
+		}
+		var page []Memory
+		var anchors []pgstore.Anchor
+		for rows.Next() {
+			var m Memory
+			if err := rows.Scan(&m.Doc, &m.Revision, &m.EID, &m.Body, &m.Status,
+				&m.Title, &m.UnitType, &m.Importance, &m.Labels, &m.Origin, &m.ThreadID,
+				&m.Workspace, &m.CreatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			a := pgstore.Anchor{Doc: m.Doc, Revision: m.Revision, EID: m.EID}
+			m.ID = a.String()
+			if m.Title == "" {
+				m.Title = firstLine(m.Body, 80)
+			}
+			page = append(page, m)
+			anchors = append(anchors, a)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if len(page) == 0 {
+			break
+		}
+
+		reasons, err := s.entryReasonsBatch(ctx, s.db, anchors)
+		if err != nil {
+			return nil, err
+		}
+
+		// Collect visible candidates from this page and resolve workspace fallback
+		// via manifest->projection->sm_threads only when mm.workspace & thread_id missed.
+		var visiblePage []Memory
+		var needWSDocs []string
+		for i := range page {
+			if reasons[anchors[i]] != "" {
+				continue
+			}
+			page[i].Visible = true
+			if page[i].Workspace == "" {
+				needWSDocs = append(needWSDocs, page[i].Doc)
+			}
+			visiblePage = append(visiblePage, page[i])
+		}
+		if len(needWSDocs) > 0 {
+			wsByDoc := map[string]string{}
+			wrows, werr := s.db.Query(ctx, `
+				SELECT DISTINCT ON (em.doc_id) em.doc_id, t.workspace
+				FROM pm_entry_manifest em
+				JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
+				JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
+				JOIN sm_threads t ON t.scope=p.scope AND t.source_id=p.source_id
+				WHERE em.scope=$1 AND em.doc_id = ANY($2) AND t.workspace <> ''`, s.scope, needWSDocs)
+			if werr == nil {
+				for wrows.Next() {
+					var doc, ws string
+					if wrows.Scan(&doc, &ws) == nil {
+						wsByDoc[doc] = ws
+					}
+				}
+				wrows.Close()
+			}
+			for i := range visiblePage {
+				if visiblePage[i].Workspace == "" {
+					visiblePage[i].Workspace = wsByDoc[visiblePage[i].Doc]
+				}
+			}
+		}
+		for _, m := range visiblePage {
+			if wsFilter != "" && !MatchesWorkspace(m.Workspace, wsFilter) {
+				continue
+			}
+			out = append(out, m)
+			if len(out) >= limit {
+				break
+			}
+		}
+		if len(page) < batchSize {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+
+	// Batch-hydrate Projections, ProjectionSources, and Links for the final page
+	// in 2 single queries instead of 4*N sequential GetMemory calls.
+	docs := make([]string, len(out))
+	byAnchor := make(map[pgstore.Anchor]int, len(out))
+	for i := range out {
+		docs[i] = out[i].Doc
+		byAnchor[pgstore.Anchor{Doc: out[i].Doc, Revision: out[i].Revision, EID: out[i].EID}] = i
+	}
+	prows, err := s.db.Query(ctx, `
+		SELECT em.doc_id, em.revision, em.eid, em.projection_id, COALESCE(p.source_id, '')
+		FROM pm_entry_manifest em
+		LEFT JOIN pm_projections p USING (scope, projection_id)
+		WHERE em.scope=$1 AND em.doc_id = ANY($2)
+		ORDER BY em.doc_id, em.revision, em.eid, em.projection_id`, s.scope, docs)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var anchors []pgstore.Anchor
-	for rows.Next() {
+	for prows.Next() {
 		var a pgstore.Anchor
-		if err := rows.Scan(&a.Doc, &a.Revision, &a.EID); err != nil {
+		var pid, source string
+		if err := prows.Scan(&a.Doc, &a.Revision, &a.EID, &pid, &source); err != nil {
+			prows.Close()
 			return nil, err
 		}
-		anchors = append(anchors, a)
+		idx, ok := byAnchor[a]
+		if !ok {
+			continue
+		}
+		out[idx].Projections = append(out[idx].Projections, pid)
+		if out[idx].Visible && source != "" {
+			if out[idx].ProjectionSources == nil {
+				out[idx].ProjectionSources = make(map[string]string)
+			}
+			out[idx].ProjectionSources[pid] = source
+		}
 	}
-	out := make([]Memory, 0, min(limit, len(anchors)))
-	for _, a := range anchors {
-		m, err := s.GetMemory(ctx, a.Doc, a.Revision, a.EID)
-		if err != nil {
-			continue
+	prows.Close()
+	if err := prows.Err(); err != nil {
+		return nil, err
+	}
+
+	lrows, err := s.db.Query(ctx, `
+		SELECT doc_id, revision, src_eid, kind, dst_doc, dst_revision, dst_eid
+		FROM pm_links
+		WHERE scope=$1 AND doc_id = ANY($2)`, s.scope, docs)
+	if err != nil {
+		return nil, err
+	}
+	for lrows.Next() {
+		var doc string
+		var rev int
+		var l pgstore.Link
+		if err := lrows.Scan(&doc, &rev, &l.Src, &l.Kind, &l.Dst.Doc, &l.Dst.Revision, &l.Dst.EID); err != nil {
+			lrows.Close()
+			return nil, err
 		}
-		if wsFilter != "" && !MatchesWorkspace(m.Workspace, wsFilter) {
-			continue
+		if idx, ok := byAnchor[pgstore.Anchor{Doc: doc, Revision: rev, EID: l.Src}]; ok {
+			out[idx].Links = append(out[idx].Links, l)
 		}
-		out = append(out, m)
-		if len(out) >= limit {
-			break
-		}
+	}
+	lrows.Close()
+	if err := lrows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -865,33 +1099,32 @@ func (s *Store) ThreadPage(ctx context.Context, sourceKind, query string, limit,
 			AND ($2 = '' OR source_kind = $2)
 			AND ($3 = '' OR title ILIKE $3 OR workspace ILIKE $3 OR thread_id ILIKE $3)`
 	rows, err := s.db.Query(ctx, `
-		SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
-			turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata,
-			COALESCE((
-				SELECT a.projection_id
-				FROM pm_hg_artifacts a
-				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
-				WHERE (btrim(COALESCE(t.title, '')) = '' OR length(btrim(t.title)) = 36 OR t.title LIKE 'src-%')
-					AND a.scope=t.scope AND a.session_id=t.session_id
-					AND COALESCE(p.is_meta, false) = false
-					AND btrim(a.body) <> ''
-				ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
-				LIMIT 1
-			), '') AS fallback_proj_id,
-			COALESCE((
-				SELECT left(a.body, 280)
-				FROM pm_hg_artifacts a
-				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
-				WHERE (btrim(COALESCE(t.title, '')) = '' OR length(btrim(t.title)) = 36 OR t.title LIKE 'src-%')
-					AND a.scope=t.scope AND a.session_id=t.session_id
-					AND COALESCE(p.is_meta, false) = false
-					AND btrim(a.body) <> ''
-				ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
-				LIMIT 1
-			), '') AS fallback_body,
-			count(*) OVER ()`+filter+`
-		ORDER BY updated_at DESC, thread_id
-		LIMIT $4 OFFSET $5`, s.scope, sourceKind, qLike, limit, max(0, offset))
+		WITH matched AS (
+			SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
+				turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata,
+				count(*) OVER () AS total_cnt`+filter+`
+			ORDER BY updated_at DESC, thread_id
+			LIMIT $4 OFFSET $5
+		)
+		SELECT m.thread_id, m.source_kind, m.source_id, m.session_id, m.title, m.workspace, m.source_path,
+			m.turn_count, m.artifact_count, m.favorite, m.started_at, m.updated_at, m.imported_at, m.metadata,
+			COALESCE(fb.projection_id, '') AS fallback_proj_id,
+			COALESCE(fb.body, '') AS fallback_body,
+			m.total_cnt
+		FROM matched m
+		LEFT JOIN LATERAL (
+			SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
+			FROM pm_hg_artifacts a
+			LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+			WHERE (btrim(COALESCE(m.title, '')) = '' OR length(btrim(m.title)) = 36 OR m.title LIKE 'src-%')
+				AND m.session_id <> ''
+				AND a.scope=$1 AND a.session_id=m.session_id
+				AND COALESCE(p.is_meta, false) = false
+				AND btrim(a.body) <> ''
+			ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
+			LIMIT 1
+		) fb ON true
+		ORDER BY m.updated_at DESC, m.thread_id`, s.scope, sourceKind, qLike, limit, max(0, offset))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1032,7 +1265,6 @@ var ErrThreadWithheld = errors.New("conversation withheld because execution evid
 // one batch read, then delegate one depth-0 representative per distinct source_id
 // (plus every depth>0 child projection) to s.pg.Gate(GateEntryAware).
 func (s *Store) admittedProjections(ctx context.Context, ids []string) (map[string]bool, error) {
-	lim := pgstore.DefaultGateLimits()
 	ok := make(map[string]bool, len(ids))
 	unique := make([]string, 0, len(ids))
 	for _, id := range ids {
@@ -1045,148 +1277,7 @@ func (s *Store) admittedProjections(ctx context.Context, ids []string) (map[stri
 	if len(unique) == 0 {
 		return ok, nil
 	}
-
-	runGate := func(cands []pgstore.Candidate) (map[string]bool, error) {
-		res := make(map[string]bool, len(cands))
-		for len(cands) > 0 {
-			page := cands[:min(len(cands), lim.MaxCandidates)]
-			allowed, err := s.pg.Gate(ctx, s.scope, page, pgstore.GateEntryAware, lim)
-			if err != nil {
-				return nil, err
-			}
-			for i, c := range page {
-				res[c.Projection] = allowed[i]
-			}
-			cands = cands[len(page):]
-		}
-		return res, nil
-	}
-
-	if len(unique) <= 32 {
-		cands := make([]pgstore.Candidate, len(unique))
-		for i, id := range unique {
-			cands[i] = pgstore.Candidate{Projection: id}
-		}
-		gated, err := runGate(cands)
-		if err != nil {
-			return nil, err
-		}
-		for id, v := range gated {
-			ok[id] = v
-		}
-		return ok, nil
-	}
-
-	type projRow struct {
-		id       string
-		sourceID string
-		parentID string
-		start    int
-		end      int
-		digest   []byte
-	}
-	rows, err := s.db.Query(ctx, `
-		SELECT projection_id, source_id, COALESCE(parent_projection_id, ''), byte_start, byte_end, digest
-		FROM pm_projections
-		WHERE scope=$1 AND projection_id = ANY($2)`, s.scope, unique)
-	if err != nil {
-		return nil, err
-	}
-	var rootRows []projRow
-	var childIDs []string
-	sourceSet := map[string]bool{}
-	for rows.Next() {
-		var r projRow
-		if err := rows.Scan(&r.id, &r.sourceID, &r.parentID, &r.start, &r.end, &r.digest); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if r.parentID != "" {
-			childIDs = append(childIDs, r.id)
-		} else {
-			rootRows = append(rootRows, r)
-			sourceSet[r.sourceID] = true
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	validBySource := map[string][]string{}
-	if len(sourceSet) > 0 {
-		sourceIDs := make([]string, 0, len(sourceSet))
-		for sid := range sourceSet {
-			sourceIDs = append(sourceIDs, sid)
-		}
-		type srcRow struct {
-			withdrawn bool
-			body      []byte
-		}
-		sources := map[string]srcRow{}
-		srows, err := s.db.Query(ctx, `
-			SELECT source_id, withdrawn, body
-			FROM pm_sources
-			WHERE scope=$1 AND source_id = ANY($2)`, s.scope, sourceIDs)
-		if err != nil {
-			return nil, err
-		}
-		for srows.Next() {
-			var sid string
-			var sr srcRow
-			if err := srows.Scan(&sid, &sr.withdrawn, &sr.body); err != nil {
-				srows.Close()
-				return nil, err
-			}
-			sources[sid] = sr
-		}
-		srows.Close()
-		if err := srows.Err(); err != nil {
-			return nil, err
-		}
-
-		for _, r := range rootRows {
-			sr, exists := sources[r.sourceID]
-			if !exists || sr.withdrawn || r.start < 0 || r.end <= r.start || r.end > len(sr.body) {
-				continue
-			}
-			sum := sha256.Sum256(sr.body[r.start:r.end])
-			if !bytes.Equal(sum[:], r.digest) {
-				continue
-			}
-			validBySource[r.sourceID] = append(validBySource[r.sourceID], r.id)
-		}
-	}
-
-	repToSource := map[string]string{}
-	gateCands := make([]pgstore.Candidate, 0, len(validBySource)+len(childIDs))
-	for sid, pids := range validBySource {
-		rep := pids[0]
-		repToSource[rep] = sid
-		gateCands = append(gateCands, pgstore.Candidate{Projection: rep})
-	}
-	for _, cid := range childIDs {
-		gateCands = append(gateCands, pgstore.Candidate{Projection: cid})
-	}
-	if len(gateCands) == 0 {
-		return ok, nil
-	}
-
-	gated, err := runGate(gateCands)
-	if err != nil {
-		return nil, err
-	}
-	for rep, sid := range repToSource {
-		if gated[rep] {
-			for _, pid := range validBySource[sid] {
-				ok[pid] = true
-			}
-		}
-	}
-	for _, cid := range childIDs {
-		ok[cid] = gated[cid]
-	}
-	return ok, nil
+	return s.admittedProjectionsFast(ctx, unique)
 }
 
 // ThreadStep is an enriched Layer-E / M0 conversation turn for rich GUI & TUI session previews.
@@ -1231,25 +1322,40 @@ func (s *Store) threadSteps(ctx context.Context, t Thread, arts []pgstore.HGArti
 		digest string
 		body   string
 	}
-	projs := map[string]projMeta{}
-	prows, err := s.db.Query(ctx, `
-		SELECT projection_id, byte_start, byte_end, encode(digest, 'hex'), body
-		FROM pm_projections
-		WHERE scope=$1 AND source_id=$2`, s.scope, t.SourceID)
-	if err != nil {
-		return Thread{}, nil, err
+	projs := make(map[string]projMeta, len(arts))
+	projIDs := make([]string, 0, len(arts))
+	seenPID := make(map[string]struct{}, len(arts))
+	for _, a := range arts {
+		if a.ProjectionID == "" {
+			continue
+		}
+		if _, dup := seenPID[a.ProjectionID]; dup {
+			continue
+		}
+		seenPID[a.ProjectionID] = struct{}{}
+		projIDs = append(projIDs, a.ProjectionID)
 	}
-	defer prows.Close()
-	for prows.Next() {
-		var pid string
-		var pm projMeta
-		if err := prows.Scan(&pid, &pm.start, &pm.end, &pm.digest, &pm.body); err != nil {
+	if len(projIDs) > 0 {
+		// Look up by primary key (scope, projection_id) instead of scanning pm_projections by source_id.
+		prows, err := s.db.Query(ctx, `
+			SELECT projection_id, byte_start, byte_end, encode(digest, 'hex'), body
+			FROM pm_projections
+			WHERE scope=$1 AND projection_id = ANY($2)`, s.scope, projIDs)
+		if err != nil {
 			return Thread{}, nil, err
 		}
-		projs[pid] = pm
-	}
-	if err := prows.Err(); err != nil {
-		return Thread{}, nil, err
+		defer prows.Close()
+		for prows.Next() {
+			var pid string
+			var pm projMeta
+			if err := prows.Scan(&pid, &pm.start, &pm.end, &pm.digest, &pm.body); err != nil {
+				return Thread{}, nil, err
+			}
+			projs[pid] = pm
+		}
+		if err := prows.Err(); err != nil {
+			return Thread{}, nil, err
+		}
 	}
 
 	steps := make([]ThreadStep, 0, len(arts))

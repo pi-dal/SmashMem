@@ -164,7 +164,7 @@ func (a *application) loadDiary(request uint64, route graphLocation) {
 
 func (a *application) fetchReAct(mode, threadID string) (store.ReActGraph, error) {
 	var rg store.ReActGraph
-	path := fmt.Sprintf("/api/v1/graph/react?mode=%s&sessions=10&per_session=10&thread_id=%s",
+	path := fmt.Sprintf("/api/v1/graph/react?mode=%s&sessions=20&per_session=12&thread_id=%s",
 		url.QueryEscape(mode), url.QueryEscape(threadID))
 	err := a.getJSON(path, &rg)
 	return rg, err
@@ -183,7 +183,10 @@ func (a *application) setGraphScope(scope string) {
 
 func (a *application) fetchDiary(route graphLocation) (store.ThreeLayerGraph, error) {
 	var g store.ThreeLayerGraph
-	limit := 200
+	limit := 10000
+	if route.focus != "" || route.diary != "" {
+		limit = 200
+	}
 	if strings.HasPrefix(route.focus, "M0:") {
 		limit = 40
 	}

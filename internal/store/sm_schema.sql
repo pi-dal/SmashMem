@@ -218,3 +218,15 @@ CREATE TABLE IF NOT EXISTS sm_agent_hits (
 );
 CREATE INDEX IF NOT EXISTS sm_agent_hits_scope_idx ON sm_agent_hits (scope, id DESC);
 CREATE INDEX IF NOT EXISTS sm_agent_hits_thread_idx ON sm_agent_hits (scope, thread_id, id DESC);
+
+-- Performance indexes for hot Library (M0), Artifacts (E), Memories (D), and Diary graph queries.
+CREATE INDEX IF NOT EXISTS sm_threads_scope_source_idx ON sm_threads (scope, source_id);
+CREATE INDEX IF NOT EXISTS sm_threads_scope_updated_idx ON sm_threads (scope, updated_at DESC, thread_id DESC);
+CREATE INDEX IF NOT EXISTS sm_threads_scope_session_idx ON sm_threads (scope, session_id);
+CREATE INDEX IF NOT EXISTS sm_memory_meta_scope_created_idx ON sm_memory_meta (scope, created_at DESC);
+CREATE INDEX IF NOT EXISTS sm_proposals_link_approved_idx ON sm_proposals (scope, kind, status) WHERE kind = 'link' AND status = 'approved';
+CREATE INDEX IF NOT EXISTS pm_hg_artifacts_scope_sess_step_idx ON pm_hg_artifacts (scope, session_id, step_idx DESC, artifact_id ASC);
+CREATE INDEX IF NOT EXISTS pm_hg_artifacts_scope_idx ON pm_hg_artifacts (scope);
+CREATE INDEX IF NOT EXISTS pm_hg_hyperedges_scope_idx ON pm_hg_hyperedges (scope);
+CREATE INDEX IF NOT EXISTS pm_projections_scope_source_idx ON pm_projections (scope, source_id);
+CREATE INDEX IF NOT EXISTS pm_projections_scope_active_idx ON pm_projections (scope, is_meta, branch_state);

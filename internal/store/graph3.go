@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/jackc/pgx/v5"
 )
 
 // GraphNode is a unified node in SmashMem's Three-Layer Extensible Graph (M0 / E / D / OVERLAY).
@@ -98,9 +99,16 @@ func DefaultGraphOptions() GraphQueryOptions {
 
 // BuildThreeLayerGraph projects SMASH's immutable M0, E, D tables plus enabled overlays and custom links into one unified graph.
 func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions) (ThreeLayerGraph, error) {
-	if opt.LimitPerLayer <= 0 || opt.LimitPerLayer > 200 {
+	if opt.LimitPerLayer <= 0 {
 		opt.LimitPerLayer = 40
 	}
+	if opt.LimitPerLayer > 10000 {
+		opt.LimitPerLayer = 10000
+	}
+	// Keep Layer E / M0 bounded against massive raw logs while allowing Layer D
+	// Diary graphs to load all visible memories without an artificial 200-node cap.
+	dLimit := opt.LimitPerLayer
+	emLimit := min(opt.LimitPerLayer, 2000)
 	res := ThreeLayerGraph{
 		Scope:  s.scope,
 		Counts: map[string]int{"D": 0, "E": 0, "M0": 0, "OVERLAY": 0},
@@ -165,140 +173,309 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 	qFilter := strings.ToLower(strings.TrimSpace(opt.Query))
 
 	focusSession, focusArt := executionKey(opt.Focus)
-	// 1. Layer D: Active head memories in pm_documents + pm_entries
+	// 1. Layer D: Active head memories in pm_documents + pm_entries.
+	// Fetch ordered candidates without calling per-row PL/pgSQL pm_entry_reason
+	// inside SQL, then verify Visible_T in a single MVCC-cached batch.
 	if opt.IncludeD {
-		rows, err := s.db.Query(ctx, `
-			SELECT d.doc_id, d.head_revision, e.eid, e.body,
-				COALESCE(mm.title, ''), COALESCE(mm.unit_type, 'fact'), COALESCE(mm.origin, 'manual'),
-				pm_entry_reason($1, e.doc_id, e.revision, e.eid)
-			FROM pm_documents d
-			JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
-			LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
-			WHERE d.scope=$1 AND e.status='active'
-				AND (NOT $7 OR pm_entry_reason($1,e.doc_id,e.revision,e.eid) IS NULL)
-				AND ($3='' OR strpos(lower(d.doc_id),$3)>0 OR
-					(pm_entry_reason($1,e.doc_id,e.revision,e.eid) IS NULL AND strpos(lower(concat_ws(' ',mm.title,e.body)),$3)>0))
-			ORDER BY ('D:'||d.doc_id=$4) DESC,
-				((d.doc_id,d.head_revision,e.eid) IN (
-				 SELECT em.doc_id,em.revision,em.eid FROM pm_entry_manifest em
-				 JOIN pm_projections p USING(scope,projection_id)
-				 WHERE em.scope=$1 AND ('M0:'||p.source_id=$4 OR em.projection_id IN (
-				   SELECT projection_id FROM pm_hg_artifacts WHERE scope=$1 AND session_id=$5 AND artifact_id=$6
-				 )))) DESC,
-				COALESCE(mm.created_at, now()) DESC, d.doc_id DESC
-			LIMIT $2`, s.scope, opt.LimitPerLayer, qFilter, opt.Focus, focusSession, focusArt, opt.VisibleDiaryOnly)
+		type rawDRow struct {
+			doc, eid, body, title, unitType, origin string
+			rev                                     int
+		}
+		var dQuery string
+		var dArgs []any
+		if opt.Focus != "" {
+			dQuery = `
+				WITH focus_entries AS MATERIALIZED (
+					SELECT DISTINCT em.doc_id, em.revision, em.eid
+					FROM pm_entry_manifest em
+					JOIN pm_projections p USING (scope, projection_id)
+					WHERE em.scope=$1 AND ('M0:'||p.source_id=$2 OR em.projection_id IN (
+						SELECT projection_id FROM pm_hg_artifacts WHERE scope=$1 AND session_id=$3 AND artifact_id=$4
+					))
+				)
+				SELECT d.doc_id, d.head_revision, e.eid, e.body,
+					COALESCE(mm.title, ''), COALESCE(mm.unit_type, 'fact'), COALESCE(mm.origin, 'manual')
+				FROM pm_documents d
+				JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+				LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
+				LEFT JOIN focus_entries fe ON fe.doc_id=d.doc_id AND fe.revision=d.head_revision AND fe.eid=e.eid
+				WHERE d.scope=$1 AND e.status='active'
+				ORDER BY ('D:'||d.doc_id=$2) DESC,
+					(fe.doc_id IS NOT NULL) DESC,
+					COALESCE(mm.created_at, now()) DESC, d.doc_id DESC`
+			dArgs = []any{s.scope, opt.Focus, focusSession, focusArt}
+		} else {
+			dQuery = `
+				SELECT d.doc_id, d.head_revision, e.eid, e.body,
+					COALESCE(mm.title, ''), COALESCE(mm.unit_type, 'fact'), COALESCE(mm.origin, 'manual')
+				FROM pm_documents d
+				JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+				LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
+				WHERE d.scope=$1 AND e.status='active'
+				ORDER BY COALESCE(mm.created_at, now()) DESC, d.doc_id DESC`
+			dArgs = []any{s.scope}
+		}
+		if qFilter == "" && !opt.VisibleDiaryOnly {
+			dQuery += fmt.Sprintf(" LIMIT %d", dLimit)
+		}
+		rows, err := s.db.Query(ctx, dQuery, dArgs...)
 		if err != nil {
 			return res, err
 		}
+		var dRows []rawDRow
+		var anchors []pgstore.Anchor
 		for rows.Next() {
-			var doc, eid, body, title, unitType, origin string
-			var rev int
-			var reason *string
-			if err := rows.Scan(&doc, &rev, &eid, &body, &title, &unitType, &origin, &reason); err != nil {
+			var r rawDRow
+			if err := rows.Scan(&r.doc, &r.rev, &r.eid, &r.body, &r.title, &r.unitType, &r.origin); err != nil {
 				rows.Close()
 				return res, err
 			}
+			// Pre-filter text query before proof verification (only doc_id or title+body).
+			// Withheld rows will still have title/body matching revoked below after proof check.
+			if qFilter != "" {
+				if !strings.Contains(strings.ToLower(r.doc), qFilter) &&
+					!strings.Contains(strings.ToLower(r.title+" "+r.body), qFilter) {
+					continue
+				}
+			}
+			dRows = append(dRows, r)
+			anchors = append(anchors, pgstore.Anchor{Doc: r.doc, Revision: r.rev, EID: r.eid})
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return res, err
+		}
+
+		reasons, err := s.entryReasonsBatch(ctx, s.db, anchors)
+		if err != nil {
+			return res, err
+		}
+		addedD := 0
+		for i, r := range dRows {
+			if addedD >= dLimit {
+				break
+			}
+			reason := reasons[anchors[i]]
+			if opt.VisibleDiaryOnly && reason != "" {
+				continue
+			}
+			if qFilter != "" && reason != "" && !strings.Contains(strings.ToLower(r.doc), qFilter) {
+				// Fail-closed: withheld entries must never match search via redacted body/title.
+				continue
+			}
+			title := r.title
+			body := r.body
 			if title == "" {
 				title = firstLine(body, 48)
 			}
 			status := "visible"
 			why := ""
-			if reason != nil {
+			if reason != "" {
 				status = "withheld"
-				why = *reason
-				title = "[withheld: " + doc + "]"
+				why = reason
+				title = "[withheld: " + r.doc + "]"
 				body = ""
 			}
 			addNode(GraphNode{
-				ID:       "D:" + doc,
-				RawID:    doc,
+				ID:       "D:" + r.doc,
+				RawID:    r.doc,
 				Layer:    "D",
-				SubKind:  unitType,
+				SubKind:  r.unitType,
 				Label:    title,
-				Subtitle: fmt.Sprintf("rev %d %s", rev, origin),
+				Subtitle: fmt.Sprintf("rev %d %s", r.rev, r.origin),
 				Status:   status,
 				Reason:   why,
 				Properties: map[string]any{
-					"anchor":   pgstore.Anchor{Doc: doc, Revision: rev, EID: eid}.String(),
-					"doc":      doc,
-					"revision": rev,
-					"eid":      eid,
+					"anchor":   pgstore.Anchor{Doc: r.doc, Revision: r.rev, EID: r.eid}.String(),
+					"doc":      r.doc,
+					"revision": r.rev,
+					"eid":      r.eid,
 				},
 			})
+			addedD++
 		}
-		rows.Close()
 	}
 
-	// 2. Layer E: Session Execution Hypergraph artifacts (pm_hg_artifacts)
+	// 2. Layer E: Session Execution Hypergraph artifacts (pm_hg_artifacts).
+	// Scope candidate scan to top recent sessions (or focused session/source/doc)
+	// and defer paired-call + duplicate lookups until AFTER LIMIT so 1.5M-row
+	// artifact tables load in tens of milliseconds instead of timing out.
 	eProjToArt := map[string][]string{}
 	eAliases := map[string]string{}
 	if opt.IncludeE {
 		diversify := opt.Focus == "" && !opt.IncludeD
-		rows, err := s.db.Query(ctx, `
-			WITH ranked_e AS (
-				SELECT a.session_id, a.artifact_id, a.kind, a.step_idx, a.body,
-					COALESCE(a.projection_id, '') AS projection_id,
-					COALESCE(p.source_id, '') AS source_id,
-					COALESCE(t.thread_id, '') AS thread_id,
-					COALESCE(t.source_kind, '') AS source_kind,
-					COALESCE(t.workspace, '') AS workspace,
-					COALESCE(t.title, '') AS thread_title,
-					t.updated_at,
-					count(*) OVER (PARTITION BY a.artifact_id) AS duplicates,
-					COALESCE(p.byte_start, 0) AS byte_start,
-					COALESCE(p.byte_end, 0) AS byte_end,
-					COALESCE(encode(p.digest, 'hex'), '') AS digest,
+		type rawERow struct {
+			sess, aid, kind, body, pid, source, thread, srcKind, ws, threadTitle, pairedCall, pairedCallPID, digest string
+			step, duplicates, start, end                                                                            int
+		}
+		var rows pgx.Rows
+		var err error
+		if qFilter == "" && opt.Focus == "" {
+			sessCap := min(max(emLimit/2, 48), 120)
+			perSess := min(max((emLimit/max(sessCap/3, 1))+16, 24), 64)
+			rows, err = s.db.Query(ctx, `
+				WITH thread_sessions AS MATERIALIZED (
+					SELECT DISTINCT ON (session_id) session_id, source_id, thread_id, source_kind, workspace, title, updated_at
+					FROM sm_threads
+					WHERE scope=$1 AND session_id <> ''
+					ORDER BY session_id, updated_at DESC
+				),
+				top_thread_sessions AS MATERIALIZED (
+					SELECT session_id, source_id, thread_id, source_kind, workspace, title, updated_at
+					FROM thread_sessions
+					ORDER BY updated_at DESC, session_id DESC
+					LIMIT $3
+				),
+				fallback_sessions AS MATERIALIZED (
+					SELECT DISTINCT a.session_id, ''::text AS source_id, ''::text AS thread_id,
+						''::text AS source_kind, ''::text AS workspace, ''::text AS title,
+						NULL::timestamptz AS updated_at
+					FROM pm_hg_artifacts a
+					WHERE a.scope=$1
+						AND (SELECT COUNT(*) FROM top_thread_sessions) < $3
+						AND NOT EXISTS (SELECT 1 FROM top_thread_sessions ts WHERE ts.session_id=a.session_id)
+					ORDER BY a.session_id DESC
+					LIMIT $3
+				),
+				candidate_sessions AS MATERIALIZED (
+					SELECT * FROM top_thread_sessions
+					UNION ALL
+					SELECT * FROM fallback_sessions
+				),
+				candidate_e AS MATERIALIZED (
+					SELECT cs.session_id, a.artifact_id, a.kind, a.step_idx, a.body,
+						COALESCE(a.projection_id, '') AS projection_id,
+						COALESCE(p.source_id, cs.source_id, '') AS source_id,
+						cs.thread_id, cs.source_kind, cs.workspace, cs.title AS thread_title,
+						cs.updated_at,
+						COALESCE(p.byte_start, 0) AS byte_start,
+						COALESCE(p.byte_end, 0) AS byte_end,
+						COALESCE(encode(p.digest, 'hex'), '') AS digest,
+						CASE
+							WHEN a.kind = 'tool_call' AND lower(ltrim(a.body)) ~ '^(read|read_file|view_file|ls|list_dir|find|find_by_name|glob|grep|grep_search|rg|read_board|skill_search|skill_read)([[:space:]\{]|$)' THEN 0
+							ELSE 1
+						END AS signal_tier
+					FROM candidate_sessions cs
+					JOIN LATERAL (
+						SELECT a.artifact_id, a.kind, a.step_idx, a.body, a.projection_id
+						FROM pm_hg_artifacts a
+						WHERE a.scope=$1 AND a.session_id=cs.session_id
+						ORDER BY a.step_idx DESC, a.artifact_id ASC
+						LIMIT $4
+					) a ON true
+					LEFT JOIN pm_projections p ON p.scope=$1 AND p.projection_id=a.projection_id
+					WHERE COALESCE(p.is_meta, false) = false
+				),
+				windowed_e AS (
+					SELECT c.*,
+						ROW_NUMBER() OVER (PARTITION BY c.session_id ORDER BY c.signal_tier DESC, c.step_idx DESC, c.artifact_id ASC) AS sess_rn
+					FROM candidate_e c
+				),
+				page_e AS MATERIALIZED (
+					SELECT *
+					FROM windowed_e
+					ORDER BY
+						CASE WHEN $5 THEN ((sess_rn - 1) / 4) ELSE 0 END ASC,
+						updated_at DESC NULLS LAST,
+						CASE WHEN $5 THEN signal_tier ELSE 0 END DESC,
+						session_id DESC, step_idx DESC, artifact_id
+					LIMIT $2
+				)
+				SELECT pe.session_id, pe.artifact_id, pe.kind, pe.step_idx, pe.body, pe.projection_id,
+					pe.source_id, pe.thread_id, pe.source_kind, pe.workspace, pe.thread_title,
+					COUNT(*) OVER (PARTITION BY pe.artifact_id) AS duplicates,
+					pe.byte_start, pe.byte_end, pe.digest,
 					COALESCE(ca.body, '') AS paired_call_body,
-					COALESCE(ca.projection_id, '') AS paired_call_proj_id,
-					CASE
-						WHEN a.kind = 'tool_call' AND lower(ltrim(a.body)) ~ '^(read|read_file|view_file|ls|list_dir|find|find_by_name|glob|grep|grep_search|rg|read_board|skill_search|skill_read)([[:space:]\{]|$)' THEN 0
-						WHEN a.kind = 'tool_return'
-							AND COALESCE(ca.body, '') <> ''
-							AND lower(ltrim(ca.body)) ~ '^(read|read_file|view_file|ls|list_dir|find|find_by_name|glob|grep|grep_search|rg|read_board|skill_search|skill_read)([[:space:]\{]|$)'
-							AND strpos(lower(a.body), 'error') = 0
-							AND strpos(lower(a.body), 'fail') = 0 THEN 0
-						ELSE 1
-					END AS signal_tier
-				FROM pm_hg_artifacts a
-				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
-				LEFT JOIN sm_threads t ON t.scope=a.scope AND t.session_id=a.session_id AND t.source_id=p.source_id
+					COALESCE(ca.projection_id, '') AS paired_call_proj_id
+				FROM page_e pe
 				LEFT JOIN LATERAL (
 					SELECT c.body, c.projection_id
 					FROM pm_hg_fn_edges fn
 					JOIN pm_hg_artifacts c ON c.scope=fn.scope AND c.session_id=fn.session_id AND c.artifact_id=fn.call_id
-					WHERE fn.scope=a.scope AND fn.session_id=a.session_id AND fn.return_id=a.artifact_id
+					WHERE fn.scope=$1 AND fn.session_id=pe.session_id AND fn.return_id=pe.artifact_id
 					ORDER BY fn.call_id ASC
 					LIMIT 1
-				) ca ON a.kind = 'tool_return'
-				WHERE a.scope=$1
-					AND ($3='' OR strpos(lower(concat_ws(' ',a.artifact_id,a.body,a.session_id,a.kind,t.workspace,t.title,t.source_kind)),$3)>0)
-					AND COALESCE(p.is_meta, false) = false
-			),
-			windowed_e AS (
-				SELECT r.*,
-					ROW_NUMBER() OVER (PARTITION BY r.session_id ORDER BY r.signal_tier DESC, r.step_idx DESC, r.artifact_id ASC) AS sess_rn
-				FROM ranked_e r
-			)
-			SELECT session_id, artifact_id, kind, step_idx, body, projection_id,
-				source_id, thread_id, source_kind, workspace, thread_title,
-				duplicates, byte_start, byte_end, digest, paired_call_body, paired_call_proj_id
-			FROM windowed_e
-			ORDER BY (session_id=$4 AND artifact_id=$5) DESC,
-				COALESCE('M0:'||source_id=$6, false) DESC,
-				(projection_id IN (SELECT em.projection_id FROM pm_entry_manifest em
-				 JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
-				 WHERE em.scope=$1 AND 'D:'||em.doc_id=$6)) DESC NULLS LAST,
-				CASE WHEN $7 THEN ((sess_rn - 1) / 4) ELSE 0 END ASC,
-				updated_at DESC NULLS LAST,
-				CASE WHEN $7 THEN signal_tier ELSE 0 END DESC,
-				session_id DESC, step_idx DESC, artifact_id
-			LIMIT $2`, s.scope, opt.LimitPerLayer, qFilter, focusSession, focusArt, opt.Focus, diversify)
+				) ca ON pe.kind = 'tool_return'
+				ORDER BY
+					CASE WHEN $5 THEN ((pe.sess_rn - 1) / 4) ELSE 0 END ASC,
+					pe.updated_at DESC NULLS LAST,
+					CASE WHEN $5 THEN pe.signal_tier ELSE 0 END DESC,
+					pe.session_id DESC, pe.step_idx DESC, pe.artifact_id`,
+				s.scope, emLimit, sessCap, perSess, diversify)
+		} else {
+			rows, err = s.db.Query(ctx, `
+				WITH focus_projs AS MATERIALIZED (
+					SELECT DISTINCT em.projection_id
+					FROM pm_entry_manifest em
+					JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
+					WHERE em.scope=$1 AND $6 <> '' AND 'D:'||em.doc_id=$6
+				),
+				focus_sessions AS MATERIALIZED (
+					SELECT session_id FROM (
+						SELECT $4::text AS session_id WHERE $4 <> ''
+						UNION
+						SELECT t.session_id FROM sm_threads t WHERE t.scope=$1 AND $6 <> '' AND 'M0:'||t.source_id=$6 AND t.session_id <> ''
+						UNION
+						SELECT a.session_id FROM pm_hg_artifacts a WHERE a.scope=$1 AND a.projection_id IN (SELECT projection_id FROM focus_projs)
+						UNION
+						(SELECT t.session_id FROM sm_threads t WHERE t.scope=$1 AND t.session_id <> '' ORDER BY t.updated_at DESC LIMIT 32)
+					) fs WHERE session_id <> ''
+				),
+				ranked_e AS MATERIALIZED (
+					SELECT a.session_id, a.artifact_id, a.kind, a.step_idx, a.body,
+						COALESCE(a.projection_id, '') AS projection_id,
+						COALESCE(p.source_id, '') AS source_id,
+						COALESCE(t.thread_id, '') AS thread_id,
+						COALESCE(t.source_kind, '') AS source_kind,
+						COALESCE(t.workspace, '') AS workspace,
+						COALESCE(t.title, '') AS thread_title,
+						t.updated_at,
+						COALESCE(p.byte_start, 0) AS byte_start,
+						COALESCE(p.byte_end, 0) AS byte_end,
+						COALESCE(encode(p.digest, 'hex'), '') AS digest,
+						(a.projection_id IN (SELECT projection_id FROM focus_projs)) AS in_focus_doc
+					FROM pm_hg_artifacts a
+					LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+					LEFT JOIN sm_threads t ON t.scope=a.scope AND t.session_id=a.session_id AND t.source_id=p.source_id
+					WHERE a.scope=$1
+						AND ($3 <> '' OR a.session_id IN (SELECT session_id FROM focus_sessions) OR (SELECT COUNT(*) FROM focus_sessions) = 0)
+						AND ($3='' OR strpos(lower(concat_ws(' ',a.artifact_id,a.body,a.session_id,a.kind,t.workspace,t.title,t.source_kind)),$3)>0)
+						AND COALESCE(p.is_meta, false) = false
+				),
+				page_e AS MATERIALIZED (
+					SELECT *
+					FROM ranked_e
+					ORDER BY (session_id=$4 AND artifact_id=$5) DESC,
+						COALESCE('M0:'||source_id=$6, false) DESC,
+						in_focus_doc DESC NULLS LAST,
+						updated_at DESC NULLS LAST,
+						session_id DESC, step_idx DESC, artifact_id
+					LIMIT $2
+				)
+				SELECT pe.session_id, pe.artifact_id, pe.kind, pe.step_idx, pe.body, pe.projection_id,
+					pe.source_id, pe.thread_id, pe.source_kind, pe.workspace, pe.thread_title,
+					COUNT(*) OVER (PARTITION BY pe.artifact_id) AS duplicates,
+					pe.byte_start, pe.byte_end, pe.digest,
+					COALESCE(ca.body, '') AS paired_call_body,
+					COALESCE(ca.projection_id, '') AS paired_call_proj_id
+				FROM page_e pe
+				LEFT JOIN LATERAL (
+					SELECT c.body, c.projection_id
+					FROM pm_hg_fn_edges fn
+					JOIN pm_hg_artifacts c ON c.scope=fn.scope AND c.session_id=fn.session_id AND c.artifact_id=fn.call_id
+					WHERE fn.scope=$1 AND fn.session_id=pe.session_id AND fn.return_id=pe.artifact_id
+					ORDER BY fn.call_id ASC
+					LIMIT 1
+				) ca ON pe.kind = 'tool_return'
+				ORDER BY (pe.session_id=$4 AND pe.artifact_id=$5) DESC,
+					COALESCE('M0:'||pe.source_id=$6, false) DESC,
+					pe.in_focus_doc DESC NULLS LAST,
+					pe.updated_at DESC NULLS LAST,
+					pe.session_id DESC, pe.step_idx DESC, pe.artifact_id`,
+				s.scope, emLimit, qFilter, focusSession, focusArt, opt.Focus)
+		}
 		if err != nil {
 			return res, err
-		}
-		type rawERow struct {
-			sess, aid, kind, body, pid, source, thread, srcKind, ws, threadTitle, pairedCall, pairedCallPID, digest string
-			step, duplicates, start, end                                                                            int
 		}
 		var rawRows []rawERow
 		var gateIDs []string
@@ -388,60 +565,99 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 	}
 
 	// 3. Layer M0: Immutable Raw Sources (pm_sources + sm_threads enrichment).
-	// Order head-linked conversations newest-first and omit superseded
-	// intermediate watcher snapshots unless focused or pinned by a D manifest.
+	// Precompute thread stems and pinned sources once, and defer octet_length(s.body)
+	// plus fallback artifact LATERAL until AFTER LIMIT so multi-MB TOAST blobs are
+	// only touched for the returned page.
 	if opt.IncludeM0 {
 		rows, err := s.db.Query(ctx, `
-			SELECT s.source_id, octet_length(s.body), s.withdrawn,
-				COALESCE(t.source_kind, ''), COALESCE(t.title, ''), COALESCE(t.workspace, ''), COALESCE(t.thread_id, ''),
-				COALESCE(t.metadata->>'agent_name', ''), COALESCE(t.turn_count, 0),
+			WITH thread_stems AS MATERIALIZED (
+				SELECT DISTINCT
+					CASE
+						WHEN source_id ~ '^src-(pi|codex|claude|agy|atif)-.+-[0-9a-f]{8}$'
+						THEN left(source_id, length(source_id) - 9)
+						ELSE source_id
+					END AS stem
+				FROM sm_threads
+				WHERE scope=$1 AND source_id <> ''
+			),
+			pinned_sources AS MATERIALIZED (
+				SELECT DISTINCT p.source_id
+				FROM pm_entry_manifest em
+				JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
+				WHERE em.scope=$1 AND NOT p.is_meta
+			),
+			focus_sources AS MATERIALIZED (
+				SELECT p.source_id FROM pm_projections p
+				JOIN pm_hg_artifacts a ON a.scope=p.scope AND a.projection_id=p.projection_id
+				WHERE p.scope=$1 AND $5 <> '' AND a.session_id=$5 AND a.artifact_id=$6
+				UNION
+				SELECT p.source_id FROM pm_projections p
+				JOIN pm_entry_manifest em ON em.scope=p.scope AND em.projection_id=p.projection_id
+				JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
+				WHERE em.scope=$1 AND $4 <> '' AND 'D:'||em.doc_id=$4
+			),
+			sources_with_stem AS (
+				SELECT s.source_id, s.withdrawn,
+					CASE
+						WHEN s.source_id ~ '^src-(pi|codex|claude|agy|atif)-.+-[0-9a-f]{8}$'
+						THEN left(s.source_id, length(s.source_id) - 9)
+						ELSE s.source_id
+					END AS stem
+				FROM pm_sources s
+				WHERE s.scope=$1
+			),
+			page AS MATERIALIZED (
+				SELECT s.source_id, s.withdrawn,
+					COALESCE(t.source_kind, '') AS source_kind,
+					COALESCE(t.title, '') AS title,
+					COALESCE(t.workspace, '') AS workspace,
+					COALESCE(t.thread_id, '') AS thread_id,
+					COALESCE(t.session_id, '') AS session_id,
+					COALESCE(t.metadata->>'agent_name', '') AS agent_name,
+					COALESCE(t.turn_count, 0) AS turn_count,
+					t.updated_at,
+					(t.source_id IS NOT NULL) AS has_thread,
+					(fs.source_id IS NOT NULL) AS in_focus
+				FROM sources_with_stem s
+				LEFT JOIN sm_threads t ON t.scope=$1 AND t.source_id=s.source_id
+				LEFT JOIN pinned_sources ps ON ps.source_id=s.source_id
+				LEFT JOIN focus_sources fs ON fs.source_id=s.source_id
+				LEFT JOIN thread_stems ts ON ts.stem=s.stem
+				WHERE (
+						t.source_id IS NOT NULL
+						OR ($4 <> '' AND 'M0:'||s.source_id = $4)
+						OR ps.source_id IS NOT NULL
+						OR ts.stem IS NULL
+					)
+					AND ($3='' OR (NOT s.withdrawn AND strpos(lower(concat_ws(' ',t.title,s.source_id,t.workspace,t.source_kind,t.metadata->>'agent_name')),$3)>0))
+				ORDER BY ($4 <> '' AND 'M0:'||s.source_id=$4) DESC,
+					(fs.source_id IS NOT NULL) DESC,
+					(t.source_id IS NOT NULL) DESC,
+					t.updated_at DESC NULLS LAST, s.source_id DESC
+				LIMIT $2
+			)
+			SELECT pg.source_id, octet_length(s.body), pg.withdrawn,
+				pg.source_kind, pg.title, pg.workspace, pg.thread_id,
+				pg.agent_name, pg.turn_count,
 				COALESCE(fb.projection_id, ''), COALESCE(fb.body, '')
-			FROM pm_sources s
-			LEFT JOIN sm_threads t ON t.scope=s.scope AND t.source_id=s.source_id
+			FROM page pg
+			JOIN pm_sources s ON s.scope=$1 AND s.source_id=pg.source_id
 			LEFT JOIN LATERAL (
 				SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
 				FROM pm_hg_artifacts a
 				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
-				WHERE a.scope=t.scope AND a.session_id=t.session_id
+				WHERE pg.session_id <> ''
+					AND (btrim(pg.title) = '' OR length(btrim(pg.title)) = 36 OR pg.title LIKE 'src-%')
+					AND a.scope=$1 AND a.session_id=pg.session_id
 					AND COALESCE(p.is_meta, false) = false
 					AND btrim(a.body) <> ''
 				ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
 				LIMIT 1
-			) fb ON t.session_id IS NOT NULL AND (btrim(COALESCE(t.title, '')) = '' OR length(btrim(t.title)) = 36 OR t.title LIKE 'src-%')
-			WHERE s.scope=$1
-				AND (
-					t.source_id IS NOT NULL
-					OR 'M0:'||s.source_id = $4
-					OR EXISTS (
-						SELECT 1 FROM pm_projections p
-						JOIN pm_entry_manifest em ON em.scope=p.scope AND em.projection_id=p.projection_id
-						WHERE p.scope=s.scope AND p.source_id=s.source_id AND NOT p.is_meta
-					)
-					OR NOT EXISTS (
-						SELECT 1 FROM sm_threads t2
-						WHERE t2.scope=s.scope AND t2.source_id <> s.source_id
-							AND (
-								t2.source_id LIKE s.source_id || '-%'
-								OR (
-									s.source_id ~ '^src-(pi|codex|claude|agy|atif)-.+-[0-9a-f]{8}$'
-									AND (
-										t2.source_id = left(s.source_id, length(s.source_id)-9)
-										OR t2.source_id LIKE left(s.source_id, length(s.source_id)-8) || '%'
-									)
-								)
-							)
-					)
-				)
-				AND ($3='' OR (NOT s.withdrawn AND strpos(lower(concat_ws(' ',t.title,s.source_id,t.workspace,t.source_kind,t.metadata->>'agent_name')),$3)>0))
-			ORDER BY ('M0:'||s.source_id=$4) DESC,
-			  (s.source_id IN (SELECT p.source_id FROM pm_projections p JOIN pm_hg_artifacts a
-			   ON a.scope=p.scope AND a.projection_id=p.projection_id WHERE p.scope=$1 AND a.session_id=$5 AND a.artifact_id=$6)) DESC,
-			  (s.source_id IN (SELECT p.source_id FROM pm_projections p JOIN pm_entry_manifest em
-			   ON em.scope=p.scope AND em.projection_id=p.projection_id JOIN pm_documents d ON d.scope=em.scope
-			   AND d.doc_id=em.doc_id AND d.head_revision=em.revision WHERE em.scope=$1 AND 'D:'||em.doc_id=$4)) DESC,
-			  (t.source_id IS NOT NULL) DESC,
-			  t.updated_at DESC NULLS LAST, s.source_id DESC
-			LIMIT $2`, s.scope, opt.LimitPerLayer, qFilter, opt.Focus, focusSession, focusArt)
+			) fb ON true
+			ORDER BY ($4 <> '' AND 'M0:'||pg.source_id=$4) DESC,
+				pg.in_focus DESC,
+				pg.has_thread DESC,
+				pg.updated_at DESC NULLS LAST, pg.source_id DESC`, s.scope, emLimit, qFilter, opt.Focus, focusSession, focusArt)
 		if err != nil {
 			return res, err
 		}
@@ -631,44 +847,60 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 	}
 
 	// 6. Intra-E Execution Hyperedges (pm_hg_vis -> pm_hg_out) — mechanical execution facts.
+	// Always scope by session_id so PostgreSQL uses (scope, session_id, ...) indexes
+	// instead of scanning pm_hg_vis (which can hold hundreds of millions of rows).
 	if opt.IncludeE {
 		var eRawIDs []string
+		eSessSet := map[string]struct{}{}
+		var eSessions []string
 		for _, n := range res.Nodes {
 			if n.Layer == "E" {
 				eRawIDs = append(eRawIDs, n.RawID)
-			}
-		}
-		hrows, err := s.db.Query(ctx, `
-			SELECT v.session_id,v.artifact_id, o.artifact_id
-			FROM pm_hg_vis v
-			JOIN pm_hg_out o ON o.scope=v.scope AND o.session_id=v.session_id AND o.edge_id=v.edge_id
-			WHERE v.scope=$1 AND v.artifact_id=ANY($2) AND o.artifact_id=ANY($2)`, s.scope, eRawIDs)
-		if err == nil {
-			for hrows.Next() {
-				var sess, visID, outID string
-				if hrows.Scan(&sess, &visID, &outID) == nil {
-					before := len(res.Edges)
-					addEdge(ExecutionNodeID(sess, visID), ExecutionNodeID(sess, outID), "vis_to_out", false, false, "#0c6c86")
-					if len(res.Edges) > before {
-						res.Edges[before].Origin = "execution"
+				if sess, _ := n.Properties["session_id"].(string); sess != "" {
+					if _, seen := eSessSet[sess]; !seen {
+						eSessSet[sess] = struct{}{}
+						eSessions = append(eSessions, sess)
 					}
 				}
 			}
-			hrows.Close()
 		}
-		drows, err := s.db.Query(ctx, `
-			SELECT parent_session_id, parent_call_id, parent_return_id, child_session_id, child_terminal_id
-			FROM pm_hg_delegations
-			WHERE scope=$1 AND (parent_call_id=ANY($2) OR parent_return_id=ANY($2) OR child_terminal_id=ANY($2))`, s.scope, eRawIDs)
-		if err == nil {
-			for drows.Next() {
-				var ps, pc, pr, cs, ct string
-				if drows.Scan(&ps, &pc, &pr, &cs, &ct) == nil {
-					addEdge(ExecutionNodeID(ps, pc), ExecutionNodeID(cs, ct), "delegation", false, false, "#6d4aff")
-					addEdge(ExecutionNodeID(cs, ct), ExecutionNodeID(ps, pr), "delegation", false, false, "#6d4aff")
+		if len(eRawIDs) > 0 && len(eSessions) > 0 {
+			hrows, err := s.db.Query(ctx, `
+				SELECT v.session_id, v.artifact_id, o.artifact_id
+				FROM pm_hg_out o
+				JOIN pm_hg_vis v ON v.scope=o.scope AND v.session_id=o.session_id AND v.edge_id=o.edge_id
+				WHERE o.scope=$1 AND o.session_id=ANY($3) AND o.artifact_id=ANY($2)
+					AND v.session_id=ANY($3) AND v.artifact_id=ANY($2)`, s.scope, eRawIDs, eSessions)
+			if err == nil {
+				for hrows.Next() {
+					var sess, visID, outID string
+					if hrows.Scan(&sess, &visID, &outID) == nil {
+						before := len(res.Edges)
+						addEdge(ExecutionNodeID(sess, visID), ExecutionNodeID(sess, outID), "vis_to_out", false, false, "#0c6c86")
+						if len(res.Edges) > before {
+							res.Edges[before].Origin = "execution"
+						}
+					}
 				}
+				hrows.Close()
 			}
-			drows.Close()
+			drows, err := s.db.Query(ctx, `
+				SELECT parent_session_id, parent_call_id, parent_return_id, child_session_id, child_terminal_id
+				FROM pm_hg_delegations
+				WHERE scope=$1 AND (
+					(parent_session_id=ANY($3) AND (parent_call_id=ANY($2) OR parent_return_id=ANY($2)))
+					OR (child_session_id=ANY($3) AND child_terminal_id=ANY($2))
+				)`, s.scope, eRawIDs, eSessions)
+			if err == nil {
+				for drows.Next() {
+					var ps, pc, pr, cs, ct string
+					if drows.Scan(&ps, &pc, &pr, &cs, &ct) == nil {
+						addEdge(ExecutionNodeID(ps, pc), ExecutionNodeID(cs, ct), "delegation", false, false, "#6d4aff")
+						addEdge(ExecutionNodeID(cs, ct), ExecutionNodeID(ps, pr), "delegation", false, false, "#6d4aff")
+					}
+				}
+				drows.Close()
+			}
 		}
 	}
 
@@ -834,8 +1066,8 @@ func (s *Store) SessionDirectoryGraph(ctx context.Context, query string, limit i
 	if limit <= 0 {
 		limit = 64
 	}
-	if limit > 200 {
-		limit = 200
+	if limit > 2000 {
+		limit = 2000
 	}
 	qFilter := strings.ToLower(strings.TrimSpace(query))
 	res := ThreeLayerGraph{
@@ -845,26 +1077,36 @@ func (s *Store) SessionDirectoryGraph(ctx context.Context, query string, limit i
 	}
 
 	rows, err := s.db.Query(ctx, `
-		SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
-		       t.turn_count, t.artifact_count, octet_length(s.body),
-		       COALESCE(t.metadata->>'agent_name', ''),
-		       COALESCE(fb.projection_id, ''), COALESCE(fb.body, '')
-		FROM sm_threads t
-		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
+		WITH page AS MATERIALIZED (
+			SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
+				t.turn_count, t.artifact_count, t.updated_at,
+				COALESCE(t.metadata->>'agent_name', '') AS agent_name
+			FROM sm_threads t
+			JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
+			WHERE t.scope=$1 AND NOT s.withdrawn
+				AND ($2='' OR strpos(lower(concat_ws(' ', t.title, t.workspace, t.source_kind, t.thread_id, t.metadata->>'agent_name')), $2) > 0)
+			ORDER BY t.updated_at DESC, t.thread_id DESC
+			LIMIT $3
+		)
+		SELECT pg.thread_id, pg.source_kind, pg.source_id, pg.session_id, pg.title, pg.workspace,
+			pg.turn_count, pg.artifact_count, octet_length(s.body),
+			pg.agent_name,
+			COALESCE(fb.projection_id, ''), COALESCE(fb.body, '')
+		FROM page pg
+		JOIN pm_sources s ON s.scope=$1 AND s.source_id=pg.source_id
 		LEFT JOIN LATERAL (
 			SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
 			FROM pm_hg_artifacts a
 			LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
-			WHERE a.scope=t.scope AND a.session_id=t.session_id
+			WHERE pg.session_id <> ''
+				AND (btrim(COALESCE(pg.title, '')) = '' OR length(btrim(pg.title)) = 36 OR pg.title LIKE 'src-%')
+				AND a.scope=$1 AND a.session_id=pg.session_id
 				AND COALESCE(p.is_meta, false) = false
 				AND btrim(a.body) <> ''
 			ORDER BY (a.kind = 'message') DESC, a.step_idx ASC, a.artifact_id ASC
 			LIMIT 1
-		) fb ON btrim(COALESCE(t.title, '')) = '' OR length(btrim(t.title)) = 36 OR t.title LIKE 'src-%'
-		WHERE t.scope=$1 AND NOT s.withdrawn
-			AND ($2='' OR strpos(lower(concat_ws(' ', t.title, t.workspace, t.source_kind, t.thread_id, t.metadata->>'agent_name')), $2) > 0)
-		ORDER BY t.updated_at DESC, t.thread_id DESC
-		LIMIT $3`, s.scope, qFilter, limit)
+		) fb ON true
+		ORDER BY pg.updated_at DESC, pg.thread_id DESC`, s.scope, qFilter, limit)
 	if err != nil {
 		return res, err
 	}

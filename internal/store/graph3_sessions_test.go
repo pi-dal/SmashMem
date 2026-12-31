@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -219,5 +220,51 @@ func TestGraphEdgeOriginDistinguishesExecutionAuthoredAndInferred(t *testing.T) 
 	}
 	if !seenAuthored || !seenInferred || !seenExecution {
 		t.Fatalf("missing edge origin coverage: authored=%v inferred=%v execution=%v edges=%+v", seenAuthored, seenInferred, seenExecution, g.Edges)
+	}
+}
+
+func TestDiaryGraphSupportsMoreThan200Nodes(t *testing.T) {
+	srv, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srv.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srv.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "no-200-cap-test")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	const total = 220
+	for i := 0; i < total; i++ {
+		if _, err := s.AddMemory(ctx, store.AddMemoryInput{
+			Doc:      fmt.Sprintf("doc-%03d", i),
+			Title:    fmt.Sprintf("Memory %d", i),
+			Body:     fmt.Sprintf("Body for memory %d", i),
+			UnitType: "fact",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	opt := store.GraphQueryOptions{
+		IncludeD:         true,
+		VisibleDiaryOnly: true,
+		IncludeOverlays:  []string{"__none__"},
+		LimitPerLayer:    10000,
+	}
+	g, err := s.BuildThreeLayerGraph(ctx, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Nodes) != total || g.Counts["D"] != total {
+		t.Fatalf("expected all %d Diary nodes without 200 cap, got %d (counts=%+v)", total, len(g.Nodes), g.Counts)
 	}
 }

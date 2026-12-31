@@ -1,0 +1,1117 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"sync"
+
+	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/jackc/pgx/v5"
+)
+
+const maxProjVerifyCacheEntries = 250_000
+
+// verifiedProjKey binds a cached SHA-256 byte-span proof to PostgreSQL's live
+// MVCC tuple versions (xmin + ctid) for both pm_projections and pm_sources.
+// Any UPDATE (including direct SQL body tampering / drift or withdrawal) writes
+// a new tuple version with a new xmin/ctid, guaranteeing a cache miss and live
+// SHA-256 re-verification. s.withdrawn is always checked live in SQL and never
+// relies on the cache.
+type verifiedProjKey struct {
+	scope        string
+	projectionID string
+	projXmin     string
+	sourceID     string
+	sourceXmin   string
+	sourceCtid   string
+}
+
+type projVerifyCache struct {
+	mu      sync.RWMutex
+	entries map[verifiedProjKey]string // "" = verified valid; "drift" = verified mismatched
+}
+
+func newProjVerifyCache() *projVerifyCache {
+	return &projVerifyCache{
+		entries: make(map[verifiedProjKey]string, 4096),
+	}
+}
+
+func (c *projVerifyCache) get(k verifiedProjKey) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	c.mu.RLock()
+	v, ok := c.entries[k]
+	c.mu.RUnlock()
+	return v, ok
+}
+
+func (c *projVerifyCache) set(k verifiedProjKey, reason string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if len(c.entries) >= maxProjVerifyCacheEntries {
+		c.entries = make(map[verifiedProjKey]string, 4096)
+	}
+	c.entries[k] = reason
+	c.mu.Unlock()
+}
+
+type queryRunner interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func minNonEmptyReason(cur, next string) string {
+	if next == "" {
+		return cur
+	}
+	if cur == "" || next < cur {
+		return next
+	}
+	return cur
+}
+
+// projectionReasonsBatch evaluates pm_projection_reason(s.scope, pid) for every
+// unique projection ID in projIDs without repeatedly detoasting pm_sources.body.
+// Root projections whose (p.xmin, s.xmin, s.ctid) tuple pair was already verified
+// against SHA-256 reuse the cryptographic proof after checking live s.withdrawn;
+// uncached root projections load each unique source_id once and verify SHA-256 in
+// Go; nested parent_projection_id chains delegate to live pm_projection_reason.
+func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projIDs []string) (map[string]string, error) {
+	if q == nil {
+		q = s.db
+	}
+	reasons := make(map[string]string, len(projIDs))
+	unique := make([]string, 0, len(projIDs))
+	seen := make(map[string]struct{}, len(projIDs))
+	for _, id := range projIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+		reasons[id] = "missing"
+	}
+	if len(unique) == 0 {
+		return reasons, nil
+	}
+
+	type uncachedProj struct {
+		id       string
+		sourceID string
+		start    int
+		end      int
+		digest   []byte
+		key      verifiedProjKey
+	}
+
+	var nestedIDs []string
+	var uncached []uncachedProj
+	needSources := map[string]struct{}{}
+
+	rows, err := q.Query(ctx, `
+		SELECT p.projection_id, p.source_id, COALESCE(p.parent_projection_id, ''),
+			p.byte_start, p.byte_end, p.digest, p.xmin::text,
+			(s.source_id IS NOT NULL) AS has_src,
+			COALESCE(s.withdrawn, true) AS withdrawn,
+			COALESCE(s.xmin::text, '') AS s_xmin,
+			COALESCE(s.ctid::text, '') AS s_ctid
+		FROM pm_projections p
+		LEFT JOIN pm_sources s ON s.scope=p.scope AND s.source_id=p.source_id
+		WHERE p.scope=$1 AND p.projection_id = ANY($2)`, s.scope, unique)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var pid, srcID, parentID, pXmin, sXmin, sCtid string
+		var start, end int
+		var digest []byte
+		var hasSrc, withdrawn bool
+		if err := rows.Scan(&pid, &srcID, &parentID, &start, &end, &digest, &pXmin, &hasSrc, &withdrawn, &sXmin, &sCtid); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if parentID != "" {
+			nestedIDs = append(nestedIDs, pid)
+			continue
+		}
+		if !hasSrc {
+			reasons[pid] = "missing"
+			continue
+		}
+		if withdrawn {
+			reasons[pid] = "withdrawn"
+			continue
+		}
+		key := verifiedProjKey{
+			scope:        s.scope,
+			projectionID: pid,
+			projXmin:     pXmin,
+			sourceID:     srcID,
+			sourceXmin:   sXmin,
+			sourceCtid:   sCtid,
+		}
+		if cached, ok := s.projCache.get(key); ok {
+			reasons[pid] = cached
+			continue
+		}
+		uncached = append(uncached, uncachedProj{
+			id:       pid,
+			sourceID: srcID,
+			start:    start,
+			end:      end,
+			digest:   digest,
+			key:      key,
+		})
+		needSources[srcID] = struct{}{}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Verify uncached root projections by fetching each unique source body once
+	// in bounded chunks so large source batches keep memory footprint low.
+	if len(uncached) > 0 {
+		bySource := make(map[string][]uncachedProj, len(needSources))
+		srcList := make([]string, 0, len(needSources))
+		for _, up := range uncached {
+			if _, ok := bySource[up.sourceID]; !ok {
+				srcList = append(srcList, up.sourceID)
+			}
+			bySource[up.sourceID] = append(bySource[up.sourceID], up)
+		}
+		const chunkSize = 48
+		for i := 0; i < len(srcList); i += chunkSize {
+			batch := srcList[i:min(i+chunkSize, len(srcList))]
+			srows, err := q.Query(ctx, `
+				SELECT source_id, withdrawn, body
+				FROM pm_sources
+				WHERE scope=$1 AND source_id = ANY($2)`, s.scope, batch)
+			if err != nil {
+				return nil, err
+			}
+			for srows.Next() {
+				var sid string
+				var withdrawn bool
+				var body []byte
+				if err := srows.Scan(&sid, &withdrawn, &body); err != nil {
+					srows.Close()
+					return nil, err
+				}
+				for _, up := range bySource[sid] {
+					if withdrawn {
+						reasons[up.id] = "withdrawn"
+						continue
+					}
+					reason := "drift"
+					if up.start >= 0 && up.end >= up.start && up.end <= len(body) {
+						sum := sha256.Sum256(body[up.start:up.end])
+						if bytes.Equal(sum[:], up.digest) {
+							reason = ""
+						}
+					}
+					reasons[up.id] = reason
+					s.projCache.set(up.key, reason)
+				}
+			}
+			srows.Close()
+			if err := srows.Err(); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Delegate nested projection chains to live SQL pm_projection_reason so
+	// parent chain integrity and depth limit semantics stay identical to kernel.
+	if len(nestedIDs) > 0 {
+		nrows, err := q.Query(ctx, `
+			SELECT pid, COALESCE(pm_projection_reason($1, pid), '')
+			FROM unnest($2::text[]) AS pid`, s.scope, nestedIDs)
+		if err != nil {
+			return nil, err
+		}
+		for nrows.Next() {
+			var pid, r string
+			if err := nrows.Scan(&pid, &r); err != nil {
+				nrows.Close()
+				return nil, err
+			}
+			reasons[pid] = r
+		}
+		nrows.Close()
+		if err := nrows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	return reasons, nil
+}
+
+// entryReasonsBatch evaluates pm_entry_reason(s.scope, doc, rev, eid) in batch
+// for any slice of anchors, matching PostgreSQL's pm_entry_reason and
+// pm_revision_reason semantics identically while avoiding repeated TOAST detoasts.
+func (s *Store) entryReasonsBatch(ctx context.Context, q queryRunner, anchors []pgstore.Anchor) (map[pgstore.Anchor]string, error) {
+	if q == nil {
+		q = s.db
+	}
+	out := make(map[pgstore.Anchor]string, len(anchors))
+	if len(anchors) == 0 {
+		return out, nil
+	}
+
+	type docRev struct {
+		doc string
+		rev int
+	}
+
+	unique := make([]pgstore.Anchor, 0, len(anchors))
+	docSet := make(map[string]struct{}, len(anchors))
+	revSet := make(map[docRev]struct{}, len(anchors))
+	for _, a := range anchors {
+		if _, seen := out[a]; seen {
+			continue
+		}
+		out[a] = "missing"
+		unique = append(unique, a)
+		docSet[a.Doc] = struct{}{}
+		revSet[docRev{a.Doc, a.Revision}] = struct{}{}
+	}
+
+	docs := make([]string, 0, len(docSet))
+	for d := range docSet {
+		docs = append(docs, d)
+	}
+
+	// 1. Check which requested anchors actually exist in pm_entries.
+	entryExists := make(map[pgstore.Anchor]bool, len(unique))
+	erows, err := q.Query(ctx, `
+		SELECT doc_id, revision, eid
+		FROM pm_entries
+		WHERE scope=$1 AND doc_id = ANY($2)`, s.scope, docs)
+	if err != nil {
+		return nil, err
+	}
+	for erows.Next() {
+		var a pgstore.Anchor
+		if err := erows.Scan(&a.Doc, &a.Revision, &a.EID); err != nil {
+			erows.Close()
+			return nil, err
+		}
+		if _, wanted := out[a]; wanted {
+			entryExists[a] = true
+		}
+	}
+	erows.Close()
+	if err := erows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 2. Load pm_entry_manifest for all relevant docs/revisions.
+	revHasEntryManifest := make(map[docRev]bool, len(revSet))
+	entryProjs := make(map[pgstore.Anchor][]string, len(unique))
+	var allProjIDs []string
+
+	mrows, err := q.Query(ctx, `
+		SELECT doc_id, revision, eid, projection_id
+		FROM pm_entry_manifest
+		WHERE scope=$1 AND doc_id = ANY($2)`, s.scope, docs)
+	if err != nil {
+		return nil, err
+	}
+	for mrows.Next() {
+		var a pgstore.Anchor
+		var pid string
+		if err := mrows.Scan(&a.Doc, &a.Revision, &a.EID, &pid); err != nil {
+			mrows.Close()
+			return nil, err
+		}
+		dr := docRev{a.Doc, a.Revision}
+		if _, wantedRev := revSet[dr]; !wantedRev {
+			continue
+		}
+		revHasEntryManifest[dr] = true
+		if entryExists[a] {
+			entryProjs[a] = append(entryProjs[a], pid)
+			allProjIDs = append(allProjIDs, pid)
+		}
+	}
+	mrows.Close()
+	if err := mrows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 3. For revisions with no pm_entry_manifest rows, check pm_revisions + pm_manifest
+	// (matching pm_revision_reason).
+	var fallbackDocs []string
+	fallbackDocSet := map[string]struct{}{}
+	for _, a := range unique {
+		if !entryExists[a] {
+			continue
+		}
+		dr := docRev{a.Doc, a.Revision}
+		if !revHasEntryManifest[dr] {
+			if _, ok := fallbackDocSet[a.Doc]; !ok {
+				fallbackDocSet[a.Doc] = struct{}{}
+				fallbackDocs = append(fallbackDocs, a.Doc)
+			}
+		}
+	}
+	revExists := map[docRev]bool{}
+	revProjs := map[docRev][]string{}
+	if len(fallbackDocs) > 0 {
+		rrows, err := q.Query(ctx, `
+			SELECT doc_id, revision FROM pm_revisions
+			WHERE scope=$1 AND doc_id = ANY($2)`, s.scope, fallbackDocs)
+		if err != nil {
+			return nil, err
+		}
+		for rrows.Next() {
+			var dr docRev
+			if err := rrows.Scan(&dr.doc, &dr.rev); err != nil {
+				rrows.Close()
+				return nil, err
+			}
+			revExists[dr] = true
+		}
+		rrows.Close()
+		if err := rrows.Err(); err != nil {
+			return nil, err
+		}
+
+		pmrows, err := q.Query(ctx, `
+			SELECT doc_id, revision, projection_id FROM pm_manifest
+			WHERE scope=$1 AND doc_id = ANY($2)`, s.scope, fallbackDocs)
+		if err != nil {
+			return nil, err
+		}
+		for pmrows.Next() {
+			var dr docRev
+			var pid string
+			if err := pmrows.Scan(&dr.doc, &dr.rev, &pid); err != nil {
+				pmrows.Close()
+				return nil, err
+			}
+			if _, wantedRev := revSet[dr]; wantedRev {
+				revProjs[dr] = append(revProjs[dr], pid)
+				allProjIDs = append(allProjIDs, pid)
+			}
+		}
+		pmrows.Close()
+		if err := pmrows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	// 4. Verify all referenced projections in one batch.
+	projReasons, err := s.projectionReasonsBatch(ctx, q, allProjIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	// 5. Compute exact per-entry reason matching pm_entry_reason / pm_revision_reason.
+	for _, a := range unique {
+		if !entryExists[a] {
+			out[a] = "missing"
+			continue
+		}
+		dr := docRev{a.Doc, a.Revision}
+		var pids []string
+		if revHasEntryManifest[dr] {
+			pids = entryProjs[a]
+			if len(pids) == 0 {
+				out[a] = "missing"
+				continue
+			}
+		} else {
+			if !revExists[dr] {
+				out[a] = "missing"
+				continue
+			}
+			pids = revProjs[dr]
+			if len(pids) == 0 {
+				out[a] = "missing"
+				continue
+			}
+		}
+		r := ""
+		for _, pid := range pids {
+			r = minNonEmptyReason(r, projReasons[pid])
+		}
+		out[a] = r
+	}
+	return out, nil
+}
+
+// countClosureVisibleFast computes the exact same count as
+// s.pg.CountClosureAware(ctx, s.scope, "") inside a single REPEATABLE READ
+// snapshot, replacing O(N) sequential per-entry SQL traversals with 2 batch
+// queries + MVCC-cached projection verification + in-memory closure staging.
+func (s *Store) countClosureVisibleFast(ctx context.Context) (int, error) {
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	type docEID struct {
+		doc string
+		eid string
+	}
+	type entryInfo struct {
+		status  string
+		bodyLen int
+	}
+
+	headRev := make(map[string]int, 1024)
+	drows, err := tx.Query(ctx, `SELECT doc_id, head_revision FROM pm_documents WHERE scope=$1`, s.scope)
+	if err != nil {
+		return 0, err
+	}
+	for drows.Next() {
+		var doc string
+		var rev int
+		if err := drows.Scan(&doc, &rev); err != nil {
+			drows.Close()
+			return 0, err
+		}
+		headRev[doc] = rev
+	}
+	drows.Close()
+	if err := drows.Err(); err != nil {
+		return 0, err
+	}
+	if len(headRev) == 0 {
+		return 0, nil
+	}
+
+	entries := make(map[pgstore.Anchor]entryInfo, len(headRev)*2)
+	headStatus := make(map[docEID]string, len(headRev))
+	activeHeads := make([]pgstore.Anchor, 0, len(headRev))
+
+	erows, err := tx.Query(ctx, `
+		SELECT doc_id, revision, eid, status, octet_length(body)
+		FROM pm_entries
+		WHERE scope=$1`, s.scope)
+	if err != nil {
+		return 0, err
+	}
+	for erows.Next() {
+		var a pgstore.Anchor
+		var info entryInfo
+		if err := erows.Scan(&a.Doc, &a.Revision, &a.EID, &info.status, &info.bodyLen); err != nil {
+			erows.Close()
+			return 0, err
+		}
+		entries[a] = info
+		if hr, ok := headRev[a.Doc]; ok && hr == a.Revision {
+			headStatus[docEID{a.Doc, a.EID}] = info.status
+			if info.status == "active" {
+				activeHeads = append(activeHeads, a)
+			}
+		}
+	}
+	erows.Close()
+	if err := erows.Err(); err != nil {
+		return 0, err
+	}
+	if len(activeHeads) == 0 {
+		return 0, nil
+	}
+
+	// Build exact adjacency lists matching pgstore/closure.go stage() lines 5 & 6.
+	type edge struct {
+		kind string
+		src  pgstore.Anchor
+		dst  pgstore.Anchor
+	}
+	localEdges := make(map[pgstore.Anchor][]edge, 1024)
+	incomingHeadEdges := make(map[docEID][]edge, 1024)
+
+	lrows, err := tx.Query(ctx, `
+		SELECT doc_id, revision, src_eid, kind, dst_doc, dst_revision, dst_eid
+		FROM pm_links
+		WHERE scope=$1 AND kind IN ('requires', 'corrects', 'supplements', 'supersedes')`, s.scope)
+	if err != nil {
+		return 0, err
+	}
+	for lrows.Next() {
+		var doc, srcEID, kind, dstDoc, dstEID string
+		var rev, dstRev int
+		if err := lrows.Scan(&doc, &rev, &srcEID, &kind, &dstDoc, &dstRev, &dstEID); err != nil {
+			lrows.Close()
+			return 0, err
+		}
+		src := pgstore.Anchor{Doc: doc, Revision: rev, EID: srcEID}
+		dst := pgstore.Anchor{Doc: dstDoc, Revision: dstRev, EID: dstEID}
+		e := edge{kind: kind, src: src, dst: dst}
+		// Line 5a: outgoing requires/corrects/supplements/supersedes in u's revision.
+		localEdges[src] = append(localEdges[src], e)
+		// Line 5b: local incoming corrects/supplements/supersedes within the same doc@rev.
+		if kind != "requires" && dst.Doc == doc && dst.Revision == rev {
+			localEdges[dst] = append(localEdges[dst], e)
+		}
+		// Line 6: incoming corrects/supplements/supersedes from current head revision of any doc.
+		if kind != "requires" && headRev[doc] == rev {
+			incomingHeadEdges[docEID{dstDoc, dstEID}] = append(incomingHeadEdges[docEID{dstDoc, dstEID}], e)
+		}
+	}
+	lrows.Close()
+	if err := lrows.Err(); err != nil {
+		return 0, err
+	}
+
+	// Collect all entries reachable from activeHeads and verify their manifests in one batch.
+	allReferenced := make([]pgstore.Anchor, 0, len(activeHeads))
+	refSeen := make(map[pgstore.Anchor]struct{}, len(activeHeads))
+	addRef := func(a pgstore.Anchor) {
+		if _, ok := refSeen[a]; ok {
+			return
+		}
+		refSeen[a] = struct{}{}
+		allReferenced = append(allReferenced, a)
+	}
+	for _, a := range activeHeads {
+		addRef(a)
+	}
+	for _, list := range localEdges {
+		for _, e := range list {
+			addRef(e.src)
+			addRef(e.dst)
+		}
+	}
+	for _, list := range incomingHeadEdges {
+		for _, e := range list {
+			addRef(e.src)
+			addRef(e.dst)
+		}
+	}
+
+	entryReasons, err := s.entryReasonsBatch(ctx, tx, allReferenced)
+	if err != nil {
+		return 0, err
+	}
+
+	b := pgstore.DefaultBudgets()
+	countable := 0
+	var boundaryVerify []pgstore.Anchor
+
+	for _, seed := range activeHeads {
+		// Fast path: isolated entry with no mandatory edges.
+		if len(localEdges[seed]) == 0 && len(incomingHeadEdges[docEID{seed.Doc, seed.EID}]) == 0 {
+			info, ok := entries[seed]
+			if !ok || info.status != "active" || entryReasons[seed] != "" {
+				continue
+			}
+			if info.bodyLen > b.DocumentBytes {
+				continue
+			}
+			if info.bodyLen > b.EncodedBytes/2 {
+				boundaryVerify = append(boundaryVerify, seed)
+				continue
+			}
+			countable++
+			continue
+		}
+
+		// Exact BFS matching pgstore/closure.go stage() + closureCountable().
+		queued := make(map[pgstore.Anchor]bool, 8)
+		queue := make([]pgstore.Anchor, 0, 8)
+		edgeSet := make(map[edge]struct{}, 8)
+		docBytes := 0
+		ok := true
+
+		enqueue := func(a pgstore.Anchor) bool {
+			if queued[a] {
+				return true
+			}
+			if len(queued) >= b.Nodes {
+				return false
+			}
+			queued[a] = true
+			queue = append(queue, a)
+			return true
+		}
+
+		if !enqueue(seed) {
+			continue
+		}
+		for qi := 0; qi < len(queue) && ok; qi++ {
+			u := queue[qi]
+			info, exists := entries[u]
+			if !exists {
+				ok = false
+				break
+			}
+			if st, hasHead := headStatus[docEID{u.Doc, u.EID}]; !hasHead || st != "active" {
+				ok = false
+				break
+			}
+			if entryReasons[u] != "" {
+				ok = false
+				break
+			}
+			docBytes += info.bodyLen
+			if docBytes > b.DocumentBytes {
+				ok = false
+				break
+			}
+			for _, e := range localEdges[u] {
+				if _, dup := edgeSet[e]; !dup {
+					if len(edgeSet) >= b.Edges {
+						ok = false
+						break
+					}
+					edgeSet[e] = struct{}{}
+				}
+				if !enqueue(e.src) || !enqueue(e.dst) {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				break
+			}
+			for _, e := range incomingHeadEdges[docEID{u.Doc, u.EID}] {
+				if _, dup := edgeSet[e]; !dup {
+					if len(edgeSet) >= b.Edges {
+						ok = false
+						break
+					}
+					edgeSet[e] = struct{}{}
+				}
+				if !enqueue(e.src) || !enqueue(e.dst) {
+					ok = false
+					break
+				}
+			}
+		}
+		if !ok {
+			continue
+		}
+		// Conservative JSON encoded-size check: only delegate to kernel Closure()
+		// in the rare case where total body+structure bytes approach EncodedBytes.
+		estEncoded := docBytes + len(queued)*160 + len(edgeSet)*160
+		if estEncoded > b.EncodedBytes/2 {
+			boundaryVerify = append(boundaryVerify, seed)
+			continue
+		}
+		countable++
+	}
+
+	if err := tx.Rollback(ctx); err != nil && err != pgx.ErrTxClosed {
+		return 0, fmt.Errorf("rollback count snapshot: %w", err)
+	}
+
+	for _, seed := range boundaryVerify {
+		if _, err := s.pg.ReadClosure(ctx, s.scope, []pgstore.Anchor{seed}, b); err == nil {
+			countable++
+		}
+	}
+	return countable, nil
+}
+
+// admittedProjectionsFast evaluates pgstore.Gate(GateEntryAware) in batch for
+// any slice of projection IDs inside one REPEATABLE READ snapshot. It enforces
+// both Visible_T (live withdrawn + MVCC-cached SHA-256) and W^up_T (every active
+// head entry citing any backing projection or source key must have a healthy
+// mandatory closure under DefaultGateLimits().Closure), matching GateEntryAware
+// semantics while avoiding repeated PL/pgSQL TOAST detoasting.
+func (s *Store) admittedProjectionsFast(ctx context.Context, unique []string) (map[string]bool, error) {
+	ok := make(map[string]bool, len(unique))
+	if len(unique) == 0 {
+		return ok, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// 1. Verify Visible_T for all unique candidate projections in one batch.
+	reasons, err := s.projectionReasonsBatch(ctx, tx, unique)
+	if err != nil {
+		return nil, err
+	}
+	validIDs := make([]string, 0, len(unique))
+	for _, id := range unique {
+		if reasons[id] == "" {
+			validIDs = append(validIDs, id)
+		}
+	}
+	if len(validIDs) == 0 {
+		return ok, nil
+	}
+
+	// 2. Collect backing keys (projection_id + source_id across ancestor chain)
+	// for every valid candidate projection in a single recursive query.
+	krows, err := tx.Query(ctx, `
+		WITH RECURSIVE chain(root_id, projection_id, source_id, parent, depth) AS (
+			SELECT projection_id, projection_id, source_id, parent_projection_id, 0
+			FROM pm_projections
+			WHERE scope=$1 AND projection_id = ANY($2)
+			UNION ALL
+			SELECT c.root_id, p.projection_id, p.source_id, p.parent_projection_id, c.depth + 1
+			FROM pm_projections p
+			JOIN chain c ON p.scope=$1 AND p.projection_id = c.parent
+			WHERE c.depth < 16
+		)
+		SELECT root_id, projection_id, source_id FROM chain`, s.scope, validIDs)
+	if err != nil {
+		return nil, err
+	}
+	projKeys := make(map[string][]string, len(validIDs))
+	allKeysSet := map[string]struct{}{}
+	for krows.Next() {
+		var rootID, pid, sid string
+		if err := krows.Scan(&rootID, &pid, &sid); err != nil {
+			krows.Close()
+			return nil, err
+		}
+		projKeys[rootID] = append(projKeys[rootID], pid, sid)
+		allKeysSet[pid] = struct{}{}
+		allKeysSet[sid] = struct{}{}
+	}
+	krows.Close()
+	if err := krows.Err(); err != nil {
+		return nil, err
+	}
+	allKeys := make([]string, 0, len(allKeysSet))
+	for k := range allKeysSet {
+		allKeys = append(allKeys, k)
+	}
+
+	// 3. Find all active head entries whose manifest cites any backing key
+	// (matching entryCitingEntries in pgstore/optimizations.go). Drive from the
+	// small active-head manifest (~10K rows) rather than scanning pm_projections (~1.5M rows).
+	keyToEntries := map[string][]pgstore.Anchor{}
+	citedSet := map[pgstore.Anchor]struct{}{}
+	if len(allKeys) > 0 {
+		crows, err := tx.Query(ctx, `
+			WITH entry_cites AS (
+				SELECT e.doc_id, e.revision, e.eid, p.projection_id, p.source_id
+				FROM pm_documents d
+				JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision AND e.status='active'
+				JOIN pm_entry_manifest em ON em.scope=e.scope AND em.doc_id=e.doc_id AND em.revision=e.revision AND em.eid=e.eid
+				JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
+				WHERE d.scope=$1 AND (p.projection_id = ANY($2) OR p.source_id = ANY($2))
+			),
+			rev_cites AS (
+				SELECT e.doc_id, e.revision, e.eid, p.projection_id, p.source_id
+				FROM pm_documents d
+				JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision AND e.status='active'
+				JOIN pm_manifest dm ON dm.scope=e.scope AND dm.doc_id=e.doc_id AND dm.revision=e.revision
+				JOIN pm_projections p ON p.scope=dm.scope AND p.projection_id=dm.projection_id
+				WHERE d.scope=$1
+					AND NOT EXISTS (
+						SELECT 1 FROM pm_entry_manifest x
+						WHERE x.scope=e.scope AND x.doc_id=e.doc_id AND x.revision=e.revision
+					)
+					AND (p.projection_id = ANY($2) OR p.source_id = ANY($2))
+			)
+			SELECT DISTINCT doc_id, revision, eid, projection_id, source_id FROM (
+				SELECT * FROM entry_cites
+				UNION ALL
+				SELECT * FROM rev_cites
+			) u`, s.scope, allKeys)
+		if err != nil {
+			return nil, err
+		}
+		for crows.Next() {
+			var a pgstore.Anchor
+			var pid, sid string
+			if err := crows.Scan(&a.Doc, &a.Revision, &a.EID, &pid, &sid); err != nil {
+				crows.Close()
+				return nil, err
+			}
+			citedSet[a] = struct{}{}
+			if _, ok := allKeysSet[pid]; ok {
+				keyToEntries[pid] = append(keyToEntries[pid], a)
+			}
+			if _, ok := allKeysSet[sid]; ok {
+				keyToEntries[sid] = append(keyToEntries[sid], a)
+			}
+		}
+		crows.Close()
+		if err := crows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Fast path: no citing entries at all -> every Visible_T candidate is admitted.
+	if len(citedSet) == 0 {
+		for _, id := range validIDs {
+			ok[id] = true
+		}
+		return ok, nil
+	}
+
+	// 4. Evaluate closure health for every unique cited entry inside the same snapshot
+	// using the exact same stage() + budgets + entryReasonsBatch rules as GateEntryAware.
+	type docEID struct {
+		doc string
+		eid string
+	}
+	type entryInfo struct {
+		status  string
+		bodyLen int
+	}
+	type edge struct {
+		kind string
+		src  pgstore.Anchor
+		dst  pgstore.Anchor
+	}
+
+	headRev := make(map[string]int, 1024)
+	drows, err := tx.Query(ctx, `SELECT doc_id, head_revision FROM pm_documents WHERE scope=$1`, s.scope)
+	if err != nil {
+		return nil, err
+	}
+	for drows.Next() {
+		var doc string
+		var rev int
+		if err := drows.Scan(&doc, &rev); err != nil {
+			drows.Close()
+			return nil, err
+		}
+		headRev[doc] = rev
+	}
+	drows.Close()
+	if err := drows.Err(); err != nil {
+		return nil, err
+	}
+
+	entries := make(map[pgstore.Anchor]entryInfo, len(headRev)*2)
+	headStatus := make(map[docEID]string, len(headRev))
+	erows, err := tx.Query(ctx, `SELECT doc_id, revision, eid, status, octet_length(body) FROM pm_entries WHERE scope=$1`, s.scope)
+	if err != nil {
+		return nil, err
+	}
+	for erows.Next() {
+		var a pgstore.Anchor
+		var info entryInfo
+		if err := erows.Scan(&a.Doc, &a.Revision, &a.EID, &info.status, &info.bodyLen); err != nil {
+			erows.Close()
+			return nil, err
+		}
+		entries[a] = info
+		if hr, exists := headRev[a.Doc]; exists && hr == a.Revision {
+			headStatus[docEID{a.Doc, a.EID}] = info.status
+		}
+	}
+	erows.Close()
+	if err := erows.Err(); err != nil {
+		return nil, err
+	}
+
+	localEdges := make(map[pgstore.Anchor][]edge, 1024)
+	incomingHeadEdges := make(map[docEID][]edge, 1024)
+	lrows, err := tx.Query(ctx, `
+		SELECT doc_id, revision, src_eid, kind, dst_doc, dst_revision, dst_eid
+		FROM pm_links
+		WHERE scope=$1 AND kind IN ('requires', 'corrects', 'supplements', 'supersedes')`, s.scope)
+	if err != nil {
+		return nil, err
+	}
+	for lrows.Next() {
+		var doc, srcEID, kind, dstDoc, dstEID string
+		var rev, dstRev int
+		if err := lrows.Scan(&doc, &rev, &srcEID, &kind, &dstDoc, &dstRev, &dstEID); err != nil {
+			lrows.Close()
+			return nil, err
+		}
+		src := pgstore.Anchor{Doc: doc, Revision: rev, EID: srcEID}
+		dst := pgstore.Anchor{Doc: dstDoc, Revision: dstRev, EID: dstEID}
+		e := edge{kind: kind, src: src, dst: dst}
+		localEdges[src] = append(localEdges[src], e)
+		if kind != "requires" && dst.Doc == doc && dst.Revision == rev {
+			localEdges[dst] = append(localEdges[dst], e)
+		}
+		if kind != "requires" && headRev[doc] == rev {
+			incomingHeadEdges[docEID{dstDoc, dstEID}] = append(incomingHeadEdges[docEID{dstDoc, dstEID}], e)
+		}
+	}
+	lrows.Close()
+	if err := lrows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Stage each cited entry first to collect ONLY the anchors actually touched
+	// by cited entries' closures, then prove them in one batch.
+	b := pgstore.DefaultGateLimits().Closure
+	stagedNodes := make(map[pgstore.Anchor][]pgstore.Anchor, len(citedSet))
+	stagedOK := make(map[pgstore.Anchor]bool, len(citedSet))
+	needBoundary := map[pgstore.Anchor]bool{}
+	proofNeedSet := map[pgstore.Anchor]struct{}{}
+
+	for seed := range citedSet {
+		queued := make(map[pgstore.Anchor]bool, 8)
+		queue := make([]pgstore.Anchor, 0, 8)
+		edgeSet := make(map[edge]struct{}, 8)
+		docBytes := 0
+		healthy := true
+		enqueue := func(a pgstore.Anchor) bool {
+			if queued[a] {
+				return true
+			}
+			if len(queued) >= b.Nodes {
+				return false
+			}
+			queued[a] = true
+			queue = append(queue, a)
+			return true
+		}
+		if !enqueue(seed) {
+			stagedOK[seed] = false
+			continue
+		}
+		for qi := 0; qi < len(queue) && healthy; qi++ {
+			u := queue[qi]
+			info, exists := entries[u]
+			if !exists {
+				healthy = false
+				break
+			}
+			if st, hasHead := headStatus[docEID{u.Doc, u.EID}]; !hasHead || st != "active" {
+				healthy = false
+				break
+			}
+			docBytes += info.bodyLen
+			if docBytes > b.DocumentBytes {
+				healthy = false
+				break
+			}
+			for _, e := range localEdges[u] {
+				if _, dup := edgeSet[e]; !dup {
+					if len(edgeSet) >= b.Edges {
+						healthy = false
+						break
+					}
+					edgeSet[e] = struct{}{}
+				}
+				if !enqueue(e.src) || !enqueue(e.dst) {
+					healthy = false
+					break
+				}
+			}
+			if !healthy {
+				break
+			}
+			for _, e := range incomingHeadEdges[docEID{u.Doc, u.EID}] {
+				if _, dup := edgeSet[e]; !dup {
+					if len(edgeSet) >= b.Edges {
+						healthy = false
+						break
+					}
+					edgeSet[e] = struct{}{}
+				}
+				if !enqueue(e.src) || !enqueue(e.dst) {
+					healthy = false
+					break
+				}
+			}
+		}
+		stagedOK[seed] = healthy
+		if healthy {
+			stagedNodes[seed] = queue
+			for _, a := range queue {
+				proofNeedSet[a] = struct{}{}
+			}
+			if docBytes+len(queue)*160+len(edgeSet)*160 > b.EncodedBytes/2 {
+				needBoundary[seed] = true
+			}
+		}
+	}
+
+	proofList := make([]pgstore.Anchor, 0, len(proofNeedSet))
+	for a := range proofNeedSet {
+		proofList = append(proofList, a)
+	}
+	entryReasons, err := s.entryReasonsBatch(ctx, tx, proofList)
+	if err != nil {
+		return nil, err
+	}
+
+	entryHealthy := make(map[pgstore.Anchor]bool, len(citedSet))
+	for seed := range citedSet {
+		if !stagedOK[seed] {
+			entryHealthy[seed] = false
+			continue
+		}
+		allValid := true
+		for _, a := range stagedNodes[seed] {
+			if entryReasons[a] != "" {
+				allValid = false
+				break
+			}
+		}
+		entryHealthy[seed] = allValid
+	}
+	if err := tx.Rollback(ctx); err != nil && err != pgx.ErrTxClosed {
+		return nil, fmt.Errorf("rollback gate snapshot: %w", err)
+	}
+	for seed := range needBoundary {
+		if entryHealthy[seed] {
+			if _, err := s.pg.ReadEntryClosure(ctx, s.scope, []pgstore.Anchor{seed}, b); err != nil {
+				entryHealthy[seed] = false
+			}
+		}
+	}
+
+	// 5. Admit each valid projection iff EVERY entry citing any of its backing keys is healthy.
+	for _, id := range validIDs {
+		admitted := true
+		for _, k := range projKeys[id] {
+			for _, e := range keyToEntries[k] {
+				if !entryHealthy[e] {
+					admitted = false
+					break
+				}
+			}
+			if !admitted {
+				break
+			}
+		}
+		ok[id] = admitted
+	}
+	return ok, nil
+}
+
+// WarmVisibilityCache asynchronously populates the MVCC-bound SHA-256 cache for
+// active head memories so the first /status, Memories, and Diary Graph requests
+// after daemon boot avoid cold TOAST decompression latency.
+func (s *Store) WarmVisibilityCache(ctx context.Context) {
+	rows, err := s.db.Query(ctx, `
+		SELECT d.doc_id, d.head_revision, e.eid
+		FROM pm_documents d
+		JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+		WHERE d.scope=$1 AND e.status='active'`, s.scope)
+	if err != nil {
+		return
+	}
+	var anchors []pgstore.Anchor
+	for rows.Next() {
+		var a pgstore.Anchor
+		if rows.Scan(&a.Doc, &a.Revision, &a.EID) == nil {
+			anchors = append(anchors, a)
+		}
+	}
+	rows.Close()
+	if len(anchors) > 0 {
+		_, _ = s.entryReasonsBatch(ctx, s.db, anchors)
+	}
+}

@@ -52,6 +52,7 @@ func Start(parentCtx context.Context, cfg config.Config, watch bool) (*Instance,
 		cancel()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	go s.WarmVisibilityCache(ctx)
 
 	imp := importers.NewManager(s, cfg.Sources)
 	if watch {

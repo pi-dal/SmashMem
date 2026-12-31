@@ -736,24 +736,37 @@ func (a *application) refreshAll() {
 	a.busy = true
 	a.errMsg = ""
 	go func() {
-		var st statusPayload
-		if err := a.getJSON("/status", &st); err != nil {
+		var (
+			wg    sync.WaitGroup
+			st    statusPayload
+			stErr error
+			jb    struct {
+				Jobs []store.Job `json:"jobs"`
+			}
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			stErr = a.getJSON("/status", &st)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = a.getJSON("/api/v1/jobs?limit=8", &jb)
+		}()
+		wg.Wait()
+		if stErr != nil {
 			a.post(func() {
 				a.busy = false
 				a.online = false
 				a.errMsg = "smashmemd offline at " + a.apiURL
 				if a.booting {
 					a.booting = false
-					a.bootError = err.Error()
+					a.bootError = stErr.Error()
 					a.syncBootPage()
 				}
 			})
 			return
 		}
-		var jb struct {
-			Jobs []store.Job `json:"jobs"`
-		}
-		_ = a.getJSON("/api/v1/jobs?limit=8", &jb)
 		a.post(func() {
 			a.online = true
 			a.status = st
@@ -853,25 +866,51 @@ func (a *application) loadPageData(p string, request uint64) {
 			}
 		})
 	case pageHome, pageContext:
-		var wm store.WorkingMemory
-		err := a.getJSON("/api/v1/working-memory", &wm)
-		var pr struct {
-			Proposals []store.Proposal `json:"proposals"`
-		}
-		if err == nil {
-			err = a.getJSON("/api/v1/proposals?status=pending", &pr)
-		}
-		var memories struct{ Memories []store.Memory }
-		var threads struct{ Threads []store.Thread }
-		if p == pageHome && err == nil {
-			err = a.getJSON("/api/v1/memories?limit=16", &memories)
-			if err == nil {
-				err = a.getJSON("/api/v1/threads?limit=16", &threads)
+		var (
+			wg       sync.WaitGroup
+			mu       sync.Mutex
+			firstErr error
+			wm       store.WorkingMemory
+			pr       struct {
+				Proposals []store.Proposal `json:"proposals"`
 			}
+			memories struct{ Memories []store.Memory }
+			threads  struct{ Threads []store.Thread }
+		)
+		recordErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			mu.Unlock()
 		}
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			recordErr(a.getJSON("/api/v1/working-memory", &wm))
+		}()
+		go func() {
+			defer wg.Done()
+			recordErr(a.getJSON("/api/v1/proposals?status=pending", &pr))
+		}()
+		if p == pageHome {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				recordErr(a.getJSON("/api/v1/memories?limit=16", &memories))
+			}()
+			go func() {
+				defer wg.Done()
+				recordErr(a.getJSON("/api/v1/threads?limit=16", &threads))
+			}()
+		}
+		wg.Wait()
 		post(func() {
-			if err != nil {
-				a.errMsg = err.Error()
+			if firstErr != nil {
+				a.errMsg = firstErr.Error()
 				if p == pageHome && a.booting {
 					a.finishBoot()
 				}
@@ -891,60 +930,100 @@ func (a *application) loadPageData(p string, request uint64) {
 			}
 		})
 	case pageAPI:
-		var eps struct {
-			Endpoints []api.EndpointDoc `json:"endpoints"`
-		}
-		_ = a.getJSON("/api/v1/endpoints", &eps)
-		var aud struct {
-			Requests []store.APIAuditEntry `json:"requests"`
-		}
-		_ = a.getJSON("/api/v1/audit/requests?limit=40", &aud)
+		var (
+			wg  sync.WaitGroup
+			eps struct {
+				Endpoints []api.EndpointDoc `json:"endpoints"`
+			}
+			aud struct {
+				Requests []store.APIAuditEntry `json:"requests"`
+			}
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = a.getJSON("/api/v1/endpoints", &eps)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = a.getJSON("/api/v1/audit/requests?limit=40", &aud)
+		}()
+		wg.Wait()
 		post(func() {
 			a.endpoints = eps.Endpoints
 			a.auditLogs = aud.Requests
 		})
 	case pageSettings:
-		var cfg config.Config
-		if err := a.getJSON("/api/v1/config", &cfg); err == nil {
-			post(func() {
-				a.cfgView = cfg
-				a.llmEnabled = cfg.LLM.Enabled
-				a.llmProvider = cfg.LLM.Provider
-				a.llmBaseInput = cfg.LLM.BaseURL
-				a.llmModelInput = cfg.LLM.Model
-				a.llmKeyInput = cfg.LLM.APIKey
-				a.syncTokenIn = cfg.Sync.RemoteToken
-			})
-		}
-		var mp llm.MagpieStatus
-		if err := a.getJSON("/api/v1/llm/magpie", &mp); err == nil {
-			post(func() { a.magpieStatus = mp })
-		}
-		var sy syncer.Status
-		if err := a.getJSON("/api/v1/sync/status", &sy); err == nil {
-			post(func() {
-				a.syncStatus = sy
-				a.syncEnabled = sy.Enabled
-				a.syncMode = sy.Mode
-				if a.syncMode == "" {
-					a.syncMode = "folder"
-				}
-				a.syncFolderIn = sy.FolderPath
-				a.syncRemoteIn = sy.RemoteURL
-			})
-		}
-		var g store.ThreeLayerGraph
-		err := a.getJSON("/api/v1/graph/overlays", &g)
-		if err == nil {
-			err = a.getJSON("/api/v1/graph/edge-types", &g)
-		}
-		post(func() {
-			if err != nil {
-				a.errMsg = err.Error()
-				return
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			var cfg config.Config
+			if err := a.getJSON("/api/v1/config", &cfg); err == nil {
+				post(func() {
+					a.cfgView = cfg
+					a.llmEnabled = cfg.LLM.Enabled
+					a.llmProvider = cfg.LLM.Provider
+					a.llmBaseInput = cfg.LLM.BaseURL
+					a.llmModelInput = cfg.LLM.Model
+					a.llmKeyInput = cfg.LLM.APIKey
+					a.syncTokenIn = cfg.Sync.RemoteToken
+				})
 			}
-			a.registry = g
-		})
+		}()
+		go func() {
+			defer wg.Done()
+			var mp llm.MagpieStatus
+			if err := a.getJSON("/api/v1/llm/magpie", &mp); err == nil {
+				post(func() { a.magpieStatus = mp })
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			var sy syncer.Status
+			if err := a.getJSON("/api/v1/sync/status", &sy); err == nil {
+				post(func() {
+					a.syncStatus = sy
+					a.syncEnabled = sy.Enabled
+					a.syncMode = sy.Mode
+					if a.syncMode == "" {
+						a.syncMode = "folder"
+					}
+					a.syncFolderIn = sy.FolderPath
+					a.syncRemoteIn = sy.RemoteURL
+				})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			var ov, et store.ThreeLayerGraph
+			var wg2 sync.WaitGroup
+			var ovErr, etErr error
+			wg2.Add(2)
+			go func() {
+				defer wg2.Done()
+				ovErr = a.getJSON("/api/v1/graph/overlays", &ov)
+			}()
+			go func() {
+				defer wg2.Done()
+				etErr = a.getJSON("/api/v1/graph/edge-types", &et)
+			}()
+			wg2.Wait()
+			post(func() {
+				if ovErr != nil {
+					a.errMsg = ovErr.Error()
+					return
+				}
+				if etErr != nil {
+					a.errMsg = etErr.Error()
+					return
+				}
+				g := ov
+				g.EdgeTypes = et.EdgeTypes
+				a.registry = g
+			})
+		}()
+		wg.Wait()
 	}
 }
 

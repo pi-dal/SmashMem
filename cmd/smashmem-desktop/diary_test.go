@@ -606,6 +606,105 @@ func TestDense200FactDiaryGraphColorsAndSpacing(t *testing.T) {
 	savePNG(t, dir, "dense-200-selected-light.png", tt)
 }
 
+func TestSpatialGridHandles650NodesQuickly(t *testing.T) {
+	a := newApplication("")
+	a.page = pageGraph
+	a.history[a.historyIndex].graph = graphLocation{scope: "diary"}
+
+	const clusters = 12
+	const perCluster = 45
+	const isolated = 110
+	for c := 0; c < clusters; c++ {
+		hub := fmt.Sprintf("D:h%d", c)
+		a.graphData.Nodes = append(a.graphData.Nodes, store.GraphNode{
+			ID: hub, RawID: fmt.Sprintf("h%d", c), Layer: "D", SubKind: "fact", Label: fmt.Sprintf("Cluster %d", c), Status: "visible",
+		})
+		for m := 1; m < perCluster; m++ {
+			id := fmt.Sprintf("D:c%d-%d", c, m)
+			a.graphData.Nodes = append(a.graphData.Nodes, store.GraphNode{
+				ID: id, RawID: fmt.Sprintf("c%d-%d", c, m), Layer: "D", SubKind: "fact", Label: fmt.Sprintf("Note %d.%d", c, m), Status: "visible",
+			})
+			a.graphData.Edges = append(a.graphData.Edges, store.GraphEdge{Source: id, Target: hub, Kind: "supplements", Origin: "inferred"})
+		}
+	}
+	for i := 0; i < isolated; i++ {
+		a.graphData.Nodes = append(a.graphData.Nodes, store.GraphNode{
+			ID: fmt.Sprintf("D:u%d", i), RawID: fmt.Sprintf("u%d", i), Layer: "D", SubKind: "fact", Label: fmt.Sprintf("Solo %d", i), Status: "visible",
+		})
+	}
+	a.graphData.Counts = map[string]int{"D": len(a.graphData.Nodes)}
+
+	start := time.Now()
+	tt := ui.NewTester(a.view, 1280, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+	elapsed := time.Since(start)
+	t.Logf("650-node clustered Diary layout+paint took %v", elapsed)
+	if len(a.diaryState.nodes) != 650 {
+		t.Fatalf("expected 650 nodes rendered, got %d", len(a.diaryState.nodes))
+	}
+	if tt.HasText("Limit reached") {
+		t.Fatal("650-node Diary graph should not show Limit reached")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("650-node spatial grid layout too slow: %v", elapsed)
+	}
+}
+
+func TestLarge8500NodeDiaryGraphRendersQuickly(t *testing.T) {
+	a := newApplication("")
+	a.page = pageGraph
+	a.history[a.historyIndex].graph = graphLocation{scope: "diary"}
+
+	const clusters = 40
+	const perCluster = 140
+	const isolated = 2900
+	for c := 0; c < clusters; c++ {
+		hub := fmt.Sprintf("D:h%d", c)
+		a.graphData.Nodes = append(a.graphData.Nodes, store.GraphNode{
+			ID: hub, RawID: fmt.Sprintf("h%d", c), Layer: "D", SubKind: "fact", Label: fmt.Sprintf("Cluster %d", c), Status: "visible",
+		})
+		for m := 1; m < perCluster; m++ {
+			id := fmt.Sprintf("D:c%d-%d", c, m)
+			a.graphData.Nodes = append(a.graphData.Nodes, store.GraphNode{
+				ID: id, RawID: fmt.Sprintf("c%d-%d", c, m), Layer: "D", SubKind: "fact", Label: fmt.Sprintf("Note %d.%d", c, m), Status: "visible",
+			})
+			a.graphData.Edges = append(a.graphData.Edges, store.GraphEdge{Source: id, Target: hub, Kind: "supplements", Origin: "inferred"})
+		}
+	}
+	for i := 0; i < isolated; i++ {
+		a.graphData.Nodes = append(a.graphData.Nodes, store.GraphNode{
+			ID: fmt.Sprintf("D:u%d", i), RawID: fmt.Sprintf("u%d", i), Layer: "D", SubKind: "fact", Label: fmt.Sprintf("Solo %d", i), Status: "visible",
+		})
+	}
+	a.graphData.Counts = map[string]int{"D": len(a.graphData.Nodes)}
+
+	t0 := time.Now()
+	tt := ui.NewTester(a.view, 1280, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+	firstFrame := time.Since(t0)
+
+	t1 := time.Now()
+	for i := 0; i < 5; i++ {
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	steady5 := time.Since(t1)
+	t.Logf("8500-node Diary: firstFrame=%v steady5=%v (%.1f ms/frame)", firstFrame, steady5, float64(steady5.Microseconds())/5000.0)
+	if len(a.diaryState.nodes) != 8500 {
+		t.Fatalf("expected 8500 nodes, got %d", len(a.diaryState.nodes))
+	}
+	if firstFrame > 2*time.Second {
+		t.Fatalf("8500-node first frame too slow: %v", firstFrame)
+	}
+	if steady5 > 250*time.Millisecond {
+		t.Fatalf("8500-node 5 steady frames too slow: %v", steady5)
+	}
+}
+
 func TestFocusedEvidenceChecksActualProjection(t *testing.T) {
 	source := store.GraphNode{ID: "M0:s", Layer: "M0", RawID: "s", Status: "visible"}
 	step := store.GraphNode{ID: "E:session/a", Layer: "E", Status: "visible", Properties: map[string]any{"source_id": "s", "projection_id": "p"}}
