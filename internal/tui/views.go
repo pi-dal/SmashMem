@@ -26,8 +26,12 @@ func (m Model) buildFrame() renderedFrame {
 	H := max(16, m.height)
 	var zones []hitZone
 
+	// When Help modal is open, background hover is suppressed so only modal controls hover.
+	hover := hoverState{Active: m.hasHover && !m.showHelp, X: m.hoverX, Y: m.hoverY}
+	modalHover := hoverState{Active: m.hasHover, X: m.hoverX, Y: m.hoverY}
+
 	// ── Row 0: Header Bar (Brand + Clickable Tabs + Stats + [?]) ──────────
-	headerLine := m.renderHeader(W, &zones)
+	headerLine := m.renderHeader(W, hover, &zones)
 
 	// ── Row 1: Status / Notice / Busy / Error Strip ───────────────────────
 	statusLine := m.renderStatusStrip(W, &zones)
@@ -49,17 +53,17 @@ func (m Model) buildFrame() renderedFrame {
 
 	switch m.tab {
 	case tabHome:
-		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderHome(W, bodyTop, bodyH, &zones)
+		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderHome(W, bodyTop, bodyH, hover, &zones)
 	case tabGraph:
-		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderGraph(W, bodyTop, bodyH, &zones)
+		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderGraph(W, bodyTop, bodyH, hover, &zones)
 	case tabMemories:
-		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderMemories(W, bodyTop, bodyH, &zones)
+		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderMemories(W, bodyTop, bodyH, hover, &zones)
 	case tabThreads:
-		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderThreads(W, bodyTop, bodyH, &zones)
+		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderThreads(W, bodyTop, bodyH, hover, &zones)
 	case tabGuard:
-		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderGuard(W, bodyTop, bodyH, &zones)
+		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderGuard(W, bodyTop, bodyH, hover, &zones)
 	case tabAPI:
-		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderAPI(W, bodyTop, bodyH, &zones)
+		bodyLines, leftMaxOff, rightMaxOff, leftViewRows, rightViewRows = m.renderAPI(W, bodyTop, bodyH, hover, &zones)
 	}
 
 	lines = append(lines, bodyLines...)
@@ -82,7 +86,7 @@ func (m Model) buildFrame() renderedFrame {
 			X1: 0, Y1: 0, X2: W, Y2: H,
 			Kind: zoneOverlayBackdrop,
 		})
-		modalLines := m.renderHelpModal(W, H, &zones)
+		modalLines := m.renderHelpModal(W, H, modalHover, &zones)
 		lines = overlayCenteredBox(lines, modalLines, W, H)
 	}
 
@@ -106,7 +110,7 @@ func (m Model) buildFrame() renderedFrame {
 	}
 }
 
-func (m Model) renderHeader(W int, zones *[]hitZone) string {
+func (m Model) renderHeader(W int, hover hoverState, zones *[]hitZone) string {
 	compact := W < 108
 
 	brandText := " ◆ SmashMem "
@@ -116,11 +120,18 @@ func (m Model) renderHeader(W int, zones *[]hitZone) string {
 	brand := stBrand.Render(brandText)
 
 	helpLbl := " ? "
-	helpStyled := stChip.Render(helpLbl)
-	if m.showHelp {
-		helpStyled = stChipActive.Render(helpLbl)
-	}
 	helpW := ansi.StringWidth(helpLbl)
+	helpX := W - helpW - 1
+	helpHovered := hover.in(helpX, 0, helpX+helpW, 1)
+	helpStyled := stChip.Render(helpLbl)
+	switch {
+	case m.showHelp && helpHovered:
+		helpStyled = stChipActiveHover.Render(helpLbl)
+	case m.showHelp:
+		helpStyled = stChipActive.Render(helpLbl)
+	case helpHovered:
+		helpStyled = stChipHover.Render(helpLbl)
+	}
 
 	// Build stats badge if space permits
 	var statsStr string
@@ -158,7 +169,6 @@ func (m Model) renderHeader(W int, zones *[]hitZone) string {
 		}
 		tw := ansi.StringWidth(lbl)
 		if curX+1+tw > W-rightReserve {
-			// Fallback super-compact tab label
 			lbl = fmt.Sprintf(" %d ", i+1)
 			tw = ansi.StringWidth(lbl)
 			if curX+1+tw > W-rightReserve {
@@ -167,9 +177,13 @@ func (m Model) renderHeader(W int, zones *[]hitZone) string {
 		}
 		b.WriteByte(' ')
 		curX++
-		if tabID(i) == m.tab {
+		tabHovered := hover.in(curX, 0, curX+tw, 1)
+		switch {
+		case tabID(i) == m.tab:
 			b.WriteString(stTabActive.Render(lbl))
-		} else {
+		case tabHovered:
+			b.WriteString(stTabHover.Render(lbl))
+		default:
 			b.WriteString(stTabInactive.Render(lbl))
 		}
 		*zones = append(*zones, hitZone{
@@ -188,7 +202,6 @@ func (m Model) renderHeader(W int, zones *[]hitZone) string {
 		b.WriteString(strings.Repeat(" ", gap))
 		b.WriteString(statsRendered)
 		b.WriteByte(' ')
-		helpX := W - helpW - 1
 		b.WriteString(helpStyled)
 		b.WriteByte(' ')
 		*zones = append(*zones, hitZone{
@@ -198,7 +211,6 @@ func (m Model) renderHeader(W int, zones *[]hitZone) string {
 	} else if remaining >= helpW+1 {
 		gap := remaining - helpW - 1
 		b.WriteString(strings.Repeat(" ", gap))
-		helpX := W - helpW - 1
 		b.WriteString(helpStyled)
 		b.WriteByte(' ')
 		*zones = append(*zones, hitZone{
@@ -296,14 +308,14 @@ func splitWidths(W, leftPct, minLeft, minRight int) (leftW, rightW int) {
 }
 
 // ── Tab 1: Home (Working Memory + Pending Proposals) ─────────────────────────
-func (m Model) renderHome(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, int, int, int, int) {
+func (m Model) renderHome(W, bodyTop, bodyH int, hover hoverState, zones *[]hitZone) ([]string, int, int, int, int) {
 	leftW, rightW := splitWidths(W, 56, 30, 26)
 	*zones = append(*zones,
 		hitZone{X1: 0, Y1: bodyTop, X2: leftW, Y2: bodyTop + bodyH, Kind: zonePaneLeft},
 		hitZone{X1: leftW + 1, Y1: bodyTop, X2: W, Y2: bodyTop + bodyH, Kind: zonePaneRight},
 	)
 
-	// Left Pane: Working Memory
+	// Left Pane: Working Memory (Markdown rendered!)
 	leftTextW := max(10, leftW-4)
 	leftContentH := max(2, bodyH-2)
 	leftToolbar := renderChipRow([]chipItem{
@@ -311,23 +323,26 @@ func (m Model) renderHome(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, in
 		{Label: "s Import", Kind: zoneAction, ID: "sync"},
 		{Label: "S Sync", Kind: zoneAction, ID: "cross_sync"},
 		{Label: "M Magpie", Kind: zoneAction, ID: "magpie"},
-	}, 2, bodyTop+1, leftTextW, zones)
+	}, 2, bodyTop+1, leftTextW, hover, zones)
 
 	wmText := strings.TrimSpace(m.wm.Content)
+	var wmRendered []string
 	if wmText == "" {
-		wmText = "No Working Memory yet. Press Shift+R or click [R Refresh] to synthesize today's briefing."
+		wmRendered = wrapText("No Working Memory yet. Press Shift+R or click [R Refresh] to synthesize today's briefing.", leftTextW)
+		for i := range wmRendered {
+			wmRendered[i] = stMuted.Render(wmRendered[i])
+		}
+	} else {
+		wmRendered = renderMarkdown(wmText, leftTextW)
 	}
-	wmWrapped := wrapText(wmText, leftTextW)
 	wmViewRows := max(1, leftContentH-2)
-	wmMaxOff := max(0, len(wmWrapped)-wmViewRows)
+	wmMaxOff := max(0, len(wmRendered)-wmViewRows)
 	wmOff := min(max(0, m.wmOff), wmMaxOff)
-	wmEnd := min(len(wmWrapped), wmOff+wmViewRows)
+	wmEnd := min(len(wmRendered), wmOff+wmViewRows)
 
 	leftLines := make([]string, 0, leftContentH)
 	leftLines = append(leftLines, leftToolbar, stDim.Render(strings.Repeat("─", leftTextW)))
-	for _, wl := range wmWrapped[wmOff:wmEnd] {
-		leftLines = append(leftLines, stInk.Render(wl))
-	}
+	leftLines = append(leftLines, wmRendered[wmOff:wmEnd]...)
 
 	wmTitle := "Working Memory"
 	if m.wm.DayKey != "" {
@@ -338,16 +353,17 @@ func (m Model) renderHome(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, in
 		OuterH:         bodyH,
 		Title:          wmTitle,
 		RightBadge:     m.wm.Source,
-		FooterInfo:     scrollFooterText(wmOff, wmViewRows, len(wmWrapped)),
+		FooterInfo:     scrollFooterText(wmOff, wmViewRows, len(wmRendered)),
 		Focused:        !m.focusRight,
+		Hovered:        hover.in(0, bodyTop, leftW, bodyTop+bodyH),
 		Lines:          leftLines,
 		ScrollOff:      wmOff,
-		TotalLines:     len(wmWrapped),
+		TotalLines:     len(wmRendered),
 		ViewRows:       wmViewRows,
 		ScrollStartRow: 2,
 	})
 
-	// Right Pane: Pending Proposals (List + Selected Preview + Approve/Reject)
+	// Right Pane: Pending Proposals (List + Selected Markdown Preview + Approve/Reject)
 	rightTextW := max(10, rightW-4)
 	rightContentH := max(2, bodyH-2)
 	rightBaseX := leftW + 1 + 2
@@ -360,20 +376,23 @@ func (m Model) renderHome(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, in
 	pStart, pEnd, pMaxOff := computeListWindow(len(m.proposals), m.cursor, propListRows, m.leftOff)
 
 	if len(m.proposals) == 0 {
-		rightLines = append(rightLines,
-			stMuted.Render("No pending proposals."),
-			"",
-			stDim.Render("Use Threads → [D Distill] or MCP/Desktop to propose Layer-D memories."),
-		)
+		rightLines = append(rightLines, stMuted.Render("No pending proposals."), "")
+		for _, wl := range wrapText("Use Threads → [D Distill] or MCP/Desktop to propose Layer-D memories.", rightTextW) {
+			rightLines = append(rightLines, stDim.Render(wl))
+		}
 	} else {
 		for i := pStart; i < pEnd; i++ {
 			p := m.proposals[i]
 			rowY := bodyTop + 1 + len(rightLines)
 			tag := fmt.Sprintf("[%s]", p.UnitType)
 			rowText := tag + " " + clip(p.Title, max(6, rightTextW-ansi.StringWidth(tag)-4))
-			if i == m.cursor {
+			rowHovered := hover.in(leftW+2, rowY, W-1, rowY+1)
+			switch {
+			case i == m.cursor:
 				rightLines = append(rightLines, fitSelectedRow("▸ ", rowText, rightTextW))
-			} else {
+			case rowHovered:
+				rightLines = append(rightLines, fitHoverRow("· ", rowText, rightTextW))
+			default:
 				rightLines = append(rightLines, "  "+stMuted.Render(tag)+" "+stInk.Render(clip(p.Title, max(6, rightTextW-ansi.StringWidth(tag)-4))))
 			}
 			*zones = append(*zones, hitZone{
@@ -388,19 +407,18 @@ func (m Model) renderHome(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, in
 			rightLines = append(rightLines, stDim.Render(strings.Repeat("─", rightTextW)))
 			chipY := bodyTop + 1 + len(rightLines)
 			actRow := renderChipRow([]chipItem{
-				{Label: "a Approve", Kind: zoneAction, ID: "approve", Style: stChipOk},
-				{Label: "x Reject", Kind: zoneAction, ID: "reject", Style: stChipDanger},
-			}, rightBaseX, chipY, rightTextW, zones)
+				{Label: "a Approve", Kind: zoneAction, ID: "approve", Tone: "ok"},
+				{Label: "x Reject", Kind: zoneAction, ID: "reject", Tone: "danger"},
+			}, rightBaseX, chipY, rightTextW, hover, zones)
 			rightLines = append(rightLines, actRow)
 			if len(rightLines) < rightContentH {
 				rightLines = append(rightLines, stTitle.Render(clip(sel.Title, rightTextW)))
 			}
-			bodyWrapped := wrapText(sel.Body, rightTextW)
-			for _, wl := range bodyWrapped {
+			for _, wl := range renderMarkdown(sel.Body, rightTextW) {
 				if len(rightLines) >= rightContentH {
 					break
 				}
-				rightLines = append(rightLines, stMuted.Render(wl))
+				rightLines = append(rightLines, wl)
 			}
 		}
 	}
@@ -411,6 +429,7 @@ func (m Model) renderHome(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, in
 		Title:      fmt.Sprintf("Pending Proposals (%d)", len(m.proposals)),
 		FooterInfo: scrollFooterText(pStart, propListRows, len(m.proposals)),
 		Focused:    m.focusRight,
+		Hovered:    hover.in(leftW+1, bodyTop, W, bodyTop+bodyH),
 		Lines:      rightLines,
 		ScrollOff:  pStart,
 		TotalLines: len(m.proposals),
@@ -434,7 +453,7 @@ func (m Model) visibleGraphNodes() []store.GraphNode {
 	return out
 }
 
-func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, int, int, int, int) {
+func (m Model) renderGraph(W, bodyTop, bodyH int, hover hoverState, zones *[]hitZone) ([]string, int, int, int, int) {
 	leftW, rightW := splitWidths(W, 54, 32, 28)
 	*zones = append(*zones,
 		hitZone{X1: 0, Y1: bodyTop, X2: leftW, Y2: bodyTop + bodyH, Kind: zonePaneLeft},
@@ -457,7 +476,7 @@ func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 		{Label: "M0", Kind: zoneFilterChip, ID: "M0", Active: curLayer == "M0"},
 		{Label: "OV", Kind: zoneFilterChip, ID: "OVERLAY", Active: curLayer == "OVERLAY"},
 	}
-	filterRow := renderChipRow(filterChips, 2, bodyTop+1, leftTextW, zones)
+	filterRow := renderChipRow(filterChips, 2, bodyTop+1, leftTextW, hover, zones)
 
 	listViewRows := max(1, leftContentH-2)
 	start, end, leftMaxOff := computeListWindow(len(nodes), m.cursor, listViewRows, m.leftOff)
@@ -477,7 +496,7 @@ func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 			if m.highlight[n.ID] {
 				starPlain = "★ "
 			}
-			// Exact fixed column widths so selected and unselected rows align identically
+			// Exact fixed column widths so selected, hovered, and idle rows align identically
 			fixedW := 2 + ansi.StringWidth(starPlain) + ansi.StringWidth(tagPlain) + 1
 			if subPlain != "" {
 				fixedW += 1 + ansi.StringWidth(subPlain)
@@ -485,14 +504,18 @@ func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 			lblMax := max(6, leftTextW-fixedW)
 			lbl := clip(n.Label, lblMax)
 			lblPad := max(0, lblMax-ansi.StringWidth(lbl))
+			plainRow := tagPlain + " " + lbl + strings.Repeat(" ", lblPad)
+			if subPlain != "" {
+				plainRow += " " + subPlain
+			}
 
-			if i == m.cursor {
-				plainRow := tagPlain + " " + lbl + strings.Repeat(" ", lblPad)
-				if subPlain != "" {
-					plainRow += " " + subPlain
-				}
+			rowHovered := hover.in(1, rowY, leftW-1, rowY+1)
+			switch {
+			case i == m.cursor:
 				leftLines = append(leftLines, fitSelectedRow("▸ "+starPlain, plainRow, leftTextW))
-			} else {
+			case rowHovered:
+				leftLines = append(leftLines, fitHoverRow("· "+starPlain, plainRow, leftTextW))
+			default:
 				star := "  "
 				if m.highlight[n.ID] {
 					star = stOk.Render("★ ")
@@ -516,6 +539,7 @@ func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 		Title:          fmt.Sprintf("Three-Layer Graph (%d/%d nodes · %d edges)", len(nodes), len(m.graph.Nodes), len(m.graph.Edges)),
 		FooterInfo:     scrollFooterText(start, listViewRows, len(nodes)),
 		Focused:        !m.focusRight,
+		Hovered:        hover.in(0, bodyTop, leftW, bodyTop+bodyH),
 		Lines:          leftLines,
 		ScrollOff:      start,
 		TotalLines:     len(nodes),
@@ -533,11 +557,13 @@ func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 		{Label: "c Closure", Kind: zoneAction, ID: "closure"},
 		{Label: "d Drift", Kind: zoneAction, ID: "drift"},
 		{Label: "x Clear", Kind: zoneAction, ID: "clear_graph"},
-	}, rightBaseX, bodyTop+1, rightTextW, zones)
+	}, rightBaseX, bodyTop+1, rightTextW, hover, zones)
 
 	type inspectorLine struct {
 		text       string
 		edgeTarget string
+		edgeDir    string
+		edgeKind   string
 	}
 	var allInsp []inspectorLine
 
@@ -569,7 +595,7 @@ func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 			allInsp = append(allInsp, inspectorLine{text: stOk.Render("● Visible_T = true")})
 		}
 
-		// Connected edges (clickable to jump to neighbor!)
+		// Connected edges (hoverable + clickable to jump to neighbor!)
 		var edges []store.GraphEdge
 		for _, e := range m.graph.Edges {
 			if e.Source == sel.ID || e.Target == sel.ID {
@@ -589,7 +615,12 @@ func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 				kindTag := "[" + e.Kind + "]"
 				otherMax := max(8, rightTextW-ansi.StringWidth(kindTag)-6)
 				line := fmt.Sprintf("  %s %s %s", stKeyHint.Render(dir), stInk.Render(clip(other, otherMax)), stDim.Render(kindTag))
-				allInsp = append(allInsp, inspectorLine{text: line, edgeTarget: other})
+				allInsp = append(allInsp, inspectorLine{
+					text:       line,
+					edgeTarget: other,
+					edgeDir:    dir,
+					edgeKind:   kindTag,
+				})
 			}
 		}
 	} else {
@@ -599,8 +630,8 @@ func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 	if m.analysis != nil {
 		allInsp = append(allInsp, inspectorLine{text: ""})
 		allInsp = append(allInsp, inspectorLine{text: stOk.Render("Analyzer · " + m.analysis.Analyzer)})
-		for _, wl := range wrapText(m.analysis.Summary, rightTextW) {
-			allInsp = append(allInsp, inspectorLine{text: stInk.Render(wl)})
+		for _, wl := range renderMarkdown(m.analysis.Summary, rightTextW) {
+			allInsp = append(allInsp, inspectorLine{text: wl})
 		}
 	}
 	if m.closure != nil {
@@ -627,13 +658,20 @@ func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 	rightLines = append(rightLines, actRow, stDim.Render(strings.Repeat("─", rightTextW)))
 	for _, il := range allInsp[rightOff:inspEnd] {
 		rowY := bodyTop + 1 + len(rightLines)
-		rightLines = append(rightLines, il.text)
+		lineText := il.text
 		if il.edgeTarget != "" {
+			if hover.in(leftW+2, rowY, W-1, rowY+1) {
+				otherMax := max(8, rightTextW-ansi.StringWidth(il.edgeKind)-6)
+				plain := fmt.Sprintf("  %s %s %s", il.edgeDir, clip(il.edgeTarget, otherMax), il.edgeKind)
+				pad := strings.Repeat(" ", max(0, rightTextW-ansi.StringWidth(plain)))
+				lineText = stEdgeHover.Render(plain + pad)
+			}
 			*zones = append(*zones, hitZone{
 				X1: leftW + 2, Y1: rowY, X2: W - 1, Y2: rowY + 1,
 				Kind: zoneGraphEdge, ID: il.edgeTarget,
 			})
 		}
+		rightLines = append(rightLines, lineText)
 	}
 
 	rightBox := renderPaneBox(paneSpec{
@@ -642,6 +680,7 @@ func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 		Title:          "Provenance & Lineage Inspector",
 		FooterInfo:     scrollFooterText(rightOff, inspViewRows, len(allInsp)),
 		Focused:        m.focusRight,
+		Hovered:        hover.in(leftW+1, bodyTop, W, bodyTop+bodyH),
 		Lines:          rightLines,
 		ScrollOff:      rightOff,
 		TotalLines:     len(allInsp),
@@ -652,8 +691,8 @@ func (m Model) renderGraph(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 	return joinPaneColumns(leftBox, rightBox), leftMaxOff, rightMaxOff, listViewRows, inspViewRows
 }
 
-// ── Tab 3: Memories (Layer D List + Full Scrollable Inspector) ───────────────
-func (m Model) renderMemories(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, int, int, int, int) {
+// ── Tab 3: Memories (Layer D List + Full Markdown Scrollable Inspector) ──────
+func (m Model) renderMemories(W, bodyTop, bodyH int, hover hoverState, zones *[]hitZone) ([]string, int, int, int, int) {
 	leftW, rightW := splitWidths(W, 48, 30, 30)
 	*zones = append(*zones,
 		hitZone{X1: 0, Y1: bodyTop, X2: leftW, Y2: bodyTop + bodyH, Kind: zonePaneLeft},
@@ -666,12 +705,12 @@ func (m Model) renderMemories(W, bodyTop, bodyH int, zones *[]hitZone) ([]string
 	chips := []chipItem{
 		{Label: "/ Search", Kind: zoneAction, ID: "search"},
 		{Label: "n New", Kind: zoneAction, ID: "new_mem"},
-		{Label: "d Withdraw", Kind: zoneAction, ID: "withdraw_mem", Style: stChipDanger},
+		{Label: "d Withdraw", Kind: zoneAction, ID: "withdraw_mem", Tone: "danger"},
 	}
 	if m.memQuery != "" {
 		chips = append(chips, chipItem{Label: "✕ Clear", Kind: zoneAction, ID: "clear_search", Active: true})
 	}
-	toolbar := renderChipRow(chips, 2, bodyTop+1, leftTextW, zones)
+	toolbar := renderChipRow(chips, 2, bodyTop+1, leftTextW, hover, zones)
 
 	listViewRows := max(1, leftContentH-2)
 	start, end, leftMaxOff := computeListWindow(len(m.memories), m.cursor, listViewRows, m.leftOff)
@@ -688,9 +727,13 @@ func (m Model) renderMemories(W, bodyTop, bodyH int, zones *[]hitZone) ([]string
 			tag := fmt.Sprintf("[%s]", clip(mem.UnitType, 10))
 			titleMax := max(6, leftTextW-ansi.StringWidth(tag)-4)
 			title := clip(mem.Title, titleMax)
-			if i == m.cursor {
+			rowHovered := hover.in(1, rowY, leftW-1, rowY+1)
+			switch {
+			case i == m.cursor:
 				leftLines = append(leftLines, fitSelectedRow("▸ ", tag+" "+title, leftTextW))
-			} else {
+			case rowHovered:
+				leftLines = append(leftLines, fitHoverRow("· ", tag+" "+title, leftTextW))
+			default:
 				leftLines = append(leftLines, "  "+lipgloss.NewStyle().Foreground(colLayerD).Render(tag)+" "+stInk.Render(title))
 			}
 			*zones = append(*zones, hitZone{
@@ -710,6 +753,7 @@ func (m Model) renderMemories(W, bodyTop, bodyH int, zones *[]hitZone) ([]string
 		Title:          leftTitle,
 		FooterInfo:     scrollFooterText(start, listViewRows, len(m.memories)),
 		Focused:        !m.focusRight,
+		Hovered:        hover.in(0, bodyTop, leftW, bodyTop+bodyH),
 		Lines:          leftLines,
 		ScrollOff:      start,
 		TotalLines:     len(m.memories),
@@ -717,7 +761,7 @@ func (m Model) renderMemories(W, bodyTop, bodyH int, zones *[]hitZone) ([]string
 		ScrollStartRow: 2,
 	})
 
-	// Right Pane: Memory Detail (Scrollable + Withdraw Confirmation)
+	// Right Pane: Memory Detail (Markdown Rendered + Scrollable + Withdraw Confirmation)
 	rightTextW := max(10, rightW-4)
 	rightContentH := max(2, bodyH-2)
 	rightBaseX := leftW + 1 + 2
@@ -726,12 +770,12 @@ func (m Model) renderMemories(W, bodyTop, bodyH int, zones *[]hitZone) ([]string
 	var confirmRow string
 	if m.confirmWithdrawDoc != "" {
 		confirmRow = renderChipRow([]chipItem{
-			{Label: "y Confirm Withdraw " + clip(m.confirmWithdrawDoc, 16), Kind: zoneAction, ID: "confirm_withdraw", Style: stChipDanger},
+			{Label: "y Confirm Withdraw " + clip(m.confirmWithdrawDoc, 16), Kind: zoneAction, ID: "confirm_withdraw", Tone: "danger"},
 			{Label: "n Cancel", Kind: zoneAction, ID: "cancel_withdraw"},
-		}, rightBaseX, bodyTop+1, rightTextW, zones)
+		}, rightBaseX, bodyTop+1, rightTextW, hover, zones)
 	}
 
-	var detailTitle = "Memory Inspector"
+	detailTitle := "Memory Inspector"
 	if len(m.memories) > 0 && m.cursor >= 0 && m.cursor < len(m.memories) {
 		sel := m.memories[m.cursor]
 		detailTitle = sel.Doc
@@ -756,9 +800,7 @@ func (m Model) renderMemories(W, bodyTop, bodyH int, zones *[]hitZone) ([]string
 			}
 		}
 		detailLines = append(detailLines, stDim.Render(strings.Repeat("─", rightTextW)))
-		for _, wl := range wrapText(sel.Body, rightTextW) {
-			detailLines = append(detailLines, stInk.Render(wl))
-		}
+		detailLines = append(detailLines, renderMarkdown(sel.Body, rightTextW)...)
 		detailLines = append(detailLines, "")
 		projLine := fmt.Sprintf("M0 Projections (%d): %s", len(sel.Projections), strings.Join(sel.Projections, ", "))
 		for _, wl := range wrapText(projLine, rightTextW) {
@@ -789,6 +831,7 @@ func (m Model) renderMemories(W, bodyTop, bodyH int, zones *[]hitZone) ([]string
 		Title:          detailTitle,
 		FooterInfo:     scrollFooterText(rightOff, detailViewRows, len(detailLines)),
 		Focused:        m.focusRight,
+		Hovered:        hover.in(leftW+1, bodyTop, W, bodyTop+bodyH),
 		Lines:          rightLines,
 		ScrollOff:      rightOff,
 		TotalLines:     len(detailLines),
@@ -799,8 +842,8 @@ func (m Model) renderMemories(W, bodyTop, bodyH int, zones *[]hitZone) ([]string
 	return joinPaneColumns(leftBox, rightBox), leftMaxOff, rightMaxOff, listViewRows, detailViewRows
 }
 
-// ── Tab 4: Threads (Filterable Sessions + Clamped Scrollable Transcript) ─────
-func (m Model) renderThreads(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, int, int, int, int) {
+// ── Tab 4: Threads (Filterable Sessions + Markdown Transcript) ───────────────
+func (m Model) renderThreads(W, bodyTop, bodyH int, hover hoverState, zones *[]hitZone) ([]string, int, int, int, int) {
 	leftW, rightW := splitWidths(W, 38, 28, 34)
 	*zones = append(*zones,
 		hitZone{X1: 0, Y1: bodyTop, X2: leftW, Y2: bodyTop + bodyH, Kind: zonePaneLeft},
@@ -817,7 +860,7 @@ func (m Model) renderThreads(W, bodyTop, bodyH int, zones *[]hitZone) ([]string,
 		{Label: "claude", Kind: zoneFilterChip, ID: "claude", Active: m.srcFilter == "claude"},
 		{Label: "agy", Kind: zoneFilterChip, ID: "agy", Active: m.srcFilter == "agy"},
 	}
-	filterRow := renderChipRow(srcChips, 2, bodyTop+1, leftTextW, zones)
+	filterRow := renderChipRow(srcChips, 2, bodyTop+1, leftTextW, hover, zones)
 
 	listViewRows := max(1, leftContentH-2)
 	start, end, leftMaxOff := computeListWindow(len(m.threads), m.cursor, listViewRows, m.leftOff)
@@ -836,9 +879,14 @@ func (m Model) renderThreads(W, bodyTop, bodyH int, zones *[]hitZone) ([]string,
 			titleMax := max(6, leftTextW-ansi.StringWidth(badge)-ansi.StringWidth(turns)-5)
 			title := clip(t.Title, titleMax)
 			pad := max(0, titleMax-ansi.StringWidth(title))
-			if i == m.cursor {
-				leftLines = append(leftLines, fitSelectedRow("▸ ", badge+" "+title+strings.Repeat(" ", pad)+" "+turns, leftTextW))
-			} else {
+			plainRow := badge + " " + title + strings.Repeat(" ", pad) + " " + turns
+			rowHovered := hover.in(1, rowY, leftW-1, rowY+1)
+			switch {
+			case i == m.cursor:
+				leftLines = append(leftLines, fitSelectedRow("▸ ", plainRow, leftTextW))
+			case rowHovered:
+				leftLines = append(leftLines, fitHoverRow("· ", plainRow, leftTextW))
+			default:
 				srcStyled := lipgloss.NewStyle().Foreground(colLayerE).Render(badge)
 				leftLines = append(leftLines, "  "+srcStyled+" "+stInk.Render(title)+strings.Repeat(" ", pad)+" "+stDim.Render(turns))
 			}
@@ -859,6 +907,7 @@ func (m Model) renderThreads(W, bodyTop, bodyH int, zones *[]hitZone) ([]string,
 		Title:          fmt.Sprintf("Threads (%d) [%s]", len(m.threads), filterLbl),
 		FooterInfo:     scrollFooterText(start, listViewRows, len(m.threads)),
 		Focused:        !m.focusRight,
+		Hovered:        hover.in(0, bodyTop, leftW, bodyTop+bodyH),
 		Lines:          leftLines,
 		ScrollOff:      start,
 		TotalLines:     len(m.threads),
@@ -866,7 +915,7 @@ func (m Model) renderThreads(W, bodyTop, bodyH int, zones *[]hitZone) ([]string,
 		ScrollStartRow: 2,
 	})
 
-	// Right Pane: Conversation Transcript
+	// Right Pane: Conversation Transcript (Markdown rendered for User & Assistant turns!)
 	rightTextW := max(10, rightW-4)
 	rightContentH := max(2, bodyH-2)
 	rightBaseX := leftW + 1 + 2
@@ -883,7 +932,7 @@ func (m Model) renderThreads(W, bodyTop, bodyH int, zones *[]hitZone) ([]string,
 		{Label: toolsLbl, Kind: zoneAction, ID: "toggle_tools", Active: m.showTools},
 		{Label: expLbl, Kind: zoneAction, ID: "expand_tools", Active: m.expandTools},
 		{Label: "D Distill", Kind: zoneAction, ID: "distill"},
-	}, rightBaseX, bodyTop+1, rightTextW, zones)
+	}, rightBaseX, bodyTop+1, rightTextW, hover, zones)
 
 	var transcript []string
 	rightTitle := "Conversation Transcript"
@@ -930,8 +979,8 @@ func (m Model) renderThreads(W, bodyTop, bodyH int, zones *[]hitZone) ([]string,
 			switch st.Role {
 			case "user":
 				transcript = append(transcript, userHdr.Render("● YOU")+"  "+stDim.Render(anchor))
-				for _, wl := range wrapText(st.Body, max(8, rightTextW-2)) {
-					transcript = append(transcript, "  "+stInk.Render(wl))
+				for _, wl := range renderMarkdown(st.Body, max(8, rightTextW-2)) {
+					transcript = append(transcript, "  "+wl)
 				}
 				transcript = append(transcript, "")
 			case "tool_call", "tool_return":
@@ -950,8 +999,8 @@ func (m Model) renderThreads(W, bodyTop, bodyH int, zones *[]hitZone) ([]string,
 				}
 			default:
 				transcript = append(transcript, asstHdr.Render("◆ ASSISTANT")+"  "+stDim.Render(anchor))
-				for _, wl := range wrapText(st.Body, max(8, rightTextW-2)) {
-					transcript = append(transcript, "  "+stInk.Render(wl))
+				for _, wl := range renderMarkdown(st.Body, max(8, rightTextW-2)) {
+					transcript = append(transcript, "  "+wl)
 				}
 				transcript = append(transcript, "")
 			}
@@ -978,6 +1027,7 @@ func (m Model) renderThreads(W, bodyTop, bodyH int, zones *[]hitZone) ([]string,
 		Title:          rightTitle,
 		FooterInfo:     scrollFooterText(off, viewRows, len(transcript)),
 		Focused:        m.focusRight,
+		Hovered:        hover.in(leftW+1, bodyTop, W, bodyTop+bodyH),
 		Lines:          rightLines,
 		ScrollOff:      off,
 		TotalLines:     len(transcript),
@@ -989,7 +1039,7 @@ func (m Model) renderThreads(W, bodyTop, bodyH int, zones *[]hitZone) ([]string,
 }
 
 // ── Tab 5: Guard (Interactive Write Guard Evaluator + Verdict) ───────────────
-func (m Model) renderGuard(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, int, int, int, int) {
+func (m Model) renderGuard(W, bodyTop, bodyH int, hover hoverState, zones *[]hitZone) ([]string, int, int, int, int) {
 	leftW, rightW := splitWidths(W, 50, 32, 28)
 	*zones = append(*zones,
 		hitZone{X1: 0, Y1: bodyTop, X2: leftW, Y2: bodyTop + bodyH, Kind: zonePaneLeft},
@@ -1009,7 +1059,7 @@ func (m Model) renderGuard(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 			Active: m.guardTool == pr.Tool && m.guardArg == pr.Arg,
 		})
 	}
-	presetRow := renderChipRow(presetChips, 2, bodyTop+1, leftTextW, zones)
+	presetRow := renderChipRow(presetChips, 2, bodyTop+1, leftTextW, hover, zones)
 
 	leftLines := make([]string, 0, leftContentH)
 	leftLines = append(leftLines, presetRow, stDim.Render(strings.Repeat("─", leftTextW)))
@@ -1020,11 +1070,15 @@ func (m Model) renderGuard(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 
 	// Tool field
 	toolRowY := bodyTop + 1 + len(leftLines)
-	toolVal := m.guardTool
+	toolHovered := hover.in(1, toolRowY, leftW-1, toolRowY+1)
 	if m.guardEditing && m.guardField == 0 {
 		inp := m.guardToolInput
 		inp.Width = max(10, leftTextW-12)
 		leftLines = append(leftLines, stKeyHint.Render("▸ Tool: ")+inp.View())
+	} else if toolHovered {
+		plain := "▸ Tool: " + clip(m.guardTool, max(8, leftTextW-9))
+		pad := strings.Repeat(" ", max(0, leftTextW-ansi.StringWidth(plain)))
+		leftLines = append(leftLines, stFieldHover.Render(plain+pad))
 	} else {
 		fieldStyle := stInk
 		prefix := "  Tool: "
@@ -1032,7 +1086,7 @@ func (m Model) renderGuard(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 			prefix = "▸ Tool: "
 			fieldStyle = stTitle
 		}
-		leftLines = append(leftLines, stMuted.Render(prefix)+fieldStyle.Render(clip(toolVal, max(8, leftTextW-9))))
+		leftLines = append(leftLines, stMuted.Render(prefix)+fieldStyle.Render(clip(m.guardTool, max(8, leftTextW-9))))
 	}
 	*zones = append(*zones, hitZone{
 		X1: 1, Y1: toolRowY, X2: leftW - 1, Y2: toolRowY + 1,
@@ -1041,11 +1095,15 @@ func (m Model) renderGuard(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 
 	// Args field
 	argsRowY := bodyTop + 1 + len(leftLines)
-	argVal := m.guardArg
+	argsHovered := hover.in(1, argsRowY, leftW-1, argsRowY+1)
 	if m.guardEditing && m.guardField == 1 {
 		inp := m.guardArgInput
 		inp.Width = max(10, leftTextW-12)
 		leftLines = append(leftLines, stKeyHint.Render("▸ Args: ")+inp.View())
+	} else if argsHovered {
+		plain := "▸ Args: " + clip(m.guardArg, max(8, leftTextW-9))
+		pad := strings.Repeat(" ", max(0, leftTextW-ansi.StringWidth(plain)))
+		leftLines = append(leftLines, stFieldHover.Render(plain+pad))
 	} else {
 		fieldStyle := stInk
 		prefix := "  Args: "
@@ -1053,7 +1111,7 @@ func (m Model) renderGuard(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 			prefix = "▸ Args: "
 			fieldStyle = stTitle
 		}
-		leftLines = append(leftLines, stMuted.Render(prefix)+fieldStyle.Render(clip(argVal, max(8, leftTextW-9))))
+		leftLines = append(leftLines, stMuted.Render(prefix)+fieldStyle.Render(clip(m.guardArg, max(8, leftTextW-9))))
 	}
 	*zones = append(*zones, hitZone{
 		X1: 1, Y1: argsRowY, X2: leftW - 1, Y2: argsRowY + 1,
@@ -1069,7 +1127,7 @@ func (m Model) renderGuard(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 	btnRow := renderChipRow([]chipItem{
 		{Label: "Enter Run Check", Kind: zoneAction, ID: "guard_run", Active: true},
 		{Label: editLbl, Kind: zoneAction, ID: "guard_toggle_edit"},
-	}, 2, btnY, leftTextW, zones)
+	}, 2, btnY, leftTextW, hover, zones)
 	leftLines = append(leftLines, btnRow)
 	leftLines = append(leftLines, "")
 	for _, wl := range wrapText("Tip: click Tool/Args or press 'i' to edit; use comma-separated key=value pairs (e.g. cluster=db1,env=prod). Press Enter to evaluate.", leftTextW) {
@@ -1081,6 +1139,7 @@ func (m Model) renderGuard(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 		OuterH:  bodyH,
 		Title:   "SMASH Write Guard (pledge-guard)",
 		Focused: !m.focusRight,
+		Hovered: hover.in(0, bodyTop, leftW, bodyTop+bodyH),
 		Lines:   leftLines,
 	})
 
@@ -1137,6 +1196,7 @@ func (m Model) renderGuard(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 		Title:      "Guard Verdict",
 		FooterInfo: scrollFooterText(vOff, rightContentH, len(verdictLines)),
 		Focused:    m.focusRight,
+		Hovered:    hover.in(leftW+1, bodyTop, W, bodyTop+bodyH),
 		Lines:      verdictLines[vOff:vEnd],
 		ScrollOff:  vOff,
 		TotalLines: len(verdictLines),
@@ -1147,7 +1207,7 @@ func (m Model) renderGuard(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, i
 }
 
 // ── Tab 6: API (OpenAPI 3.1 Routes + Route Inspector & Live Audit) ───────────
-func (m Model) renderAPI(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, int, int, int, int) {
+func (m Model) renderAPI(W, bodyTop, bodyH int, hover hoverState, zones *[]hitZone) ([]string, int, int, int, int) {
 	leftW, rightW := splitWidths(W, 48, 30, 30)
 	*zones = append(*zones,
 		hitZone{X1: 0, Y1: bodyTop, X2: leftW, Y2: bodyTop + bodyH, Kind: zonePaneLeft},
@@ -1167,10 +1227,14 @@ func (m Model) renderAPI(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, int
 		ep := m.endpoints[i]
 		rowY := bodyTop + 1 + len(leftLines)
 		pathMax := max(8, leftTextW-10)
-		if i == m.cursor {
-			row := fmt.Sprintf("%-6s %s", strings.ToUpper(ep.Method), clip(ep.Path, pathMax))
-			leftLines = append(leftLines, fitSelectedRow("▸ ", row, leftTextW))
-		} else {
+		plainRow := fmt.Sprintf("%-6s %s", strings.ToUpper(ep.Method), clip(ep.Path, pathMax))
+		rowHovered := hover.in(1, rowY, leftW-1, rowY+1)
+		switch {
+		case i == m.cursor:
+			leftLines = append(leftLines, fitSelectedRow("▸ ", plainRow, leftTextW))
+		case rowHovered:
+			leftLines = append(leftLines, fitHoverRow("· ", plainRow, leftTextW))
+		default:
 			leftLines = append(leftLines, "  "+methodTag(ep.Method)+" "+stInk.Render(clip(ep.Path, pathMax)))
 		}
 		*zones = append(*zones, hitZone{
@@ -1185,6 +1249,7 @@ func (m Model) renderAPI(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, int
 		Title:          fmt.Sprintf("OpenAPI 3.1 Routes (%d)", len(m.endpoints)),
 		FooterInfo:     scrollFooterText(start, listViewRows, len(m.endpoints)),
 		Focused:        !m.focusRight,
+		Hovered:        hover.in(0, bodyTop, leftW, bodyTop+bodyH),
 		Lines:          leftLines,
 		ScrollOff:      start,
 		TotalLines:     len(m.endpoints),
@@ -1238,6 +1303,7 @@ func (m Model) renderAPI(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, int
 		Title:      "Route Inspector & Audit",
 		FooterInfo: scrollFooterText(rightOff, rightContentH, len(detailLines)),
 		Focused:    m.focusRight,
+		Hovered:    hover.in(leftW+1, bodyTop, W, bodyTop+bodyH),
 		Lines:      detailLines[rightOff:endRow],
 		ScrollOff:  rightOff,
 		TotalLines: len(detailLines),
@@ -1247,7 +1313,7 @@ func (m Model) renderAPI(W, bodyTop, bodyH int, zones *[]hitZone) ([]string, int
 	return joinPaneColumns(leftBox, rightBox), leftMaxOff, rightMaxOff, listViewRows, rightContentH
 }
 
-func (m Model) renderHelpModal(W, H int, zones *[]hitZone) []string {
+func (m Model) renderHelpModal(W, H int, hover hoverState, zones *[]hitZone) []string {
 	mw := min(70, max(44, W-8))
 	mh := min(20, max(12, H-4))
 	innerW := max(12, mw-4)
@@ -1256,6 +1322,7 @@ func (m Model) renderHelpModal(W, H int, zones *[]hitZone) []string {
 
 	rows := []string{
 		stTitle.Render("Navigation & Mouse"),
+		"  Hover highlights tabs, rows, chips, edges, fields, and panes",
 		"  Click tabs, rows, filter pills, action buttons, and graph edges",
 		"  Mouse wheel over left or right pane scrolls that pane independently",
 		"  1-6 / Tab     Switch tabs          h/l / ←→   Switch pane focus",
@@ -1279,7 +1346,7 @@ func (m Model) renderHelpModal(W, H int, zones *[]hitZone) []string {
 	closeY := startY + 1 + len(trimmed)
 	closeRow := renderChipRow([]chipItem{
 		{Label: "Esc Close Help", Kind: zoneAction, ID: "close_help", Active: true},
-	}, startX+2, closeY, innerW, zones)
+	}, startX+2, closeY, innerW, hover, zones)
 	trimmed = append(trimmed, closeRow)
 
 	return renderPaneBox(paneSpec{

@@ -16,9 +16,12 @@ var (
 	colMuted     = lipgloss.Color("#BBBAB2") // Secondary copy
 	colDim       = lipgloss.Color("#7D7C75") // Subtle metadata & rules
 	colBorder    = lipgloss.Color("#3E3D39") // Unfocused pane border
+	colHoverBdr  = lipgloss.Color("#8A8678") // Lifted unfocused pane border on hover
 	colFocusBdr  = lipgloss.Color("#FFCC00") // Focused pane border
-	colSelectBG  = lipgloss.Color("#2E2D28") // Lightly tinted selection row (no harsh inversion)
+	colSelectBG  = lipgloss.Color("#35342E") // Lightly tinted selection row (no harsh inversion)
+	colHoverBG   = lipgloss.Color("#292823") // Warm tactile hover row surface
 	colChipBG    = lipgloss.Color("#262624") // Subtle control well
+	colChipHovBG = lipgloss.Color("#47443A") // High-contrast tactile chip/tab hover well
 	colLayerD    = lipgloss.Color("#93A8F8") // Layer D (Diary)
 	colLayerE    = lipgloss.Color("#5BC0CE") // Layer E (Execution)
 	colLayerM0   = lipgloss.Color("#A8A29E") // Layer M0 (Immutable Source)
@@ -27,27 +30,47 @@ var (
 	colWarn      = lipgloss.Color("#FBBF24") // Withheld / warning
 	colDanger    = lipgloss.Color("#F87171") // Blocked / error
 
-	stBrand       = lipgloss.NewStyle().Foreground(colPrimary).Bold(true)
-	stTabActive   = lipgloss.NewStyle().Background(colPrimary).Foreground(colOnPrimary).Bold(true)
-	stTabInactive = lipgloss.NewStyle().Foreground(colMuted)
-	stTitle       = lipgloss.NewStyle().Foreground(colInk).Bold(true)
-	stTitleFocus  = lipgloss.NewStyle().Foreground(colPrimary).Bold(true)
-	stInk         = lipgloss.NewStyle().Foreground(colInk)
-	stMuted       = lipgloss.NewStyle().Foreground(colMuted)
-	stDim         = lipgloss.NewStyle().Foreground(colDim)
-	stBorder      = lipgloss.NewStyle().Foreground(colBorder)
-	stFocusBorder = lipgloss.NewStyle().Foreground(colFocusBdr)
-	stSelectedRow = lipgloss.NewStyle().Background(colSelectBG).Foreground(colInk).Bold(true)
-	stCursorMark  = lipgloss.NewStyle().Background(colSelectBG).Foreground(colPrimary).Bold(true)
-	stChip        = lipgloss.NewStyle().Background(colChipBG).Foreground(colMuted)
-	stChipActive  = lipgloss.NewStyle().Background(colPrimary).Foreground(colOnPrimary).Bold(true)
-	stChipDanger  = lipgloss.NewStyle().Background(colChipBG).Foreground(colDanger).Bold(true)
-	stChipOk      = lipgloss.NewStyle().Background(colChipBG).Foreground(colOk).Bold(true)
-	stOk          = lipgloss.NewStyle().Foreground(colOk).Bold(true)
-	stWarn        = lipgloss.NewStyle().Foreground(colWarn).Bold(true)
-	stDanger      = lipgloss.NewStyle().Foreground(colDanger).Bold(true)
-	stKeyHint     = lipgloss.NewStyle().Foreground(colPrimary).Bold(true)
+	stBrand           = lipgloss.NewStyle().Foreground(colPrimary).Bold(true)
+	stTabActive       = lipgloss.NewStyle().Background(colPrimary).Foreground(colOnPrimary).Bold(true)
+	stTabHover        = lipgloss.NewStyle().Background(colChipHovBG).Foreground(colPrimary).Bold(true).Underline(true)
+	stTabInactive     = lipgloss.NewStyle().Foreground(colMuted)
+	stTitle           = lipgloss.NewStyle().Foreground(colInk).Bold(true)
+	stTitleFocus      = lipgloss.NewStyle().Foreground(colPrimary).Bold(true)
+	stInk             = lipgloss.NewStyle().Foreground(colInk)
+	stMuted           = lipgloss.NewStyle().Foreground(colMuted)
+	stDim             = lipgloss.NewStyle().Foreground(colDim)
+	stBorder          = lipgloss.NewStyle().Foreground(colBorder)
+	stHoverBorder     = lipgloss.NewStyle().Foreground(colHoverBdr)
+	stFocusBorder     = lipgloss.NewStyle().Foreground(colFocusBdr)
+	stSelectedRow     = lipgloss.NewStyle().Background(colSelectBG).Foreground(lipgloss.Color("#FFFFFF")).Bold(true)
+	stCursorMark      = lipgloss.NewStyle().Background(colSelectBG).Foreground(colPrimary).Bold(true)
+	stHoverRow        = lipgloss.NewStyle().Background(colHoverBG).Foreground(colInk)
+	stHoverMark       = lipgloss.NewStyle().Background(colHoverBG).Foreground(colPrimary).Bold(true)
+	stChip            = lipgloss.NewStyle().Background(colChipBG).Foreground(colMuted)
+	stChipHover       = lipgloss.NewStyle().Background(colChipHovBG).Foreground(colPrimary).Bold(true).Underline(true)
+	stChipActive      = lipgloss.NewStyle().Background(colPrimary).Foreground(colOnPrimary).Bold(true)
+	stChipActiveHover = lipgloss.NewStyle().Background(lipgloss.Color("#FFE04D")).Foreground(colOnPrimary).Bold(true).Underline(true)
+	stChipDanger      = lipgloss.NewStyle().Background(colChipBG).Foreground(colDanger).Bold(true)
+	stChipDangerHover = lipgloss.NewStyle().Background(lipgloss.Color("#4E2427")).Foreground(colDanger).Bold(true).Underline(true)
+	stChipOk          = lipgloss.NewStyle().Background(colChipBG).Foreground(colOk).Bold(true)
+	stChipOkHover     = lipgloss.NewStyle().Background(lipgloss.Color("#1E463A")).Foreground(colOk).Bold(true).Underline(true)
+	stEdgeHover       = lipgloss.NewStyle().Background(colHoverBG).Foreground(colPrimary).Bold(true).Underline(true)
+	stFieldHover      = lipgloss.NewStyle().Background(colHoverBG).Foreground(colPrimary).Bold(true)
+	stOk              = lipgloss.NewStyle().Foreground(colOk).Bold(true)
+	stWarn            = lipgloss.NewStyle().Foreground(colWarn).Bold(true)
+	stDanger          = lipgloss.NewStyle().Foreground(colDanger).Bold(true)
+	stKeyHint         = lipgloss.NewStyle().Foreground(colPrimary).Bold(true)
 )
+
+// hoverState holds the live pointer position for single-pass visual hover feedback.
+type hoverState struct {
+	Active bool
+	X, Y   int
+}
+
+func (h hoverState) in(x1, y1, x2, y2 int) bool {
+	return h.Active && h.X >= x1 && h.X < x2 && h.Y >= y1 && h.Y < y2
+}
 
 type zoneKind int
 
@@ -148,6 +171,19 @@ func fitSelectedRow(prefix, content string, width int) string {
 	return stCursorMark.Render(prefix) + stSelectedRow.Render(plain+strings.Repeat(" ", pad))
 }
 
+// fitHoverRow renders a full-width softly elevated row when hovered by the pointer.
+func fitHoverRow(prefix, content string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	pw := ansi.StringWidth(prefix)
+	rem := max(0, width-pw)
+	plain := ansi.Strip(content)
+	plain = clip(plain, rem)
+	pad := max(0, rem-ansi.StringWidth(plain))
+	return stHoverMark.Render(prefix) + stHoverRow.Render(plain+strings.Repeat(" ", pad))
+}
+
 // wrapText wraps text into terminal-cell-accurate lines (CJK & emoji safe, never exceeding width).
 func wrapText(s string, width int) []string {
 	if width < 8 {
@@ -219,6 +255,7 @@ type paneSpec struct {
 	RightBadge     string
 	FooterInfo     string
 	Focused        bool
+	Hovered        bool
 	Lines          []string // Content lines (rendered at exact inner content width)
 	ScrollOff      int
 	TotalLines     int
@@ -238,6 +275,8 @@ func renderPaneBox(p paneSpec) []string {
 	if p.Focused {
 		bdr = stFocusBorder
 		ttlSt = stTitleFocus
+	} else if p.Hovered {
+		bdr = stHoverBorder
 	}
 
 	// Top border: ╭─ Title ───── badge ─╮
@@ -388,12 +427,13 @@ type chipItem struct {
 	ID     string
 	Index  int
 	Active bool
+	Tone   string // "", "ok", "danger"
 	Style  lipgloss.Style
 }
 
 // renderChipRow lays out clickable chips inside [baseX, baseX+maxW) on screen line screenY,
 // returning the rendered string (guaranteed <= maxW cells) and appending exact hitZones.
-func renderChipRow(chips []chipItem, baseX, screenY, maxW int, zones *[]hitZone) string {
+func renderChipRow(chips []chipItem, baseX, screenY, maxW int, hover hoverState, zones *[]hitZone) string {
 	if maxW <= 0 || len(chips) == 0 {
 		return ""
 	}
@@ -432,10 +472,24 @@ func renderChipRow(chips []chipItem, baseX, screenY, maxW int, zones *[]hitZone)
 			curX++
 			used++
 		}
+		hovered := hover.in(curX, screenY, curX+w, screenY+1)
 		st := c.Style
-		if c.Active {
+		switch {
+		case c.Active && hovered:
+			st = stChipActiveHover
+		case c.Active:
 			st = stChipActive
-		} else if st.Value() == "" && st.GetForeground() == (lipgloss.NoColor{}) && st.GetBackground() == (lipgloss.NoColor{}) {
+		case c.Tone == "ok" && hovered:
+			st = stChipOkHover
+		case c.Tone == "ok":
+			st = stChipOk
+		case c.Tone == "danger" && hovered:
+			st = stChipDangerHover
+		case c.Tone == "danger":
+			st = stChipDanger
+		case hovered:
+			st = stChipHover
+		case st.Value() == "" && st.GetForeground() == (lipgloss.NoColor{}) && st.GetBackground() == (lipgloss.NoColor{}):
 			st = stChip
 		}
 		b.WriteString(st.Render(lbl))

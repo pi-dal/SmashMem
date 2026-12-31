@@ -44,6 +44,9 @@ type Model struct {
 	rightOff           int
 	wmOff              int
 	focusRight         bool
+	hoverX             int
+	hoverY             int
+	hasHover           bool
 	notice             string
 	errMsg             string
 	busy               bool
@@ -148,7 +151,7 @@ func Run(ctx context.Context, cfg config.Config, apiURLOverride string) error {
 	if embedded != nil {
 		m.notice = "Embedded PG16 engine active on " + apiURL
 	}
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion())
 	_, err := p.Run()
 	return err
 }
@@ -263,6 +266,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	m.hoverX = msg.X
+	m.hoverY = msg.Y
+	m.hasHover = true
+
+	// Pure pointer motion only updates hover coordinates; View() renders hover highlights in a single pass.
+	if msg.Action == tea.MouseActionMotion && msg.Button == tea.MouseButtonNone {
+		return m, nil
+	}
+
 	frame := m.buildFrame()
 
 	// Mouse wheel scrolling targets whichever pane the cursor is over
