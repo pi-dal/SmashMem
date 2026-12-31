@@ -88,3 +88,92 @@ func TestZeroHookAgentKit(t *testing.T) {
 		t.Fatalf("expected both existing and smashmem servers, got: %s", string(mergedBytes))
 	}
 }
+
+func TestSeamlessInstructionsAndUpdatedSkill(t *testing.T) {
+	// 1. SeamlessInstructionsBlock returns exact 6-line bounded block.
+	block := agentkit.SeamlessInstructionsBlock()
+	if !strings.HasPrefix(block, "<!-- smashmem:begin -->") || !strings.HasSuffix(block, "<!-- smashmem:end -->") {
+		t.Fatalf("expected smashmem markers framing block, got:\n%s", block)
+	}
+	lines := strings.Split(block, "\n")
+	if len(lines) != 6 {
+		t.Fatalf("expected 6 concise lines in SeamlessInstructionsBlock, got %d:\n%s", len(lines), block)
+	}
+	for _, want := range []string{
+		"## SmashMem (Workspace Memory & Session Provenance)",
+		"<smashmem-workspace-brief>",
+		"Cl_T",
+		"**Proactive Recall (1 targeted call, skip routine turns)**",
+		"smash_recall",
+		"smashmem__recall",
+		"smash_raw",
+		"smashmem__raw",
+		"**Proactive Remember (do not wait to be asked)**",
+		"smash_remember",
+		"corrects",
+		"supersedes",
+	} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("SeamlessInstructionsBlock missing %q:\n%s", want, block)
+		}
+	}
+
+	// 2. MergeInstructionsText handles empty, append, in-place upgrade, and repeated idempotent calls.
+	fromEmpty := agentkit.MergeInstructionsText("   \n")
+	if fromEmpty != block+"\n" {
+		t.Fatalf("unexpected MergeInstructionsText on empty input:\n%q", fromEmpty)
+	}
+	if again := agentkit.MergeInstructionsText(fromEmpty); again != fromEmpty {
+		t.Fatalf("MergeInstructionsText not idempotent from empty:\n%q\nvs\n%q", again, fromEmpty)
+	}
+
+	existing := "# User Preferences\n\n- Use pnpm.\n"
+	appended := agentkit.MergeInstructionsText(existing)
+	if !strings.HasPrefix(appended, "# User Preferences\n\n- Use pnpm.\n\n<!-- smashmem:begin -->") {
+		t.Fatalf("expected clean double-newline append, got:\n%q", appended)
+	}
+	if strings.Count(appended, "<!-- smashmem:begin -->") != 1 || strings.Count(appended, "<!-- smashmem:end -->") != 1 {
+		t.Fatalf("expected single marker pair after append, got:\n%s", appended)
+	}
+	if appendedAgain := agentkit.MergeInstructionsText(appended); appendedAgain != appended {
+		t.Fatalf("MergeInstructionsText duplicated or drifted on second run:\n%q\nvs\n%q", appendedAgain, appended)
+	}
+
+	withStaleMiddle := "# Header\n\n<!-- smashmem:begin -->\n## Old Stale Guidance\n- outdated line\n<!-- smashmem:end -->\n\n# Footer\nKeep this.\n"
+	upgraded := agentkit.MergeInstructionsText(withStaleMiddle)
+	if strings.Contains(upgraded, "Old Stale Guidance") {
+		t.Fatalf("expected stale block to be replaced, got:\n%s", upgraded)
+	}
+	if !strings.Contains(upgraded, "# Header\n\n"+block+"\n\n# Footer\nKeep this.\n") {
+		t.Fatalf("expected surrounding sections preserved around upgraded block, got:\n%q", upgraded)
+	}
+	if upgradedAgain := agentkit.MergeInstructionsText(upgraded); upgradedAgain != upgraded {
+		t.Fatalf("MergeInstructionsText not idempotent after in-place replacement:\n%q\nvs\n%q", upgradedAgain, upgraded)
+	}
+
+	// 3. SKILL.md (both embedded and skills/smashmem/SKILL.md) stays byte-identical and documents both direct smash_* and Magpie smashmem__* plus proactive triggers.
+	md := agentkit.SkillMarkdown()
+	repoSkill, err := os.ReadFile(filepath.Join("..", "..", "skills", "smashmem", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("read repo skills/smashmem/SKILL.md: %v", err)
+	}
+	if string(repoSkill) != md {
+		t.Fatalf("embedded SKILL.md drifted from skills/smashmem/SKILL.md")
+	}
+	for _, want := range []string{
+		"smash_recall", "smashmem__recall",
+		"smash_raw", "smashmem__raw",
+		"smash_trace", "smashmem__trace",
+		"smash_remember", "smashmem__remember",
+		"<smashmem-workspace-brief>",
+		"compact",
+		"Proactive Recall",
+		"Proactive Remember",
+		"corrects",
+		"supersedes",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("updated SKILL.md missing %q:\n%s", want, md)
+		}
+	}
+}

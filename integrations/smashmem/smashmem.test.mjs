@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -17,6 +18,8 @@ test("page sandbox contract: zero inline scripts, zero network calls in boot tra
   assert.equal(rootPkg.magpie.hooks, "./integrations/smashmem/smashmem.hooks.mjs");
   assert.equal(rootPkg.magpie.icon, "integrations/smashmem/page/icon.png");
   assert.equal(rootPkg.magpie.page.file, "integrations/smashmem/page/index.html");
+  assert.equal(rootPkg.magpie.options.sessionBrief, true);
+  assert.equal(rootPkg.magpie.options.briefMaxBytes, 600);
 
   const pkg = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf8"));
   const html = readFileSync(join(__dirname, "page", "index.html"), "utf8");
@@ -24,6 +27,8 @@ test("page sandbox contract: zero inline scripts, zero network calls in boot tra
   const uiHtml = readFileSync(join(__dirname, "ui", "index.html"), "utf8");
 
   assert.equal(pkg.magpie.icon, "page/icon.png");
+  assert.equal(pkg.magpie.options.sessionBrief, true);
+  assert.equal(pkg.magpie.options.briefMaxBytes, 600);
   assert.equal(pkg.magpie.page.icon, "page/icon.png");
   assert.equal(pkg.magpie.page.file, "page/index.html");
   assert.deepEqual(pkg.magpie.page.service, { port: 3519, option: "pagePort" });
@@ -82,16 +87,52 @@ test("index.mjs exports strictly one default OpenCode/Magpie plugin with 4 compa
   }
 });
 
-test("gateway hook defaults to recall=false (zero automatic requests and zero prompt injection)", async () => {
+test("gateway hook defaults to recall=false and skips unbound cwd, $HOME cwd, or sessionBrief=false (zero automatic requests and zero prompt injection)", async () => {
   reset();
   let fetchCount = 0;
   const restore = mockFetch(async () => {
     fetchCount++;
-    throw new Error("should not fetch when recall is false");
+    throw new Error("should not fetch when unbound, $HOME, or sessionBrief=false");
   });
   try {
-    const reports = [];
-    const res = await onRequest(
+    // 1. Unbound request (omitted/empty cwd) -> 0 requests, 0 injection
+    const unboundReports = [];
+    const unboundRes = await onRequest(
+      { model: "claude-sonnet", messages: [{ role: "user", content: "Fix bug" }] },
+      {
+        origin: "magpie-key",
+        protocol: "chat",
+        agent: "codex",
+        query: "Fix bug",
+        options: { serverUrl: "http://127.0.0.1:14343" },
+        report: (code) => unboundReports.push(code),
+      },
+    );
+    assert.equal(unboundRes, undefined);
+    assert.equal(fetchCount, 0);
+    assert.deepEqual(unboundReports, ["unbound"]);
+
+    // 2. $HOME cwd -> 0 requests, 0 injection
+    const homeReports = [];
+    const homeRes = await onRequest(
+      { model: "claude-sonnet", messages: [{ role: "user", content: "Fix bug" }] },
+      {
+        origin: "magpie-key",
+        protocol: "chat",
+        agent: "claude",
+        cwd: homedir(),
+        query: "Fix bug",
+        options: { serverUrl: "http://127.0.0.1:14343" },
+        report: (code) => homeReports.push(code),
+      },
+    );
+    assert.equal(homeRes, undefined);
+    assert.equal(fetchCount, 0);
+    assert.deepEqual(homeReports, ["unbound"]);
+
+    // 3. Explicit sessionBrief=false on a project cwd -> 0 requests, 0 injection
+    const disabledReports = [];
+    const disabledRes = await onRequest(
       { model: "claude-sonnet", messages: [{ role: "user", content: "Fix bug" }] },
       {
         origin: "magpie-key",
@@ -99,13 +140,375 @@ test("gateway hook defaults to recall=false (zero automatic requests and zero pr
         agent: "codex",
         cwd: "/Users/dev/SmashMem",
         query: "Fix bug",
+        options: { serverUrl: "http://127.0.0.1:14343", sessionBrief: false },
+        report: (code) => disabledReports.push(code),
+      },
+    );
+    assert.equal(disabledRes, undefined);
+    assert.equal(fetchCount, 0);
+    assert.deepEqual(disabledReports, ["skipped"]);
+  } finally {
+    restore();
+  }
+});
+
+test("default sessionBrief=true injects capped <smashmem-workspace-brief> on Turn 1 and replays from cache with 0 network calls on Turn 2..N", async () => {
+  reset();
+  const calls = [];
+  const longMemoryLines = [
+    "[smash_recall] 3 memories (workspace=/Users/dev/repo)",
+    "1. mem-1 [decision] Repeatable Read Closure (closure:ok) — Always wrap closure checks in REPEATABLE READ transaction snapshots.",
+    "2. mem-2 [convention] Package Tooling (closure:ok) — Use pnpm for Node packages and uv for Python scripts across the workspace.",
+    "3. mem-3 [architecture] Layer E Hyperedges (closure:ok) — Pair every tool_call and tool_return into a single atomic hyperedge span with SHA-256 byte anchors and strict parent lineage verification so context never drifts across sessions or subagents.",
+    "4. mem-4 [fact] Extra overflow details that exceed the 600-byte micro-brief cap and must be cleanly truncated at UTF-8 boundary without breaking closing XML tags or corrupting multibyte characters like 闭合校验记忆图谱.",
+  ].join("\n");
+
+  const restore = mockFetch(async (url, init) => {
+    calls.push({
+      url: String(url),
+      headers: init.headers,
+      body: JSON.parse(init.body),
+    });
+    return new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { content: [{ type: "text", text: longMemoryLines }] },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  });
+
+  try {
+    // Turn 1: 1 smash_recall call with { workspace, all_workspaces: false, compact: true, limit: 5 }
+    const turn1Body = {
+      model: "claude-sonnet",
+      messages: [{ role: "user", content: "Inspect transaction logic" }],
+    };
+    const turn1Res = await onRequest(turn1Body, {
+      origin: "magpie-key",
+      protocol: "anthropic",
+      caller: { agent: "claude" },
+      session: "sess-brief-1",
+      cwd: "/Users/dev/repo",
+      query: "Inspect transaction logic",
+      options: { serverUrl: "http://127.0.0.1:14343" },
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "http://127.0.0.1:14343/mcp");
+    assert.equal(calls[0].headers["x-smashmem-agent"], "claude");
+    assert.equal(calls[0].headers["x-smashmem-transport"], "gateway");
+    assert.equal(calls[0].headers["x-smashmem-session"], "sess-brief-1");
+    assert.equal(calls[0].body.params.name, "smash_recall");
+    assert.deepEqual(calls[0].body.params.arguments, {
+      workspace: "/Users/dev/repo",
+      all_workspaces: false,
+      compact: true,
+      limit: 5,
+    });
+
+    assert.ok(turn1Res);
+    assert.equal(turn1Body.messages[0].content, "Inspect transaction logic", "must not mutate caller input object");
+    const enrichedFirstTurn = turn1Res.messages[0].content;
+    assert.match(enrichedFirstTurn, /<smashmem-workspace-brief>[\s\S]*<\/smashmem-workspace-brief>$/);
+    assert.match(enrichedFirstTurn, /Repeatable Read Closure/);
+    const injectedSuffix = enrichedFirstTurn.slice("Inspect transaction logic".length);
+    assert.ok(
+      Buffer.byteLength(injectedSuffix, "utf8") <= 600,
+      `expected injected brief <= 600 UTF-8 bytes, got ${Buffer.byteLength(injectedSuffix, "utf8")}`,
+    );
+
+    // Turn 2 & Turn 3 in same session: ZERO network requests, exact byte-identical replay onto allTurns[0]!
+    const turn2Res = await onRequest(
+      {
+        model: "claude-sonnet",
+        messages: [
+          { role: "user", content: "Inspect transaction logic" },
+          { role: "assistant", content: "Checked snapshot isolation." },
+          { role: "user", content: "Now write a regression test" },
+        ],
+      },
+      {
+        origin: "magpie-key",
+        protocol: "anthropic",
+        caller: { agent: "claude" },
+        session: "sess-brief-1",
+        cwd: "/Users/dev/repo",
+        query: "Now write a regression test",
         options: { serverUrl: "http://127.0.0.1:14343" },
+      },
+    );
+    assert.equal(calls.length, 1, "Turn 2 must make ZERO network requests");
+    assert.ok(turn2Res);
+    assert.equal(turn2Res.messages[0].content, enrichedFirstTurn, "Turn 1 prefix must remain 100% byte-identical");
+    assert.equal(turn2Res.messages[2].content, "Now write a regression test", "Turn 2 user message must stay untouched");
+
+    const turn3Res = await onRequest(
+      {
+        model: "claude-sonnet",
+        messages: [
+          { role: "user", content: "Inspect transaction logic" },
+          { role: "assistant", content: "Checked snapshot isolation." },
+          { role: "user", content: "Now write a regression test" },
+          { role: "assistant", content: "Added test." },
+          { role: "user", content: "Run suite" },
+        ],
+      },
+      {
+        origin: "magpie-key",
+        protocol: "anthropic",
+        caller: { agent: "claude" },
+        session: "sess-brief-1",
+        cwd: "/Users/dev/repo",
+        query: "Run suite",
+        options: { serverUrl: "http://127.0.0.1:14343" },
+      },
+    );
+    assert.equal(calls.length, 1, "Turn 3 must make ZERO network requests");
+    assert.equal(turn3Res.messages[0].content, enrichedFirstTurn);
+    assert.equal(turn3Res.messages[4].content, "Run suite");
+  } finally {
+    restore();
+  }
+});
+
+test("sessionBrief caches 0-memory workspace per session (0 bytes on Turn 1 and 0 network calls on Turn 2..N), deduplicates Pi/existing tags, and yields to recall=true", async () => {
+  reset();
+  let recallCalls = 0;
+  let lastArgs = null;
+  const restore = mockFetch(async (_url, init) => {
+    recallCalls++;
+    const rpc = JSON.parse(init.body);
+    lastArgs = rpc.params.arguments;
+    if (lastArgs.workspace === "/Users/dev/empty-repo") {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { content: [{ type: "text", text: "[smash_recall] 0 memories (workspace=/Users/dev/empty-repo)" }] },
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "[smash_recall] 1 memories (workspace=/Users/dev/repo)\n1. mem-1 [decision] Keep prefix stable (closure:ok)",
+            },
+          ],
+        },
+      }),
+      { status: 200 },
+    );
+  });
+
+  try {
+    // 1. 0-memory workspace: Turn 1 injects 0 bytes, Turn 2 makes 0 network requests!
+    const emptyTurn1 = await onRequest(
+      { model: "gpt-5", messages: [{ role: "user", content: "Bootstrap repo" }] },
+      {
+        origin: "local",
+        protocol: "chat",
+        agent: "agy",
+        session: "sess-empty",
+        cwd: "/Users/dev/empty-repo",
+        query: "Bootstrap repo",
+      },
+    );
+    assert.equal(emptyTurn1, undefined);
+    assert.equal(recallCalls, 1);
+
+    const emptyTurn2 = await onRequest(
+      {
+        model: "gpt-5",
+        messages: [
+          { role: "user", content: "Bootstrap repo" },
+          { role: "assistant", content: "Ready." },
+          { role: "user", content: "Add README" },
+        ],
+      },
+      {
+        origin: "local",
+        protocol: "chat",
+        agent: "agy",
+        session: "sess-empty",
+        cwd: "/Users/dev/empty-repo",
+        query: "Add README",
+      },
+    );
+    assert.equal(emptyTurn2, undefined);
+    assert.equal(recallCalls, 1, "0-memory session must not re-fetch on Turn 2");
+
+    // 2. Pi deduplication: caller.agent === "pi" skips gateway sessionBrief completely (0 network calls)
+    const piRes = await onRequest(
+      { model: "claude-sonnet", messages: [{ role: "user", content: "Edit file" }] },
+      {
+        origin: "magpie-key",
+        protocol: "anthropic",
+        caller: { agent: "pi" },
+        session: "sess-pi",
+        cwd: "/Users/dev/repo",
+        query: "Edit file",
+      },
+    );
+    assert.equal(piRes, undefined);
+    assert.equal(recallCalls, 1, "Pi agent must make 0 gateway sessionBrief calls");
+
+    // 3. Body already containing <smashmem-workspace-brief> (user or system) -> 0 network calls, 0 duplicate blocks
+    const preBriefedUser = await onRequest(
+      {
+        model: "claude-sonnet",
+        messages: [{ role: "user", content: "Hello\n\n<smashmem-workspace-brief>\n1. mem-x\n</smashmem-workspace-brief>" }],
+      },
+      {
+        origin: "magpie-key",
+        protocol: "anthropic",
+        caller: { agent: "codex" },
+        session: "sess-pre-user",
+        cwd: "/Users/dev/repo",
+        query: "Hello",
+      },
+    );
+    assert.equal(preBriefedUser, undefined);
+    assert.equal(recallCalls, 1);
+
+    const preBriefedSystem = await onRequest(
+      {
+        model: "claude-sonnet",
+        system: "Instructions\n<smashmem-workspace-brief>\n1. mem-x\n</smashmem-workspace-brief>",
+        messages: [{ role: "user", content: "Hello" }],
+      },
+      {
+        origin: "magpie-key",
+        protocol: "anthropic",
+        caller: { agent: "opencode" },
+        session: "sess-pre-sys",
+        cwd: "/Users/dev/repo",
+        query: "Hello",
+      },
+    );
+    assert.equal(preBriefedSystem, undefined);
+    assert.equal(recallCalls, 1);
+
+    // 4. Interaction with recall=true: recall=true takes precedence without duplicating <smashmem-workspace-brief>
+    const dynamicRecallRes = await onRequest(
+      { model: "claude-sonnet", messages: [{ role: "user", content: "Check prefix rule" }] },
+      {
+        origin: "magpie-key",
+        protocol: "anthropic",
+        caller: { agent: "opencode" },
+        session: "sess-dyn-recall",
+        cwd: "/Users/dev/repo",
+        query: "Check prefix rule",
+        options: { recall: true },
+      },
+    );
+    assert.ok(dynamicRecallRes);
+    assert.equal(recallCalls, 2);
+    assert.equal(lastArgs.query, "Check prefix rule");
+    assert.equal(lastArgs.compact, undefined);
+    assert.match(dynamicRecallRes.messages[0].content, /<smashmem-reference>/);
+    assert.doesNotMatch(dynamicRecallRes.messages[0].content, /<smashmem-workspace-brief>/);
+
+    // 5. OpenAI responses protocol (codex): Turn 1 injects onto first user item, Turn 2 replays with 0 network calls, developer-role brief deduplicates
+    const codexTurn1 = await onRequest(
+      {
+        model: "gpt-5-codex",
+        input: [
+          { role: "developer", content: "Follow repo rules." },
+          { role: "user", content: [{ type: "input_text", text: "Fix build" }] },
+        ],
+      },
+      {
+        origin: "magpie-key",
+        protocol: "responses",
+        caller: { agent: "codex" },
+        session: "sess-codex-resp",
+        cwd: "/Users/dev/repo",
+      },
+    );
+    assert.ok(codexTurn1);
+    assert.equal(recallCalls, 3);
+    assert.match(codexTurn1.input[1].content[0].text, /<smashmem-workspace-brief>/);
+
+    const codexTurn2 = await onRequest(
+      {
+        model: "gpt-5-codex",
+        input: [
+          { role: "developer", content: "Follow repo rules." },
+          { role: "user", content: [{ type: "input_text", text: "Fix build" }] },
+          { role: "assistant", content: [{ type: "output_text", text: "Fixed." }] },
+          { role: "user", content: [{ type: "input_text", text: "Run tests" }] },
+        ],
+      },
+      {
+        origin: "magpie-key",
+        protocol: "responses",
+        caller: { agent: "codex" },
+        session: "sess-codex-resp",
+        cwd: "/Users/dev/repo",
+      },
+    );
+    assert.equal(recallCalls, 3, "codex Turn 2 must make 0 network calls");
+    assert.equal(codexTurn2.input[1].content[0].text, codexTurn1.input[1].content[0].text);
+    assert.equal(codexTurn2.input[3].content[0].text, "Run tests");
+
+    const codexDevPreBriefed = await onRequest(
+      {
+        model: "gpt-5-codex",
+        input: [
+          { role: "developer", content: "Rules\n<smashmem-workspace-brief>\n1. mem-x\n</smashmem-workspace-brief>" },
+          { role: "user", content: [{ type: "input_text", text: "Hello" }] },
+        ],
+      },
+      {
+        origin: "magpie-key",
+        protocol: "responses",
+        caller: { agent: "codex" },
+        session: "sess-codex-pre",
+        cwd: "/Users/dev/repo",
+      },
+    );
+    assert.equal(codexDevPreBriefed, undefined);
+    assert.equal(recallCalls, 3);
+  } finally {
+    restore();
+  }
+});
+
+test("sessionBrief enforces briefTimeoutMs without blocking or mutating prompt on slow server", async () => {
+  reset();
+  const restore = mockFetch(
+    (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")), { once: true });
+      }),
+  );
+  try {
+    const reports = [];
+    const started = Date.now();
+    const res = await onRequest(
+      { model: "gpt-5", messages: [{ role: "user", content: "Quick check" }] },
+      {
+        origin: "local",
+        protocol: "chat",
+        agent: "codex",
+        session: "sess-slow",
+        cwd: "/Users/dev/repo",
+        options: { briefTimeoutMs: 60 },
         report: (code) => reports.push(code),
       },
     );
+    const elapsed = Date.now() - started;
     assert.equal(res, undefined);
-    assert.equal(fetchCount, 0);
-    assert.deepEqual(reports, ["skipped"]);
+    assert.ok(elapsed < 1000, `expected abort near 60ms, took ${elapsed}ms`);
+    assert.deepEqual(reports, ["unavailable"]);
   } finally {
     restore();
   }

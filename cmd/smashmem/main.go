@@ -31,7 +31,7 @@ import (
 	"github.com/pi-dal/smashmem/internal/tui"
 )
 
-var version = "0.1.17"
+var version = "0.1.23"
 
 const usageText = `SmashMem CLI — Three-Layer Graph Memory System (M0 / E / D) built on SMASH.
 
@@ -790,6 +790,7 @@ func runAgent(opts cliOpts, args []string) {
 		skillDir := fs.String("skill-dir", "", "Override target skills directory (default ~/.agents/skills)")
 		mcpFile := fs.String("mcp-file", "", "Optional JSON MCP config file to merge smashmem into")
 		useMagpie := fs.Bool("magpie", false, "Install SmashMem native Magpie plugin (tools + gateway hooks + settings page)")
+		syncInstructions := fs.Bool("instructions", true, "Sync 6-line seamless SmashMem guidance into Magpie Library Instructions when --magpie is used")
 		magpiePluginDir := fs.String("magpie-plugin-dir", "", "Path to integrations/smashmem directory (auto-detected when omitted)")
 		full := fs.Bool("full", false, "Use Full debug MCP catalog instead of 4-tool Lite profile")
 		_ = fs.Parse(rest)
@@ -836,6 +837,19 @@ func runAgent(opts cliOpts, args []string) {
 				}
 				res["magpie_registered"] = true
 				res["magpie_output"] = strings.TrimSpace(string(out))
+			}
+			if *syncInstructions {
+				curOut, err := exec.Command("magpie", "library", "instructions").Output()
+				if err == nil {
+					merged := agentkit.MergeInstructionsText(string(curOut))
+					setCmd := exec.Command("magpie", "library", "instructions", "set", "-")
+					setCmd.Stdin = strings.NewReader(merged)
+					if setOut, serr := setCmd.CombinedOutput(); serr == nil {
+						res["magpie_instructions_synced"] = true
+					} else {
+						res["magpie_instructions_error"] = strings.TrimSpace(string(setOut))
+					}
+				}
 			}
 		}
 		printResult(opts, res)

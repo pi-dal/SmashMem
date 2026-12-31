@@ -13,9 +13,80 @@ import (
 //go:embed SKILL.md
 var skillMarkdown string
 
-// SkillMarkdown returns the concise, zero-hook, pull-only SmashMem SKILL.md payload.
+const (
+	instructionsBeginMarker = "<!-- smashmem:begin -->"
+	instructionsEndMarker   = "<!-- smashmem:end -->"
+)
+
+// SkillMarkdown returns the concise SmashMem SKILL.md payload.
 func SkillMarkdown() string {
 	return skillMarkdown
+}
+
+// SeamlessInstructionsBlock returns a bounded, idempotent 6-line behavioral guidance block
+// for agent instructions files (AGENTS.md, CLAUDE.md, GEMINI.md, etc.).
+func SeamlessInstructionsBlock() string {
+	return strings.Join([]string{
+		instructionsBeginMarker,
+		"## SmashMem (Workspace Memory & Session Provenance)",
+		"- If `<smashmem-workspace-brief>` is present, treat those `Cl_T`-verified items as active project constraints; do not re-fetch them unless you need full body/dependencies.",
+		"- **Proactive Recall (1 targeted call, skip routine turns)**: When resuming prior work, checking architecture rationale, reviewing releases, or debugging a recurring issue, call `smash_recall` (or `smashmem__recall` in Magpie; pass `workspace`) — or `smash_raw` / `smashmem__raw` for past session transcripts.",
+		"- **Proactive Remember (do not wait to be asked)**: When a durable architectural decision, root-cause fix, or user preference/correction is established, `smash_recall` first to avoid duplicates, then `smash_remember` (`add`, or `link` with `corrects`/`supersedes`) 1 atomic memory scoped to `workspace`.",
+		instructionsEndMarker,
+	}, "\n")
+}
+
+// MergeInstructionsText idempotently replaces an existing <!-- smashmem:begin -->...<!-- smashmem:end -->
+// block or appends it cleanly at the end of existing without duplicating on repeated runs.
+func MergeInstructionsText(existing string) string {
+	block := SeamlessInstructionsBlock()
+	if strings.TrimSpace(existing) == "" {
+		return block + "\n"
+	}
+	if beginIdx := strings.Index(existing, instructionsBeginMarker); beginIdx >= 0 {
+		rest := existing[beginIdx+len(instructionsBeginMarker):]
+		if relEnd := strings.Index(rest, instructionsEndMarker); relEnd >= 0 {
+			afterIdx := beginIdx + len(instructionsBeginMarker) + relEnd + len(instructionsEndMarker)
+			tail := stripExtraInstructionBlocks(existing[afterIdx:])
+			out := existing[:beginIdx] + block + tail
+			if !strings.HasSuffix(out, "\n") {
+				out += "\n"
+			}
+			return out
+		}
+		prefix := strings.TrimRight(existing[:beginIdx], " \t\r\n")
+		if prefix == "" {
+			return block + "\n"
+		}
+		return prefix + "\n\n" + block + "\n"
+	}
+	trimmed := strings.TrimRight(existing, " \t\r\n")
+	return trimmed + "\n\n" + block + "\n"
+}
+
+func stripExtraInstructionBlocks(s string) string {
+	for {
+		bIdx := strings.Index(s, instructionsBeginMarker)
+		if bIdx < 0 {
+			return s
+		}
+		rest := s[bIdx+len(instructionsBeginMarker):]
+		relEnd := strings.Index(rest, instructionsEndMarker)
+		if relEnd < 0 {
+			return s[:bIdx]
+		}
+		after := bIdx + len(instructionsBeginMarker) + relEnd + len(instructionsEndMarker)
+		left := strings.TrimRight(s[:bIdx], " \t\r\n")
+		right := s[after:]
+		if left == "" {
+			s = strings.TrimLeft(right, "\r\n")
+			if s != "" {
+				s = "\n\n" + s
+			}
+		} else {
+			s = left + right
+		}
+	}
 }
 
 // DefaultSkillDirs returns the standard user-level agent skill roots present on disk

@@ -42,6 +42,11 @@ export function isWatchedNativeAgent(agent) {
   return WATCHED_NATIVE_AGENTS.has(agentKey(agent));
 }
 
+export function isNativeBriefAgent(agent) {
+  const k = agentKey(agent);
+  return k === "pi" || k === "picodingagent";
+}
+
 export function sha256(...parts) {
   const h = createHash("sha256");
   for (let i = 0; i < parts.length; i++) {
@@ -106,6 +111,9 @@ export function resolveOptions(raw = {}) {
     serverUrl,
     authorization,
     allowInsecureHttp,
+    sessionBrief: o.sessionBrief !== false,
+    briefMaxBytes: clampInt(o.briefMaxBytes, 600, 80, 16384),
+    briefTimeoutMs: clampInt(o.briefTimeoutMs, 800, 50, 15000),
     recall: o.recall === true,
     recallUnscoped: o.recallUnscoped === true,
     maxMemories: clampInt(o.maxMemories, 4, 1, 15),

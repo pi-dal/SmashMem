@@ -1,26 +1,27 @@
 ---
 name: smashmem
-description: Recall verified project decisions, search raw past agent sessions, trace provenance, or save explicit user conventions via SmashMem (pull-only, zero hooks).
+description: Recall Cl_T-verified workspace decisions, search raw past agent sessions, trace provenance, and proactively distill durable decisions or preferences via SmashMem.
 ---
 
-# SmashMem (Pull-Only Agent Memory)
+# SmashMem (Workspace Memory & Session Provenance)
 
-SmashMem captures and distills local coding-agent sessions (`pi`, `codex`, `claude`, `agy`, `atif`) out-of-band in the background. There are **no hooks** and **no startup context dumps** — query it only when past context materially helps.
+SmashMem indexes local coding-agent sessions (`pi`, `codex`, `claude`, `agy`, `atif`) in the background and serves `Cl_T` closure-verified Layer-D memories plus raw Layer-M0 session provenance.
 
-## Core Rules
+## Behavioral Triggers & Rules
 
-1. **Pull-Only**: Skip SmashMem on routine coding turns. Query only when prior architectural decisions, recurring bugs, or historical rationale matter, or when the user asks to recall/trace/remember.
-2. **Isolate by `workspace`**: Always pass the current project root as `workspace` (e.g. `"/abs/path/to/repo"`) to prevent cross-project noise. Set `all_workspaces: true` only when searching across repositories.
-3. **Never Dump Chatter**: Background watchers already ingest and distill sessions automatically. Call `smash_remember` **only** when the user explicitly states a durable decision, convention, correction, or withdrawal.
+1. **Workspace Micro-Brief (`<smashmem-workspace-brief>`)**: When present (via `smash_recall` with `compact: true`), treat those `Cl_T`-verified items as active project constraints; do not re-fetch them unless you need full body/dependencies.
+2. **Proactive Recall (1 targeted call, skip routine turns)**: When resuming prior work, checking architecture rationale, reviewing releases, or debugging a recurring issue, call `smash_recall` / `smashmem__recall` (pass `workspace`) — or `smash_raw` / `smashmem__raw` for past session transcripts.
+3. **Proactive Remember (do not wait to be asked)**: When a durable architectural decision, root-cause fix, or user preference/correction is established, call `smash_recall` / `smashmem__recall` first to deduplicate, then `smash_remember` / `smashmem__remember` (`add`, or `link` with `corrects`/`supersedes`, or `withdraw`) 1 atomic memory scoped to `workspace`. Never dump chatter.
+4. **Isolate by `workspace`**: Always pass the project root as `workspace` (e.g. `"/abs/path/to/repo"`). Set `all_workspaces: true` only for cross-repo search.
 
-## 4 Lite MCP Tools (`http://127.0.0.1:14343/mcp`, `smashmem mcp`, or Magpie `mcp__magpie`)
+## 4 Lite Tools (Direct / Pi Native `smash_*` & Magpie `smashmem__*`)
 
-> In **Magpie / Pi `codemode`**, these 4 tools are already mounted under `mcp__magpie` as `smashmem__recall`, `smashmem__raw`, `smashmem__trace`, and `smashmem__remember`.
+> Direct MCP (`http://127.0.0.1:14343/mcp`, `smashmem mcp`) and Pi native tools expose `smash_*`; **Magpie** mounts them as `smashmem__*`.
 
-- **`smash_recall`** — Search or list verified Layer-D memories (`query`, `workspace`, `unit_type`, `limit`). Automatically verifies SMASH dependency closure `Cl_T`: inlines required dependencies when healthy, and withholds broken closures fail-closed.
-- **`smash_raw`** — Search raw Layer-M0 session transcripts (`query`, `workspace`, `verbatim`, `cursor`). Defaults to 320-byte `excerpt` mode to save context; pass `verbatim: true` only for the specific projection you need in full.
-- **`smash_trace`** — Inspect causal provenance for a memory `doc` or `thread_id` (`target`, `mode`: `closure` | `history` | `backtrace` | `blast_radius` | `contrasts`).
-- **`smash_remember`** — Explicitly write (`action: "add"`), link (`action: "link"`, `link_kind`: `requires|corrects|supplements|supersedes|related`), or withdraw (`action: "withdraw"`) a Layer-D memory with `workspace`.
+- **`smash_recall` / `smashmem__recall`** — Search/list Layer-D memories (`query`, `workspace`, `all_workspaces`, `unit_type`, `limit`, `compact`). Verifies `Cl_T` closure fail-closed (`compact: true` prioritizes `decision`/`preference`/`procedure` into 1-line index entries and omits withheld closures).
+- **`smash_raw` / `smashmem__raw`** — Search raw Layer-M0 transcripts (`query`, `workspace`, `verbatim`, `exclude_source_id`, `cursor`, `limit`). Defaults to 320B `excerpt`; use `verbatim: true` only when needed.
+- **`smash_trace` / `smashmem__trace`** — Trace provenance (`target`, `mode`: `closure` | `history` | `backtrace` | `blast_radius` | `contrasts`, `artifact_id`).
+- **`smash_remember` / `smashmem__remember`** — Write (`add`), link (`link`, `link_kind`: `requires|corrects|supplements|supersedes|related`), or withdraw (`withdraw`) an atomic Layer-D memory with `workspace`.
 
 ## CLI Fallback (when MCP is not attached)
 

@@ -34,6 +34,7 @@ func (s *Server) liteToolSchemas() []map[string]any {
 			"all_workspaces": bl("Search across all projects instead of isolating to workspace"),
 			"unit_type":      str("Optional filter: decision|fact|preference|procedure|insight|plan"),
 			"limit":          num("Max memories (default 8, max 30)"),
+			"compact":        bl("Emit ultra-compact 1-line workspace index entries for session-start micro-briefing"),
 		}),
 		t("smash_raw", "Search raw M0 agent session transcripts returning compact 320B excerpts (or full text with verbatim=true).", map[string]any{
 			"query":             str("Optional FTS query; omit for recent timeline"),
@@ -70,6 +71,7 @@ func (s *Server) callSmashRecall(ctx context.Context, raw json.RawMessage) (stri
 		AllWorkspaces bool   `json:"all_workspaces"`
 		UnitType      string `json:"unit_type"`
 		Limit         int    `json:"limit"`
+		Compact       bool   `json:"compact"`
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &a); err != nil {
@@ -83,13 +85,20 @@ func (s *Server) callSmashRecall(ctx context.Context, raw json.RawMessage) (stri
 	if limit > 30 {
 		limit = 30
 	}
+	fetchLimit := limit
+	if a.Compact {
+		fetchLimit = max(limit*2, 12)
+		if fetchLimit > 30 {
+			fetchLimit = 30
+		}
+	}
 
 	mems, err := s.store.ListMemoriesWithOpts(ctx, store.ListMemoriesOptions{
 		Query:         a.Query,
 		UnitType:      a.UnitType,
 		Workspace:     a.Workspace,
 		AllWorkspaces: a.AllWorkspaces,
-		Limit:         limit,
+		Limit:         fetchLimit,
 	})
 	if err != nil {
 		return "", err
@@ -101,6 +110,28 @@ func (s *Server) callSmashRecall(ctx context.Context, raw json.RawMessage) (stri
 	}
 	if len(mems) == 0 {
 		return fmt.Sprintf("[smash_recall] 0 memories (%s)", scopeNote), nil
+	}
+
+	if a.Compact {
+		ordered := prioritizeCompactMemories(mems)
+		lines := make([]string, 0, min(limit, len(ordered)))
+		for _, m := range ordered {
+			if len(lines) >= limit {
+				break
+			}
+			del, derr := s.store.ReadDelivery(ctx, []string{m.ID})
+			if derr != nil || len(del.Withheld) > 0 {
+				continue
+			}
+			lines = append(lines, formatCompactMemoryLine(m))
+		}
+		if len(lines) == 0 {
+			return fmt.Sprintf("[smash_recall] 0 memories (%s)", scopeNote), nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "[smash_recall] %d memories (%s)\n", len(lines), scopeNote)
+		b.WriteString(strings.Join(lines, "\n"))
+		return b.String(), nil
 	}
 
 	var b strings.Builder
@@ -479,6 +510,47 @@ func normalizeGraphNodeID(target string) string {
 func compactOneLine(s string, maxBytes int) string {
 	clean := strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
 	return truncateRunes(clean, maxBytes)
+}
+
+func prioritizeCompactMemories(mems []store.Memory) []store.Memory {
+	tier1 := make([]store.Memory, 0, len(mems))
+	tier2 := make([]store.Memory, 0, len(mems))
+	for _, m := range mems {
+		switch strings.ToLower(strings.TrimSpace(m.UnitType)) {
+		case "decision", "preference", "procedure":
+			tier1 = append(tier1, m)
+		default:
+			tier2 = append(tier2, m)
+		}
+	}
+	return append(tier1, tier2...)
+}
+
+func formatCompactMemoryLine(m store.Memory) string {
+	normTitle := strings.Join(strings.Fields(strings.TrimSpace(m.Title)), " ")
+	normBody := strings.Join(strings.Fields(strings.TrimSpace(m.Body)), " ")
+	if compactTitleDistinct(normTitle, normBody) {
+		return fmt.Sprintf("- %s [%s] %s — %s", m.Doc, m.UnitType, compactOneLine(normTitle, 48), compactOneLine(normBody, 72))
+	}
+	summary := normBody
+	if summary == "" {
+		summary = normTitle
+	}
+	return fmt.Sprintf("- %s [%s] %s", m.Doc, m.UnitType, compactOneLine(summary, 96))
+}
+
+func compactTitleDistinct(normTitle, normBody string) bool {
+	if normTitle == "" || normBody == "" {
+		return false
+	}
+	if strings.EqualFold(normTitle, normBody) {
+		return false
+	}
+	tPrefix := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(normTitle, "…"), "..."))
+	if len(tPrefix) >= 24 && strings.HasPrefix(strings.ToLower(normBody), strings.ToLower(tPrefix)) {
+		return false
+	}
+	return true
 }
 
 func truncateRunes(s string, maxBytes int) string {

@@ -1,6 +1,6 @@
 {
   "name": "tools-smashmem",
-  "version": "0.1.17",
+  "version": "0.1.23",
   "private": true,
   "description": "SmashMem three-layer graph memory (M0/E/D) for Magpie: 4 closure-verified tools, opt-in workspace-scoped gateway recall, and non-duplicate session capture.",
   "type": "module",
@@ -36,6 +36,8 @@
     "hooks": "./integrations/smashmem/smashmem.hooks.mjs",
     "options": {
       "serverUrl": "http://127.0.0.1:14343",
+      "sessionBrief": true,
+      "briefMaxBytes": 600,
       "recall": false,
       "maxMemories": 4,
       "maxBytes": 2400,

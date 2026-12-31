@@ -1,8 +1,10 @@
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import {
   SmashFailure,
   agentKey,
   callMCPTool,
+  isNativeBriefAgent,
   isWatchedNativeAgent,
   keyName,
   postCapture,
@@ -15,6 +17,8 @@ import {
   SECRET_RE,
   extractConversation,
   formatReferenceBlock,
+  formatWorkspaceBriefBlock,
+  hasExistingSmashContext,
   inspectUserTurns,
   selectTargetTurn,
   systemTextOf,
@@ -25,11 +29,13 @@ const MAX_TURNS = 128;
 const MAX_QUERY_CHARS = 2000;
 
 const sticky = new Map();
+const sessionBriefs = new Map();
 const unavailable = new Map();
 const capturedHashes = new Map();
 
 export function reset() {
   sticky.clear();
+  sessionBriefs.clear();
   unavailable.clear();
   capturedHashes.clear();
 }
@@ -81,6 +87,13 @@ async function handleRequest(body, ctx) {
   const isOther = ctx.origin === "remote" || ctx.origin === "gateway-key";
 
   const allowRecall = o.recall && !isSkippedAgent && !isSkippedKey && (isOwn || (isOther && o.recallRemote));
+  const allowBrief =
+    !allowRecall &&
+    o.sessionBrief &&
+    !isSkippedAgent &&
+    !isSkippedKey &&
+    !(o.skipWatchedAgents && isNativeBriefAgent(agent)) &&
+    (isOwn || (isOther && o.recallRemote));
   const allowCapture =
     o.capture &&
     !isSkippedAgent &&
@@ -88,7 +101,7 @@ async function handleRequest(body, ctx) {
     !(o.skipWatchedAgents && isWatchedNativeAgent(agent)) &&
     (isOwn || (isOther && o.captureRemote));
 
-  if (!allowRecall && !allowCapture) {
+  if (!allowRecall && !allowBrief && !allowCapture) {
     ctx.report?.("skipped");
     return undefined;
   }
@@ -112,6 +125,89 @@ async function handleRequest(body, ctx) {
       workspace,
       firstQuery: typeof ctx.query === "string" ? ctx.query.trim() : "",
     };
+  }
+
+  if (allowBrief) {
+    const rawHome = homedir();
+    const homeDir = rawHome ? resolve(rawHome) : "";
+    if (!workspace || (homeDir && workspace === homeDir)) {
+      ctx.report?.("unbound");
+      return undefined;
+    }
+    if (!probeTurns.length || hasExistingSmashContext(body, ctx.protocol, probeTurns)) {
+      ctx.report?.("skipped");
+      return undefined;
+    }
+
+    const svcKey = serviceKey(o);
+    const briefSessionSeed = (typeof ctx.session === "string" && ctx.session.trim()) || sha256(probeTurns[0].text);
+    const convKey = sha256(svcKey, agent, ctx.origin ?? "", ctx.protocol ?? "", briefSessionSeed, workspace);
+
+    if (sessionBriefs.has(convKey)) {
+      const cached = lruGetOrCreate(sessionBriefs, convKey, () => ({ block: "" }), MAX_SESSIONS);
+      if (!cached.block) {
+        ctx.report?.("empty", 0);
+        return undefined;
+      }
+      const cloned = structuredClone(body);
+      const allTurns = inspectUserTurns(cloned, ctx.protocol);
+      if (!allTurns.length) {
+        ctx.report?.("skipped");
+        return undefined;
+      }
+      allTurns[0].append(cached.block);
+      ctx.report?.("ready", Buffer.byteLength(cached.block, "utf8"));
+      return cloned;
+    }
+
+    if ((unavailable.get(svcKey) ?? 0) > Date.now()) {
+      ctx.report?.("unavailable");
+      return undefined;
+    }
+
+    let recallText = "";
+    try {
+      recallText = await callMCPTool(
+        o,
+        "smash_recall",
+        {
+          workspace,
+          all_workspaces: false,
+          compact: true,
+          limit: 5,
+        },
+        {
+          signal: ctx.signal,
+          timeoutMs: o.briefTimeoutMs,
+          agent: agent || "magpie",
+          transport: "gateway",
+          session: typeof ctx.session === "string" ? ctx.session : "",
+        },
+      );
+    } catch (err) {
+      if (!ctx.signal?.aborted && err instanceof SmashFailure && err.code === "unavailable") {
+        unavailable.set(svcKey, Date.now() + o.recallBackoffMs);
+      }
+      ctx.report?.(err instanceof SmashFailure ? err.code : "unavailable");
+      return undefined;
+    }
+
+    const block = formatWorkspaceBriefBlock(recallText, o.briefMaxBytes);
+    lruGetOrCreate(sessionBriefs, convKey, () => ({ block }), MAX_SESSIONS);
+    if (!block) {
+      ctx.report?.("empty", 0);
+      return undefined;
+    }
+
+    const cloned = structuredClone(body);
+    const allTurns = inspectUserTurns(cloned, ctx.protocol);
+    if (!allTurns.length) {
+      ctx.report?.("skipped");
+      return undefined;
+    }
+    allTurns[0].append(block);
+    ctx.report?.("ready", Buffer.byteLength(block, "utf8"));
+    return cloned;
   }
 
   if (!allowRecall) {
