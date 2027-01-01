@@ -215,7 +215,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest, prof Profile) (rp
 				},
 				"serverInfo": map[string]any{
 					"name":    "smashmem",
-					"version": "0.1.31",
+					"version": "0.1.32",
 				},
 			},
 		}, true

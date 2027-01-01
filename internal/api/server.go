@@ -135,7 +135,7 @@ func (s *Server) routes() {
 				writeJSON(w, 503, map[string]any{
 					"status":  "degraded",
 					"service": "smashmemd",
-					"version": "0.1.31",
+					"version": "0.1.32",
 					"scope":   s.store.Scope(),
 					"db_ok":   false,
 					"error":   err.Error(),
@@ -154,7 +154,7 @@ func (s *Server) routes() {
 		writeJSON(w, 200, map[string]any{
 			"status":           "ok",
 			"service":          "smashmemd",
-			"version":          "0.1.31",
+			"version":          "0.1.32",
 			"scope":            scope,
 			"postgres_version": s.pgVersion,
 			"watching":         watching,
@@ -331,7 +331,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"status":            "ok",
 		"service":           "smashmemd",
-		"version":           "0.1.31",
+		"version":           "0.1.32",
 		"api_url":           s.cfg.APIBaseURL(),
 		"docs_url":          s.cfg.APIBaseURL() + "/docs",
 		"openapi_url":       s.cfg.APIBaseURL() + "/openapi.json",
