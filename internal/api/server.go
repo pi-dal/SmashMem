@@ -135,7 +135,7 @@ func (s *Server) routes() {
 				writeJSON(w, 503, map[string]any{
 					"status":  "degraded",
 					"service": "smashmemd",
-					"version": "0.1.29",
+					"version": "0.1.30",
 					"scope":   s.store.Scope(),
 					"db_ok":   false,
 					"error":   err.Error(),
@@ -154,7 +154,7 @@ func (s *Server) routes() {
 		writeJSON(w, 200, map[string]any{
 			"status":           "ok",
 			"service":          "smashmemd",
-			"version":          "0.1.29",
+			"version":          "0.1.30",
 			"scope":            scope,
 			"postgres_version": s.pgVersion,
 			"watching":         watching,
@@ -329,21 +329,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"status":           "ok",
-		"service":          "smashmemd",
-		"version":          "0.1.29",
-		"api_url":          s.cfg.APIBaseURL(),
-		"docs_url":         s.cfg.APIBaseURL() + "/docs",
+		"status":            "ok",
+		"service":           "smashmemd",
+		"version":           "0.1.30",
+		"api_url":           s.cfg.APIBaseURL(),
+		"docs_url":          s.cfg.APIBaseURL() + "/docs",
 		"openapi_url":       s.cfg.APIBaseURL() + "/openapi.json",
 		"mcp_http_url":      s.cfg.APIBaseURL() + "/mcp",
 		"mcp_full_http_url": s.cfg.APIBaseURL() + "/mcp/full",
 		"postgres_version":  s.pgVersion,
-		"watching":         s.importers.IsWatching(),
-		"llm":              s.llm.Status(),
-		"sync":             s.syncer.Status(),
-		"adapters":         s.store.ListAdapterInfo(),
-		"analyzers":        s.store.ListAnalyzers(),
-		"stats":            st,
+		"watching":          s.importers.IsWatching(),
+		"llm":               s.llm.Status(),
+		"sync":              s.syncer.Status(),
+		"adapters":          s.store.ListAdapterInfo(),
+		"analyzers":         s.store.ListAnalyzers(),
+		"stats":             st,
 	})
 }
 

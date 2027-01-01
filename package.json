@@ -1,6 +1,6 @@
 {
   "name": "tools-smashmem",
-  "version": "0.1.29",
+  "version": "0.1.30",
   "private": true,
   "description": "SmashMem three-layer graph memory (M0/E/D) for Magpie: 4 closure-verified tools, opt-in workspace-scoped gateway recall, and non-duplicate session capture.",
   "type": "module",
