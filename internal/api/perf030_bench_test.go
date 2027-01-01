@@ -679,8 +679,8 @@ func seedPerf030RealisticDataset(t *testing.T) *perf030Fixture {
 		}
 	}
 
-	if _, err := pool.Exec(ctx, `ANALYZE`); err != nil {
-		t.Fatalf("ANALYZE: %v", err)
+	if _, err := pool.Exec(ctx, `VACUUM ANALYZE`); err != nil {
+		t.Fatalf("VACUUM ANALYZE: %v", err)
 	}
 
 	cfg := config.Default()
