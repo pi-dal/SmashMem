@@ -197,7 +197,7 @@ func TestEvaluateWriteGuardP1ExactMVCCBoundedAllocsAndCrossProcessParity(t *test
 			kind = pgstore.Related
 		}
 		linkRows = append(linkRows, []any{
-			scope, fmt.Sprintf("p1-mem-%05d", i+1), revOf(i+1), "e1",
+			scope, fmt.Sprintf("p1-mem-%05d", i+1), revOf(i + 1), "e1",
 			kind, fmt.Sprintf("p1-mem-%05d", i), revOf(i), "e1",
 		})
 	}

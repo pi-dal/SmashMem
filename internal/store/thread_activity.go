@@ -107,23 +107,23 @@ type ThreadStepsPageOptions struct {
 // ThreadStepsPageResult carries one verified window of session steps plus
 // session-level summary counters and optional initial thread header + hits.
 type ThreadStepsPageResult struct {
-	ThreadID         string       `json:"thread_id"`
-	SourceID         string       `json:"source_id"`
-	SessionID        string       `json:"session_id"`
-	RevisionToken    string       `json:"revision_token"`
-	VersionChanged   bool         `json:"version_changed,omitempty"`
-	Thread           *Thread      `json:"thread,omitempty"`
-	SmashHits        []AgentHit   `json:"smash_hits,omitempty"`
-	Steps            []ThreadStep `json:"steps"`
-	TotalSteps       int          `json:"total_steps"`
-	FilteredSteps    int          `json:"filtered_steps"`
-	Offset           int          `json:"offset"`
-	Limit            int          `json:"limit"`
-	HasMore          bool         `json:"has_more"`
-	MsgCount         int          `json:"msg_count"`
-	ToolCount        int          `json:"tool_count"`
-	SmashStepCount   int          `json:"smash_step_count"`
-	M0Anchored       bool         `json:"m0_anchored"`
+	ThreadID       string       `json:"thread_id"`
+	SourceID       string       `json:"source_id"`
+	SessionID      string       `json:"session_id"`
+	RevisionToken  string       `json:"revision_token"`
+	VersionChanged bool         `json:"version_changed,omitempty"`
+	Thread         *Thread      `json:"thread,omitempty"`
+	SmashHits      []AgentHit   `json:"smash_hits,omitempty"`
+	Steps          []ThreadStep `json:"steps"`
+	TotalSteps     int          `json:"total_steps"`
+	FilteredSteps  int          `json:"filtered_steps"`
+	Offset         int          `json:"offset"`
+	Limit          int          `json:"limit"`
+	HasMore        bool         `json:"has_more"`
+	MsgCount       int          `json:"msg_count"`
+	ToolCount      int          `json:"tool_count"`
+	SmashStepCount int          `json:"smash_step_count"`
+	M0Anchored     bool         `json:"m0_anchored"`
 }
 
 // ThreadStepDetailResult carries one on-demand full untruncated step body.

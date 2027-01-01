@@ -135,15 +135,15 @@ func seedPerf030RealisticDataset(t *testing.T) *perf030Fixture {
 	fix.megaSources = incSources
 
 	type projSpec struct {
-		id          string
-		sourceID    string
-		parent      any
-		start       int
-		end         int
-		digest      []byte
-		body        string
-		useShared   bool
-		bodySHA     []byte
+		id        string
+		sourceID  string
+		parent    any
+		start     int
+		end       int
+		digest    []byte
+		body      string
+		useShared bool
+		bodySHA   []byte
 	}
 	type artSpec struct {
 		sessionID string
@@ -570,7 +570,7 @@ func seedPerf030RealisticDataset(t *testing.T) *perf030Fixture {
 			kind = pgstore.Related
 		}
 		linkRows = append(linkRows, []any{
-			scope, fmt.Sprintf("mem-d-%05d", i+1), revOf(i+1), "e1",
+			scope, fmt.Sprintf("mem-d-%05d", i+1), revOf(i + 1), "e1",
 			kind, fmt.Sprintf("mem-d-%05d", i), revOf(i), "e1",
 		})
 	}

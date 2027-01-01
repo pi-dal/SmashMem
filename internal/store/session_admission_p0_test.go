@@ -876,10 +876,11 @@ func TestSessionSameTxMultiUpdateAndEvenChunkMultiplicityFailClosed(t *testing.T
 	incEnds := make([]int, numSrcs)
 	projRows := make([][]any, 0, totalArts+32)
 	artRows := make([][]any, 0, totalArts)
+	linePad := strings.Repeat("x", 320) // 200 lines * ~385 B = ~77 KB > 65,536 B so all 12 sources share full chunk 0
 	for i := 0; i < totalArts; i++ {
 		si := i / artsPer
 		srcID := fmt.Sprintf("src-ev-%02d", si)
-		line := fmt.Sprintf("[user step=%d] exact tuple MVCC verification payload line %05d\n", i+1, i+1)
+		line := fmt.Sprintf("[user step=%d] exact tuple MVCC verification payload line %05d %s\n", i+1, i+1, linePad)
 		st := raw.Len()
 		raw.WriteString(line)
 		en := raw.Len()
@@ -988,6 +989,32 @@ func TestSessionSameTxMultiUpdateAndEvenChunkMultiplicityFailClosed(t *testing.T
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
+
+	if len(firstChunkOrig) != chunkSz {
+		t.Fatalf("fixture defect: firstChunkOrig len=%d, want full %d B block", len(firstChunkOrig), chunkSz)
+	}
+	var sharedChunk0Sources int
+	if err := pool.QueryRow(ctx,
+		`SELECT COUNT(DISTINCT source_id) FROM pm_source_chunk_refs WHERE scope = $1 AND chunk_idx = 0 AND chunk_sha256 = $2`,
+		scope, firstChunkSHA,
+	).Scan(&sharedChunk0Sources); err != nil {
+		t.Fatalf("count shared chunk 0 sources: %v", err)
+	}
+	if sharedChunk0Sources != numSrcs {
+		t.Fatalf("fixture defect: firstChunkSHA shared by %d distinct sources at chunk_idx=0, want %d (first source must exceed %d B)",
+			sharedChunk0Sources, numSrcs, chunkSz)
+	}
+	var tailByteStart int
+	if err := pool.QueryRow(ctx,
+		`SELECT byte_start FROM pm_projections WHERE scope = $1 AND projection_id = 'p-ev-02399'`,
+		scope,
+	).Scan(&tailByteStart); err != nil {
+		t.Fatalf("query tail projection byte_start: %v", err)
+	}
+	if tailByteStart < chunkSz {
+		t.Fatalf("fixture defect: tail step p-ev-02399 byte_start=%d overlaps chunk 0 (< %d)", tailByteStart, chunkSz)
+	}
+
 	if err := s.UpsertThread(ctx, store.Thread{
 		ThreadID: tid, SourceKind: "pi", SourceID: "src-ev-11", SessionID: sessID,
 		Title: "Even Chunk Multiplicity Session", Workspace: "/tmp/ws-ev",
@@ -1117,5 +1144,3 @@ func TestSessionSameTxMultiUpdateAndEvenChunkMultiplicityFailClosed(t *testing.T
 		t.Fatalf("expected ErrThreadWithheld after cross-process prefix withdrawal, got %v", err)
 	}
 }
-
-
