@@ -1389,17 +1389,21 @@ func (s *Store) admittedProjections(ctx context.Context, ids []string) (map[stri
 
 // ThreadStep is an enriched Layer-E / M0 conversation turn for rich GUI & TUI session previews.
 type ThreadStep struct {
-	ID           string        `json:"id"`
-	Step         int           `json:"step"`
-	Role         string        `json:"role"` // user | assistant | tool_call | tool_return | system
-	Kind         string        `json:"kind"` // message | tool_call | tool_return | checkpoint
-	ToolName     string        `json:"tool_name,omitempty"`
-	Body         string        `json:"body"`
-	InlineSkills []InlineSkill `json:"inline_skills,omitempty"`
-	ProjectionID string        `json:"projection_id,omitempty"`
-	ByteStart    int           `json:"byte_start"`
-	ByteEnd      int           `json:"byte_end"`
-	Digest       string        `json:"digest,omitempty"`
+	ID            string        `json:"id"`
+	Index         int           `json:"index,omitempty"`
+	Step          int           `json:"step"`
+	Role          string        `json:"role"` // user | assistant | tool_call | tool_return | system
+	Kind          string        `json:"kind"` // message | tool_call | tool_return | checkpoint
+	ToolName      string        `json:"tool_name,omitempty"`
+	Body          string        `json:"body"`
+	BodyTruncated bool          `json:"body_truncated,omitempty"`
+	BodyBytes     int           `json:"body_bytes,omitempty"`
+	BodyLines     int           `json:"body_lines,omitempty"`
+	InlineSkills  []InlineSkill `json:"inline_skills,omitempty"`
+	ProjectionID  string        `json:"projection_id,omitempty"`
+	ByteStart     int           `json:"byte_start"`
+	ByteEnd       int           `json:"byte_end"`
+	Digest        string        `json:"digest,omitempty"`
 }
 
 // GetThreadSteps returns ordered, role-enriched conversation turns joined with M0 byte anchors.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -201,24 +202,40 @@ type application struct {
 	memLinkDst     string
 
 	// Threads (M0 + E)
-	threads          []store.Thread
-	threadFilter     string
-	threadListSearch string
-	threadPage       int // zero-based
-	threadTotal      int
-	threadCapped     bool
-	threadLoading    bool
-	threadVerified   bool
-	threadRequest    uint64
-	threadMsgSearch  string
-	threadShowTools  bool
-	threadShowProv   bool
-	expandedTools    map[string]bool
-	selectedThread   *store.Thread
-	threadArtifacts  []pgstore.HGArtifact
-	threadSteps      []store.ThreadStep
-	threadSmashHits  []store.AgentHit
-	lastImportReport *importers.ImportReport
+	threads              []store.Thread
+	threadFilter         string
+	threadListSearch     string
+	threadPage           int // zero-based
+	threadTotal          int
+	threadCapped         bool
+	threadLoading        bool
+	threadLoadingMore    bool
+	threadVerified       bool
+	threadRequest        uint64
+	threadCancel         context.CancelFunc
+	threadActivityToken  string
+	threadTotalSteps     int
+	threadFilteredSteps  int
+	threadMsgCount       int
+	threadToolCount      int
+	threadSmashStepCount int
+	threadM0Anchored     bool
+	threadHasMore        bool
+	threadSelectedRow    int
+	threadListState      ui.ListState
+	threadMsgSearch      string
+	threadShowTools      bool
+	threadShowProv       bool
+	expandedTools        map[string]bool
+	threadStepBodies     map[string]string
+	threadStepLoading    map[string]bool
+	threadStepErr        map[string]string
+	threadBodyCancels    map[string]context.CancelFunc
+	selectedThread       *store.Thread
+	threadArtifacts      []pgstore.HGArtifact
+	threadSteps          []store.ThreadStep
+	threadSmashHits      []store.AgentHit
+	lastImportReport     *importers.ImportReport
 
 	// Live Agent Hit Flow (Agents page & active trace correlation)
 	agentHitFeed         store.AgentHitFeed
@@ -297,9 +314,14 @@ func newApplication(apiURL string) *application {
 		connectorTab:    "AI Tools",
 		aiModelTab:      "Magpie",
 		modelGroup:      "Recommended",
-		threadShowTools: true,
-		agentHitDays:    7,
-		expandedTools:   map[string]bool{},
+		threadShowTools:   true,
+		threadSelectedRow: -1,
+		agentHitDays:      7,
+		expandedTools:     map[string]bool{},
+		threadStepBodies:  map[string]string{},
+		threadStepLoading: map[string]bool{},
+		threadStepErr:     map[string]string{},
+		threadBodyCancels: map[string]context.CancelFunc{},
 		apiMethod:       "GET",
 		guardToolInput:  "restore_snapshot",
 		guardArgInput:   "cluster=db1",
@@ -591,8 +613,18 @@ func (a *application) moveTo(index int) {
 	a.clearAnalysis()
 	a.collectionQuery = dest.collectionQuery
 	a.searchOpen = false
+	a.cancelThreadRequests()
 	a.threadRequest++
 	a.threadSteps, a.threadArtifacts, a.threadSmashHits = nil, nil, nil
+	a.threadStepBodies = map[string]string{}
+	a.threadStepLoading = map[string]bool{}
+	a.threadStepErr = map[string]string{}
+	a.threadActivityToken = ""
+	a.threadTotalSteps, a.threadFilteredSteps = 0, 0
+	a.threadMsgCount, a.threadToolCount, a.threadSmashStepCount = 0, 0, 0
+	a.threadM0Anchored, a.threadHasMore, a.threadLoadingMore = false, false, false
+	a.threadSelectedRow = -1
+	a.threadListState = ui.ListState{}
 	a.threadMsgSearch = ""
 	a.errMsg = ""
 	a.jobsOpen = false
@@ -670,7 +702,7 @@ func (a *application) startLiveActivityPoller() {
 				if !a.livePollActive.Load() {
 					continue
 				}
-				var curPage, agFilter, agQuery, tid string
+				var curPage, agFilter, agQuery, tid, sinceTok, curSessID string
 				var agDays int
 				var online, thVerified bool
 				var pageReq, threadReq uint64
@@ -684,8 +716,10 @@ func (a *application) startLiveActivityPoller() {
 					agFilter = a.agentHitAgent
 					agQuery = a.agentHitQuery
 					agDays = a.agentHitDays
+					sinceTok = a.threadActivityToken
 					if a.selectedThread != nil {
 						tid = a.selectedThread.ThreadID
+						curSessID = a.selectedThread.SessionID
 					}
 					close(doneSnap)
 				}
@@ -728,20 +762,9 @@ func (a *application) startLiveActivityPoller() {
 						})
 					}
 				} else if curPage == pageThreads && tid != "" && thVerified {
-					var detail struct {
-						Thread    store.Thread     `json:"thread"`
-						SmashHits []store.AgentHit `json:"smash_hits"`
-					}
-					if err := a.getJSON("/api/v1/threads/"+url.PathEscape(tid), &detail); err == nil {
-						a.post(func() {
-							if a.page == pageThreads && a.threadVerified && a.threadRequest == threadReq &&
-								a.selectedThread != nil && a.selectedThread.ThreadID == tid {
-								a.selectedThread.SmashCallCount = detail.Thread.SmashCallCount
-								a.selectedThread.LastSmashOutcome = detail.Thread.LastSmashOutcome
-								a.threadSmashHits = detail.SmashHits
-							}
-						})
-					}
+					pollCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = a.pollThreadActivityWithToken(pollCtx, tid, threadReq, sinceTok, curSessID)
+					cancel()
 				}
 			}
 		}()
@@ -1231,45 +1254,445 @@ func (a *application) addMemoryAction() {
 	}()
 }
 
-const threadPageSize = 20
+const (
+	threadPageSize      = 20
+	threadStepPageSize  = 60
+	threadToolPreviewB  = 4096
+)
 
 func (a *application) showThreadPage(page int) {
 	a.threadPage = page
 	a.refreshThreads()
 }
 
-// Snapshot the UI state before starting I/O. A newer search or navigation
-// invalidates both successes and errors from older requests.
-func (a *application) refreshThreads() {
+func (a *application) cancelThreadRequests() {
+	if a.threadCancel != nil {
+		a.threadCancel()
+		a.threadCancel = nil
+	}
+	for id, cancel := range a.threadBodyCancels {
+		if cancel != nil {
+			cancel()
+		}
+		delete(a.threadBodyCancels, id)
+	}
+}
+
+func (a *application) clearWithheldThread(msg string) {
+	a.cancelThreadRequests()
+	a.threadRequest++
+	a.threadLoading = false
+	a.threadLoadingMore = false
+	a.threadVerified = false
+	a.threadSteps, a.threadArtifacts, a.threadSmashHits = nil, nil, nil
+	a.threadStepBodies = map[string]string{}
+	a.threadStepLoading = map[string]bool{}
+	a.threadStepErr = map[string]string{}
+	a.expandedTools = map[string]bool{}
+	a.threadActivityToken = ""
+	a.threadTotalSteps, a.threadFilteredSteps = 0, 0
+	a.threadMsgCount, a.threadToolCount, a.threadSmashStepCount = 0, 0, 0
+	a.threadM0Anchored, a.threadHasMore = false, false
+	a.threadSelectedRow = -1
+	a.threadListState = ui.ListState{}
+	a.errMsg = msg
+}
+
+func isRouteNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.HasPrefix(msg, "HTTP 404:") && strings.Contains(msg, "404 page not found")
+}
+
+func isWithheldOrMissingErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.HasPrefix(err.Error(), "HTTP 404:") && !isRouteNotFoundErr(err)
+}
+
+func (a *application) pollThreadActivityOnce(ctx context.Context, tid string, threadReq uint64) error {
+	sinceTok := a.threadActivityToken
+	curSessID := ""
+	if a.selectedThread != nil {
+		curSessID = a.selectedThread.SessionID
+	}
+	return a.pollThreadActivityWithToken(ctx, tid, threadReq, sinceTok, curSessID)
+}
+
+func (a *application) pollThreadActivityWithToken(ctx context.Context, tid string, threadReq uint64, sinceTok, curSessID string) error {
+	path := fmt.Sprintf("/api/v1/threads/%s/activity?limit=40&since_token=%s",
+		url.PathEscape(tid), url.QueryEscape(sinceTok))
+	var act store.ThreadActivityResult
+	err := a.getJSONCtx(ctx, path, &act)
+	if err != nil {
+		if isWithheldOrMissingErr(err) {
+			a.post(func() {
+				if a.page == pageThreads && a.threadRequest == threadReq &&
+					a.selectedThread != nil && a.selectedThread.ThreadID == tid {
+					a.clearWithheldThread("Conversation unavailable. The source may have been withdrawn.")
+				}
+			})
+		}
+		return err
+	}
+	a.post(func() {
+		if a.page != pageThreads || !a.threadVerified || a.threadRequest != threadReq ||
+			a.selectedThread == nil || a.selectedThread.ThreadID != tid {
+			return
+		}
+		a.threadActivityToken = act.RevisionToken
+		a.selectedThread.SmashCallCount = act.SmashCallCount
+		a.selectedThread.LastSmashOutcome = act.LastSmashOutcome
+		a.selectedThread.TurnCount = act.TurnCount
+		a.selectedThread.ArtifactCount = act.ArtifactCount
+		if !act.Unchanged {
+			a.threadSmashHits = act.SmashHits
+		}
+		if act.SessionID != "" && curSessID != "" && act.SessionID != curSessID {
+			a.refreshThreads()
+		}
+	})
+	return nil
+}
+
+func (a *application) setThreadMsgSearch(q string) {
+	a.threadMsgSearch = q
+	if a.selectedThread == nil || !a.threadVerified {
+		return
+	}
+	a.reloadThreadStepsWindow()
+}
+
+func (a *application) toggleThreadTools() {
+	a.threadShowTools = !a.threadShowTools
+	if a.selectedThread == nil || !a.threadVerified {
+		return
+	}
+	a.reloadThreadStepsWindow()
+}
+
+func (a *application) jumpThreadSearchMatch(delta int) {
+	if len(a.threadSteps) == 0 {
+		return
+	}
+	next := a.threadSelectedRow + delta
+	if a.threadSelectedRow < 0 {
+		if delta >= 0 {
+			next = 0
+		} else {
+			next = len(a.threadSteps) - 1
+		}
+	} else {
+		next = (next%len(a.threadSteps) + len(a.threadSteps)) % len(a.threadSteps)
+	}
+	a.threadSelectedRow = next
+	a.threadListState.ScrollTo(next, ui.Center)
+}
+
+func (a *application) reloadThreadStepsWindow() {
+	if a.selectedThread == nil {
+		return
+	}
+	a.cancelThreadRequests()
 	a.threadRequest++
 	request := a.threadRequest
 	a.threadLoading = true
+	a.threadLoadingMore = false
+	a.threadSelectedRow = -1
+	a.threadListState = ui.ListState{}
+	reqCtx, cancel := context.WithCancel(context.Background())
+	a.threadCancel = cancel
+
+	tid := a.selectedThread.ThreadID
+	sid := a.selectedThread.SessionID
+	q := strings.TrimSpace(a.threadMsgSearch)
+	includeTools := a.threadShowTools
+	path := fmt.Sprintf("/api/v1/threads/%s/steps?offset=0&limit=%d&include_tools=%s&preview_bytes=%d&include_thread=0&session_id=%s&q=%s",
+		url.PathEscape(tid), threadStepPageSize, bool01(includeTools), threadToolPreviewB, url.QueryEscape(sid), url.QueryEscape(q))
+
+	go func() {
+		var page store.ThreadStepsPageResult
+		err := a.getJSONCtx(reqCtx, path, &page)
+		a.post(func() {
+			if request != a.threadRequest {
+				return
+			}
+			a.threadLoading = false
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
+				if isWithheldOrMissingErr(err) {
+					a.clearWithheldThread("Conversation unavailable. The source may have been withdrawn.")
+					return
+				}
+				if !isRouteNotFoundErr(err) {
+					a.errMsg = err.Error()
+				}
+				return
+			}
+			if page.VersionChanged {
+				a.refreshThreads()
+				return
+			}
+			a.threadSteps = page.Steps
+			a.threadTotalSteps = page.TotalSteps
+			a.threadFilteredSteps = page.FilteredSteps
+			a.threadMsgCount = page.MsgCount
+			a.threadToolCount = page.ToolCount
+			a.threadSmashStepCount = page.SmashStepCount
+			a.threadM0Anchored = page.M0Anchored
+			a.threadHasMore = page.HasMore
+			if page.RevisionToken != "" {
+				a.threadActivityToken = page.RevisionToken
+			}
+			if q != "" && len(a.threadSteps) > 0 {
+				a.threadSelectedRow = 0
+			}
+		})
+	}()
+}
+
+func (a *application) loadMoreThreadSteps() {
+	if a.selectedThread == nil || !a.threadVerified || !a.threadHasMore || a.threadLoading || a.threadLoadingMore {
+		return
+	}
+	a.threadLoadingMore = true
+	request := a.threadRequest
+	reqCtx, cancel := context.WithCancel(context.Background())
+	prevCancel := a.threadCancel
+	a.threadCancel = func() {
+		cancel()
+		if prevCancel != nil {
+			prevCancel()
+		}
+	}
+
+	tid := a.selectedThread.ThreadID
+	sid := a.selectedThread.SessionID
+	offset := len(a.threadSteps)
+	q := strings.TrimSpace(a.threadMsgSearch)
+	includeTools := a.threadShowTools
+	path := fmt.Sprintf("/api/v1/threads/%s/steps?offset=%d&limit=%d&include_tools=%s&preview_bytes=%d&include_thread=0&session_id=%s&q=%s",
+		url.PathEscape(tid), offset, threadStepPageSize, bool01(includeTools), threadToolPreviewB, url.QueryEscape(sid), url.QueryEscape(q))
+
+	go func() {
+		var page store.ThreadStepsPageResult
+		err := a.getJSONCtx(reqCtx, path, &page)
+		a.post(func() {
+			if request != a.threadRequest {
+				return
+			}
+			a.threadLoadingMore = false
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
+				if isWithheldOrMissingErr(err) {
+					a.clearWithheldThread("Conversation unavailable. The source may have been withdrawn.")
+					return
+				}
+				return
+			}
+			if page.VersionChanged {
+				a.refreshThreads()
+				return
+			}
+			seen := make(map[string]struct{}, len(a.threadSteps))
+			for _, st := range a.threadSteps {
+				seen[st.ID] = struct{}{}
+			}
+			for _, st := range page.Steps {
+				if _, dup := seen[st.ID]; !dup {
+					a.threadSteps = append(a.threadSteps, st)
+				}
+			}
+			a.threadTotalSteps = page.TotalSteps
+			a.threadFilteredSteps = page.FilteredSteps
+			a.threadHasMore = page.HasMore
+			if page.RevisionToken != "" {
+				a.threadActivityToken = page.RevisionToken
+			}
+		})
+	}()
+}
+
+func (a *application) toggleThreadToolStep(st store.ThreadStep) {
+	next := !a.expandedTools[st.ID]
+	a.expandedTools[st.ID] = next
+	if !next || !st.BodyTruncated || a.selectedThread == nil || !a.threadVerified {
+		return
+	}
+	if _, loaded := a.threadStepBodies[st.ID]; loaded || a.threadStepLoading[st.ID] {
+		return
+	}
+	a.threadStepLoading[st.ID] = true
+	delete(a.threadStepErr, st.ID)
+	if prev, ok := a.threadBodyCancels[st.ID]; ok && prev != nil {
+		prev()
+	}
+	reqCtx, cancel := context.WithCancel(context.Background())
+	a.threadBodyCancels[st.ID] = cancel
+
+	request := a.threadRequest
+	tid := a.selectedThread.ThreadID
+	sid := a.selectedThread.SessionID
+	stepID := st.ID
+	path := fmt.Sprintf("/api/v1/threads/%s/steps/%s?session_id=%s",
+		url.PathEscape(tid), url.PathEscape(stepID), url.QueryEscape(sid))
+
+	go func() {
+		var out store.ThreadStepDetailResult
+		err := a.getJSONCtx(reqCtx, path, &out)
+		a.post(func() {
+			if request != a.threadRequest {
+				return
+			}
+			delete(a.threadStepLoading, stepID)
+			delete(a.threadBodyCancels, stepID)
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
+				if isWithheldOrMissingErr(err) {
+					a.clearWithheldThread("Conversation unavailable. The source may have been withdrawn.")
+					return
+				}
+				a.threadStepErr[stepID] = err.Error()
+				return
+			}
+			if out.VersionChanged {
+				a.refreshThreads()
+				return
+			}
+			a.threadStepBodies[stepID] = out.Step.Body
+		})
+	}()
+}
+
+// Snapshot the UI state before starting I/O. A newer search or navigation
+// invalidates both successes and errors from older requests.
+func (a *application) refreshThreads() {
+	a.cancelThreadRequests()
+	a.threadRequest++
+	request := a.threadRequest
+	a.threadLoading = true
+	a.threadLoadingMore = false
 	a.threadVerified = false
 	a.threadSteps, a.threadArtifacts, a.threadSmashHits = nil, nil, nil
+	a.threadStepBodies = map[string]string{}
+	a.threadStepLoading = map[string]bool{}
+	a.threadStepErr = map[string]string{}
+	a.threadActivityToken = ""
+	a.threadTotalSteps, a.threadFilteredSteps = 0, 0
+	a.threadMsgCount, a.threadToolCount, a.threadSmashStepCount = 0, 0, 0
+	a.threadM0Anchored, a.threadHasMore = false, false
+	a.threadSelectedRow = -1
+	a.threadListState = ui.ListState{}
 	a.errMsg = ""
 	detail := a.selectedThread
+	reqCtx, cancel := context.WithCancel(context.Background())
+	a.threadCancel = cancel
+
+	if detail != nil {
+		tid := detail.ThreadID
+		q := strings.TrimSpace(a.threadMsgSearch)
+		includeTools := a.threadShowTools
+		stepsPath := fmt.Sprintf("/api/v1/threads/%s/steps?offset=0&limit=%d&include_tools=%s&preview_bytes=%d&include_thread=1&q=%s",
+			url.PathEscape(tid), threadStepPageSize, bool01(includeTools), threadToolPreviewB, url.QueryEscape(q))
+		go func() {
+			var page store.ThreadStepsPageResult
+			err := a.getJSONCtx(reqCtx, stepsPath, &page)
+			if err != nil && isRouteNotFoundErr(err) {
+				// Backward compatibility with older smashmemd lacking /steps pagination.
+				var legacy struct {
+					Thread    store.Thread         `json:"thread"`
+					Artifacts []pgstore.HGArtifact `json:"artifacts"`
+					Steps     []store.ThreadStep   `json:"steps"`
+					SmashHits []store.AgentHit     `json:"smash_hits"`
+				}
+				legacyErr := a.getJSONCtx(reqCtx, "/api/v1/threads/"+url.PathEscape(tid), &legacy)
+				a.post(func() {
+					if request != a.threadRequest {
+						return
+					}
+					a.threadLoading = false
+					if legacyErr != nil {
+						if errors.Is(legacyErr, context.Canceled) {
+							return
+						}
+						if strings.HasPrefix(legacyErr.Error(), "HTTP 404:") {
+							a.errMsg = "Conversation unavailable. The source may have been withdrawn."
+							return
+						}
+						a.errMsg = legacyErr.Error()
+						return
+					}
+					a.threadVerified = true
+					a.selectedThread = &legacy.Thread
+					a.threadArtifacts, a.threadSteps, a.threadSmashHits = legacy.Artifacts, legacy.Steps, legacy.SmashHits
+					a.threadTotalSteps = len(legacy.Steps)
+					a.threadFilteredSteps = len(legacy.Steps)
+					a.threadM0Anchored = len(legacy.Steps) > 0 && legacy.Steps[0].Digest != ""
+				})
+				return
+			}
+			a.post(func() {
+				if request != a.threadRequest {
+					return
+				}
+				a.threadLoading = false
+				if err != nil {
+					if errors.Is(err, context.Canceled) {
+						return
+					}
+					if strings.HasPrefix(err.Error(), "HTTP 404:") {
+						a.errMsg = "Conversation unavailable. The source may have been withdrawn."
+						return
+					}
+					a.errMsg = err.Error()
+					return
+				}
+				a.threadVerified = true
+				if page.Thread != nil {
+					a.selectedThread = page.Thread
+				}
+				a.threadSteps = page.Steps
+				a.threadSmashHits = page.SmashHits
+				a.threadActivityToken = page.RevisionToken
+				a.threadTotalSteps = page.TotalSteps
+				a.threadFilteredSteps = page.FilteredSteps
+				a.threadMsgCount = page.MsgCount
+				a.threadToolCount = page.ToolCount
+				a.threadSmashStepCount = page.SmashStepCount
+				a.threadM0Anchored = page.M0Anchored
+				a.threadHasMore = page.HasMore
+				if q != "" && len(a.threadSteps) > 0 {
+					a.threadSelectedRow = 0
+				}
+			})
+		}()
+		return
+	}
+
 	offset := a.threadPage * threadPageSize
 	filters := "&source=" + url.QueryEscape(a.threadFilter) + "&q=" + url.QueryEscape(strings.TrimSpace(a.threadListSearch))
 	path := fmt.Sprintf("/api/v1/threads?summary=1&limit=%d&offset=%d", threadPageSize, offset) + filters
-	if detail != nil {
-		path = "/api/v1/threads/" + url.PathEscape(detail.ThreadID)
-	}
 	go func() {
 		var out struct {
-			Threads   []store.Thread       `json:"threads"`
-			Offset    *int                 `json:"offset"`
-			Total     int                  `json:"total"`
-			Thread    store.Thread         `json:"thread"`
-			Artifacts []pgstore.HGArtifact `json:"artifacts"`
-			Steps     []store.ThreadStep   `json:"steps"`
-			SmashHits []store.AgentHit     `json:"smash_hits"`
+			Threads []store.Thread `json:"threads"`
+			Offset  *int           `json:"offset"`
+			Total   int            `json:"total"`
 		}
-		err := a.getJSON(path, &out)
+		err := a.getJSONCtx(reqCtx, path, &out)
 		// Older running engines ignore offset and report only the number
 		// returned. Read their bounded result and paginate it locally.
 		capped := false
-		if err == nil && detail == nil && out.Offset == nil && len(out.Threads) == threadPageSize {
-			err = a.getJSON("/api/v1/threads?summary=1&limit=200"+filters, &out)
+		if err == nil && out.Offset == nil && len(out.Threads) == threadPageSize {
+			err = a.getJSONCtx(reqCtx, "/api/v1/threads?summary=1&limit=200"+filters, &out)
 			out.Total = len(out.Threads)
 			capped = out.Total == 200
 			out.Threads = out.Threads[min(offset, out.Total):min(offset+threadPageSize, out.Total)]
@@ -1280,17 +1703,10 @@ func (a *application) refreshThreads() {
 			}
 			a.threadLoading = false
 			if err != nil {
-				if detail != nil && strings.HasPrefix(err.Error(), "HTTP 404:") {
-					a.errMsg = "Conversation unavailable. The source may have been withdrawn."
+				if errors.Is(err, context.Canceled) {
 					return
 				}
 				a.errMsg = err.Error()
-				return
-			}
-			if detail != nil {
-				a.threadVerified = true
-				a.selectedThread = &out.Thread
-				a.threadArtifacts, a.threadSteps, a.threadSmashHits = out.Artifacts, out.Steps, out.SmashHits
 				return
 			}
 			if last := max(0, out.Total-1) / threadPageSize; a.threadPage > last {

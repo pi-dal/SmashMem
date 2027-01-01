@@ -59,6 +59,19 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 					msgCount++
 				}
 			}
+			qMsgHeader := strings.TrimSpace(a.threadMsgSearch)
+			allLoadedUnfiltered := !a.threadHasMore && qMsgHeader == "" && a.threadShowTools
+			if !allLoadedUnfiltered {
+				if a.threadMsgCount > msgCount {
+					msgCount = a.threadMsgCount
+				}
+				if a.threadToolCount > toolCount {
+					toolCount = a.threadToolCount
+				}
+			}
+			if a.threadSmashStepCount > stepSmashCalls {
+				stepSmashCalls = a.threadSmashStepCount
+			}
 			totalSmashCalls := max(t.SmashCallCount, max(stepSmashCalls, len(a.threadSmashHits)))
 			hasWithheldHit := t.LastSmashOutcome == "withheld" || t.LastSmashOutcome == "blocked"
 			for _, h := range a.threadSmashHits {
@@ -67,6 +80,7 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 					break
 				}
 			}
+			m0Anchored := a.threadM0Anchored || (len(a.threadSteps) > 0 && a.threadSteps[0].Digest != "")
 
 			// Serene Conversation Header
 			ui.Column(c).FillWidth().Padding(0, 34, 14, 34).Gap(10).
@@ -83,7 +97,7 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 							if toolCount > 0 {
 								softTag(c, p, "label", fmt.Sprintf("%d tools", toolCount))
 							}
-							if len(a.threadSteps) > 0 && a.threadSteps[0].Digest != "" {
+							if m0Anchored {
 								softTag(c, p, "ok", "M0 anchored")
 							}
 							if totalSmashCalls > 0 {
@@ -116,11 +130,25 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 					a.renderThreadSmashTraceStrip(c, p, stepSmashCalls)
 				}
 
-				// Conversation filter bar: in-thread search + Tools toggle + optional Provenance toggle
+				// Conversation filter bar: in-thread search + match jump + Tools toggle + optional Provenance toggle
+				qMsg := strings.ToLower(strings.TrimSpace(a.threadMsgSearch))
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
-					ui.Row(c).Width(250).Children(func() {
-						components.TextBox(c, &a.threadMsgSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
-							Placeholder("Search in conversation...").Radius(999)
+					ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Row(c).Width(250).Children(func() {
+							components.TextBox(c, &a.threadMsgSearch, components.TextBoxOptions{LeadingIcon: lucide.Search()}).
+								Placeholder("Search in conversation...").Radius(999).
+								OnChange(func() { a.setThreadMsgSearch(a.threadMsgSearch) })
+						})
+						if qMsg != "" && len(a.threadSteps) > 0 {
+							matchTot := max(a.threadFilteredSteps, len(a.threadSteps))
+							curPos := max(1, a.threadSelectedRow+1)
+							if curPos > len(a.threadSteps) {
+								curPos = len(a.threadSteps)
+							}
+							ui.Text(c, fmt.Sprintf("%d/%d", curPos, matchTot)).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted)
+							quietButton(c.Key("match-prev"), p, lucide.ChevronUp(), "", func() { a.jumpThreadSearchMatch(-1) })
+							quietButton(c.Key("match-next"), p, lucide.ChevronDown(), "", func() { a.jumpThreadSearchMatch(1) })
+						}
 					})
 					ui.Row(c).Gap(6).Children(func() {
 						provLbl := "Anchors"
@@ -134,212 +162,312 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 						if a.threadShowTools {
 							toolLbl = fmt.Sprintf("Tools (%d)", toolCount)
 						}
-						quietButton(c, p, lucide.Terminal(), toolLbl, func() {
-							a.threadShowTools = !a.threadShowTools
-						})
+						quietButton(c, p, lucide.Terminal(), toolLbl, a.toggleThreadTools)
 					})
 				})
 			})
 
 			qMsg := strings.ToLower(strings.TrimSpace(a.threadMsgSearch))
-			components.ScrollView(c, components.ScrollViewOptions{}).Grow(1).FillWidth().MinHeight(0).Children(func() {
-				ui.Column(c).FillWidth().Padding(22, 34, 36, 34).Gap(16).Children(func() {
-					if len(a.threadSteps) == 0 {
-						if a.errMsg == "" {
-							ui.Text(c, "No messages in this thread.").FontSize(13).TextColor(p.Muted)
+			type visibleStepRow struct {
+				step        store.ThreadStep
+				isSmashStep bool
+			}
+			visibleRows := make([]visibleStepRow, 0, len(a.threadSteps))
+			prevWasSmash := false
+			for _, st := range a.threadSteps {
+				isTool := st.Role == "tool_call" || st.Role == "tool_return"
+				isSmashStep := false
+				if st.Role == "tool_call" {
+					isSmashStep = store.IsSmashMemToolCall(st.ToolName, st.Body)
+					prevWasSmash = isSmashStep
+				} else if st.Role == "tool_return" {
+					isSmashStep = prevWasSmash || strings.HasPrefix(strings.TrimSpace(st.Body), "[smash_")
+					prevWasSmash = false
+				} else {
+					prevWasSmash = false
+				}
+				hasInlineSkills := len(st.InlineSkills) > 0
+				if !hasInlineSkills && isTool && !a.threadShowTools {
+					continue
+				}
+				if hasInlineSkills {
+					hasRemainingMsg := !isTool && strings.TrimSpace(st.Body) != ""
+					msgMatches := hasRemainingMsg && (qMsg == "" || strings.Contains(strings.ToLower(st.Body+" "+st.Role), qMsg))
+					skillMatches := false
+					if a.threadShowTools {
+						for _, sk := range st.InlineSkills {
+							if qMsg == "" || msgMatches || strings.Contains(strings.ToLower("skill "+sk.Name+" "+sk.Location+" "+sk.Content), qMsg) {
+								skillMatches = true
+								break
+							}
 						}
-						return
 					}
-					prevWasSmash := false
-					for _, st := range a.threadSteps {
-						st := st
-						isTool := st.Role == "tool_call" || st.Role == "tool_return"
-						isSmashStep := false
-						if st.Role == "tool_call" {
-							isSmashStep = store.IsSmashMemToolCall(st.ToolName, st.Body)
-							prevWasSmash = isSmashStep
-						} else if st.Role == "tool_return" {
-							isSmashStep = prevWasSmash || strings.HasPrefix(strings.TrimSpace(st.Body), "[smash_")
-							prevWasSmash = false
+					if !msgMatches && !skillMatches {
+						continue
+					}
+				} else if qMsg != "" {
+					// Preserve backend matches for truncated tool outputs whose match lies past the preview window.
+					if !st.BodyTruncated && !strings.Contains(strings.ToLower(st.Body+" "+st.ToolName+" "+st.Role), qMsg) {
+						continue
+					}
+				}
+				visibleRows = append(visibleRows, visibleStepRow{step: st, isSmashStep: isSmashStep})
+			}
+
+			if len(visibleRows) == 0 {
+				ui.Column(c).FillWidth().Padding(22, 34, 36, 34).Children(func() {
+					if a.threadLoading {
+						ui.Text(c, "Searching conversation…").FontSize(13).TextColor(p.Muted)
+					} else if a.errMsg == "" {
+						if qMsg != "" {
+							ui.Text(c, "No matching steps in this thread.").FontSize(13).TextColor(p.Muted)
 						} else {
-							prevWasSmash = false
-						}
-						hasInlineSkills := len(st.InlineSkills) > 0
-						if !hasInlineSkills && isTool && !a.threadShowTools {
-							continue
-						}
-						anchorMeta := ""
-						if a.threadShowProv && st.ByteEnd > st.ByteStart {
-							anchorMeta = fmt.Sprintf("#%d · %d..%dB", st.Step, st.ByteStart, st.ByteEnd)
-							if st.Digest != "" {
-								anchorMeta += " · " + st.Digest
-							}
-						}
-
-						if hasInlineSkills {
-							hasRemainingMsg := !isTool && strings.TrimSpace(st.Body) != ""
-							msgMatches := hasRemainingMsg && (qMsg == "" || strings.Contains(strings.ToLower(st.Body+" "+st.Role), qMsg))
-							renderedAny := false
-							if a.threadShowTools {
-								for idx, sk := range st.InlineSkills {
-									sk := sk
-									if qMsg != "" && !msgMatches && !strings.Contains(strings.ToLower("skill "+sk.Name+" "+sk.Location+" "+sk.Content), qMsg) {
-										continue
-									}
-									stripAnchor := ""
-									if idx == 0 && !hasRemainingMsg {
-										stripAnchor = anchorMeta
-									}
-									a.renderInlineSkillStrip(c, p, st.ID, idx, sk, stripAnchor)
-									renderedAny = true
-								}
-							}
-							if !hasRemainingMsg || !msgMatches {
-								if renderedAny && a.threadShowProv && st.ProjectionID != "" {
-									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-										components.Icon(c, lucide.Link()).Size(14, 14).TextColor(p.LayerM0)
-										ui.Text(c, st.ProjectionID).FontSize(12).TextColor(p.Muted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Selectable()
-										quietButton(c, p, lucide.GitGraph(), fmt.Sprintf("Trace step %d", st.Step), func() {
-											a.openGraphNode(store.ExecutionNodeID(t.SessionID, st.ID))
-										})
-									})
-								}
-								continue
-							}
-						} else if qMsg != "" && !strings.Contains(strings.ToLower(st.Body+" "+st.ToolName+" "+st.Role), qMsg) {
-							continue
-						}
-
-						switch st.Role {
-						case "user":
-
-							ui.Row(c.Key("step-" + st.ID)).FillWidth().Justify(ui.End).Children(func() {
-								ui.Column(c).MaxWidth(600).Padding(12, 18).Gap(6).Radius(18).
-									Background(p.UserBubble).Border(1, p.Border).Children(func() {
-									ui.Text(c, st.Body).FontSize(13.5).TextColor(p.Ink).Selectable()
-									if anchorMeta != "" {
-										ui.Text(c, anchorMeta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
-									}
-								})
-							})
-
-						case "tool_call", "tool_return":
-							// Human-formatted collapsible execution strip with smart summaries,
-							// line/byte metadata, error indicator, and structured expanded view.
-							expanded := a.expandedTools[st.ID]
-							roleLabel := "Output"
-							dotColor := p.Ok
-							summary := ""
-							meta := ""
-							if st.Role == "tool_call" {
-								dotColor = p.Warn
-								roleLabel = st.ToolName
-								if roleLabel == "" {
-									roleLabel = "Tool"
-								}
-								summary = formatToolSummary(st.ToolName, st.Body)
-							} else {
-								var isErr bool
-								summary, meta, isErr = summarizeOutput(st.Body, 86)
-								if isErr {
-									dotColor = p.Danger
-									roleLabel = "Error"
-								}
-							}
-							chev := lucide.ChevronRight()
-							if expanded {
-								chev = lucide.ChevronDown()
-							}
-							stripBorder := p.Border
-							if isSmashStep {
-								stripBorder = p.BorderStrong
-							}
-							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(8, 12).Gap(6).Radius(10).
-								Background(p.ToolSurface).Border(1, stripBorder).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
-									Cursor(ui.CursorPointer).OnClick(func() {
-									a.expandedTools[st.ID] = !a.expandedTools[st.ID]
-								}).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(7).MinWidth(0).Grow(1).Children(func() {
-										components.Icon(c, chev).Size(13, 13).TextColor(p.Tertiary)
-										if isSmashStep {
-											softTag(c, p, "ok", "SmashMem")
-										} else {
-											ui.Box(c).Size(6, 6).Radius(999).Background(dotColor).Shrink(0)
-										}
-										ui.Text(c, roleLabel).Font("JetBrains Mono").FontSize(12).FontWeight(600).TextColor(p.Ink).Shrink(0)
-										if !expanded {
-											ui.Text(c, summary).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").Grow(1)
-										}
-									})
-									if meta != "" {
-										ui.Text(c, meta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).Shrink(0)
-									}
-									if anchorMeta != "" {
-										ui.Text(c, anchorMeta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).Shrink(0)
-									}
-								})
-								if expanded {
-									ui.Column(c).FillWidth().Gap(6).Padding(8, 2, 2, 20).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Children(func() {
-										if st.Role == "tool_call" {
-											if pairs, ok := parseToolCallArgs(st.ToolName, st.Body); ok {
-												for _, kv := range pairs {
-													ui.Column(c).FillWidth().Gap(4).Children(func() {
-														ui.Text(c, kv[0]).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
-														if kv[0] == "edits" && renderEditDiffs(c, p, kv[1]) {
-															return
-														}
-														val := kv[1]
-														if len(val) > 1200 {
-															val = val[:1200] + "…"
-														}
-														switch detectOutputFormat(val) {
-														case outputJSON, outputDiff, outputMarkdown, outputLog:
-															renderRichOutput(c, p, val)
-														default:
-															ui.Text(c, val).Font("JetBrains Mono").FontSize(12).LineHeight(1.4).TextColor(p.Ink).Selectable()
-														}
-													})
-												}
-												return
-											}
-										}
-										body := st.Body
-										if len(body) > 16000 {
-											body = body[:16000] + "\n… (truncated at 16 KiB)"
-										}
-										renderRichOutput(c, p, body)
-									})
-								}
-							})
-
-						default:
-
-							ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(4, 2, 10, 2).Gap(8).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
-										components.Icon(c, connectorIcon(t.SourceKind)).Size(13, 13).TextColor(p.Muted)
-										ui.Text(c, "Assistant").FontSize(12).FontWeight(500).TextColor(p.Muted)
-									})
-									if anchorMeta != "" {
-										ui.Text(c, anchorMeta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
-									}
-								})
-								renderMarkdown(c, p, st.Body)
-							})
-						}
-						if a.threadShowProv && st.ProjectionID != "" {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-								components.Icon(c, lucide.Link()).Size(14, 14).TextColor(p.LayerM0)
-								ui.Text(c, st.ProjectionID).FontSize(12).TextColor(p.Muted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Selectable()
-								quietButton(c, p, lucide.GitGraph(), fmt.Sprintf("Trace step %d", st.Step), func() {
-									a.openGraphNode(store.ExecutionNodeID(t.SessionID, st.ID))
-								})
-							})
+							ui.Text(c, "No messages in this thread.").FontSize(13).TextColor(p.Muted)
 						}
 					}
 				})
-			})
+				return
+			}
+
+			if a.threadSelectedRow >= len(visibleRows) {
+				a.threadSelectedRow = len(visibleRows) - 1
+			}
+			totalListRows := len(visibleRows)
+			hasPagerTail := a.threadHasMore || a.threadLoadingMore
+			if hasPagerTail {
+				totalListRows++
+			}
+
+			a.threadListState.Key = func(row int) any {
+				if row < len(visibleRows) {
+					return visibleRows[row].step.ID
+				}
+				return "__thread-load-more__"
+			}
+			a.threadListState.Selected = &a.threadSelectedRow
+			a.threadListState.SelectionColor = p.Selected
+			a.threadListState.SelectionTextColor = p.Ink
+			a.threadListState.NearEnd = 10
+			a.threadListState.EndReached = func(int) {
+				a.loadMoreThreadSteps()
+			}
+
+			list := ui.List(c, &a.threadListState, totalListRows, func(i int) {
+				if i >= len(visibleRows) {
+					shown := len(a.threadSteps)
+					total := max(a.threadFilteredSteps, max(a.threadTotalSteps, shown))
+					ui.Row(c.Key("thread-more-row")).FillWidth().Padding(8, 2).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+						ui.Text(c, fmt.Sprintf("Showing %d of %d steps", shown, total)).FontSize(12).TextColor(p.Muted)
+						if a.threadLoadingMore {
+							ui.Text(c, "Loading more…").FontSize(12).TextColor(p.Muted)
+						} else {
+							quietButton(c.Key("thread-load-more"), p, lucide.ChevronDown(), "Load more", a.loadMoreThreadSteps)
+						}
+					})
+					return
+				}
+
+				row := visibleRows[i]
+				st := row.step
+				isTool := st.Role == "tool_call" || st.Role == "tool_return"
+				isSmashStep := row.isSmashStep
+				hasInlineSkills := len(st.InlineSkills) > 0
+				anchorMeta := ""
+				if a.threadShowProv && st.ByteEnd > st.ByteStart {
+					anchorMeta = fmt.Sprintf("#%d · %d..%dB", st.Step, st.ByteStart, st.ByteEnd)
+					if st.Digest != "" {
+						anchorMeta += " · " + st.Digest
+					}
+				}
+
+				ui.Column(c.Key("row-"+st.ID)).FillWidth().Gap(8).Children(func() {
+					if hasInlineSkills {
+						hasRemainingMsg := !isTool && strings.TrimSpace(st.Body) != ""
+						msgMatches := hasRemainingMsg && (qMsg == "" || strings.Contains(strings.ToLower(st.Body+" "+st.Role), qMsg))
+						renderedAny := false
+						if a.threadShowTools {
+							for idx, sk := range st.InlineSkills {
+								sk := sk
+								if qMsg != "" && !msgMatches && !strings.Contains(strings.ToLower("skill "+sk.Name+" "+sk.Location+" "+sk.Content), qMsg) {
+									continue
+								}
+								stripAnchor := ""
+								if idx == 0 && !hasRemainingMsg {
+									stripAnchor = anchorMeta
+								}
+								a.renderInlineSkillStrip(c, p, st.ID, idx, sk, stripAnchor)
+								renderedAny = true
+							}
+						}
+						if !hasRemainingMsg || !msgMatches {
+							if renderedAny && a.threadShowProv && st.ProjectionID != "" {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+									components.Icon(c, lucide.Link()).Size(14, 14).TextColor(p.LayerM0)
+									ui.Text(c, st.ProjectionID).FontSize(12).TextColor(p.Muted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Selectable()
+									quietButton(c, p, lucide.GitGraph(), fmt.Sprintf("Trace step %d", st.Step), func() {
+										a.openGraphNode(store.ExecutionNodeID(t.SessionID, st.ID))
+									})
+								})
+							}
+							return
+						}
+					}
+
+					switch st.Role {
+					case "user":
+						ui.Row(c.Key("step-" + st.ID)).FillWidth().Justify(ui.End).Children(func() {
+							ui.Column(c).MaxWidth(600).Padding(12, 18).Gap(6).Radius(18).
+								Background(p.UserBubble).Border(1, p.Border).Children(func() {
+								ui.Text(c, st.Body).FontSize(13.5).TextColor(p.Ink).Selectable()
+								if anchorMeta != "" {
+									ui.Text(c, anchorMeta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
+								}
+							})
+						})
+
+					case "tool_call", "tool_return":
+						// Human-formatted collapsible execution strip with smart summaries,
+						// full line/byte metadata, on-demand long output fetching, and structured view.
+						expanded := a.expandedTools[st.ID]
+						displayBody := st.Body
+						if fetched, ok := a.threadStepBodies[st.ID]; ok {
+							displayBody = fetched
+						}
+						roleLabel := "Output"
+						dotColor := p.Ok
+						summary := ""
+						meta := ""
+						if st.Role == "tool_call" {
+							dotColor = p.Warn
+							roleLabel = st.ToolName
+							if roleLabel == "" {
+								roleLabel = "Tool"
+							}
+							summary = formatToolSummary(st.ToolName, displayBody)
+							if st.BodyTruncated && st.BodyBytes > 0 {
+								meta = formatByteCount(st.BodyBytes)
+							}
+						} else {
+							var isErr bool
+							summary, meta, isErr = summarizeOutput(displayBody, 86)
+							if st.BodyTruncated && st.BodyBytes > 0 {
+								lines := max(st.BodyLines, 1)
+								unit := "lines"
+								if lines == 1 {
+									unit = "line"
+								}
+								meta = fmt.Sprintf("%d\u00A0%s · %s", lines, unit, formatByteCount(st.BodyBytes))
+							}
+							if isErr {
+								dotColor = p.Danger
+								roleLabel = "Error"
+							}
+						}
+						chev := lucide.ChevronRight()
+						if expanded {
+							chev = lucide.ChevronDown()
+						}
+						stripBorder := p.Border
+						if isSmashStep {
+							stripBorder = p.BorderStrong
+						}
+						ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(8, 12).Gap(6).Radius(10).
+							Background(p.ToolSurface).Border(1, stripBorder).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
+								Cursor(ui.CursorPointer).OnClick(func() {
+								a.threadSelectedRow = i
+								a.toggleThreadToolStep(st)
+							}).Children(func() {
+								ui.Row(c).AlignItems(ui.Center).Gap(7).MinWidth(0).Grow(1).Children(func() {
+									components.Icon(c, chev).Size(13, 13).TextColor(p.Tertiary)
+									if isSmashStep {
+										softTag(c, p, "ok", "SmashMem")
+									} else {
+										ui.Box(c).Size(6, 6).Radius(999).Background(dotColor).Shrink(0)
+									}
+									ui.Text(c, roleLabel).Font("JetBrains Mono").FontSize(12).FontWeight(600).TextColor(p.Ink).Shrink(0)
+									if !expanded {
+										ui.Text(c, summary).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").Grow(1)
+									}
+								})
+								if meta != "" {
+									ui.Text(c, meta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).Shrink(0)
+								}
+								if anchorMeta != "" {
+									ui.Text(c, anchorMeta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).Shrink(0)
+								}
+							})
+							if expanded {
+								ui.Column(c).FillWidth().Gap(6).Padding(8, 2, 2, 20).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Children(func() {
+									if a.threadStepLoading[st.ID] {
+										ui.Text(c, "Loading full output…").FontSize(12).TextColor(p.Muted)
+									} else if errTxt := a.threadStepErr[st.ID]; errTxt != "" {
+										ui.Text(c, "Unable to load full output: "+errTxt).FontSize(12).TextColor(p.Danger)
+									}
+									if st.Role == "tool_call" {
+										if pairs, ok := parseToolCallArgs(st.ToolName, displayBody); ok {
+											for _, kv := range pairs {
+												ui.Column(c).FillWidth().Gap(4).Children(func() {
+													ui.Text(c, kv[0]).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
+													if kv[0] == "edits" && renderEditDiffs(c, p, kv[1]) {
+														return
+													}
+													val := kv[1]
+													if len(val) > 1200 {
+														val = val[:1200] + "…"
+													}
+													switch detectOutputFormat(val) {
+													case outputJSON, outputDiff, outputMarkdown, outputLog:
+														renderRichOutput(c, p, val)
+													default:
+														ui.Text(c, val).Font("JetBrains Mono").FontSize(12).LineHeight(1.4).TextColor(p.Ink).Selectable()
+													}
+												})
+											}
+											return
+										}
+									}
+									body := displayBody
+									if len(body) > 16000 {
+										body = body[:16000] + "\n… (truncated at 16 KiB)"
+									}
+									renderRichOutput(c, p, body)
+								})
+							}
+						})
+
+					default:
+						ui.Column(c.Key("step-"+st.ID)).FillWidth().Padding(4, 2, 10, 2).Gap(8).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+								ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
+									components.Icon(c, connectorIcon(t.SourceKind)).Size(13, 13).TextColor(p.Muted)
+									ui.Text(c, "Assistant").FontSize(12).FontWeight(500).TextColor(p.Muted)
+								})
+								if anchorMeta != "" {
+									ui.Text(c, anchorMeta).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary)
+								}
+							})
+							renderMarkdown(c, p, st.Body)
+						})
+					}
+					if a.threadShowProv && st.ProjectionID != "" {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+							components.Icon(c, lucide.Link()).Size(14, 14).TextColor(p.LayerM0)
+							ui.Text(c, st.ProjectionID).FontSize(12).TextColor(p.Muted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Selectable()
+							quietButton(c, p, lucide.GitGraph(), fmt.Sprintf("Trace step %d", st.Step), func() {
+								a.openGraphNode(store.ExecutionNodeID(t.SessionID, st.ID))
+							})
+						})
+					}
+				})
+			}).Grow(1).FillWidth().MinHeight(0).Padding(22, 34, 36, 34).Gap(16)
+
+			if list.Submitted() && a.threadSelectedRow >= 0 && a.threadSelectedRow < len(visibleRows) {
+				sel := visibleRows[a.threadSelectedRow].step
+				if sel.Role == "tool_call" || sel.Role == "tool_return" {
+					a.toggleThreadToolStep(sel)
+				}
+			}
 		})
 	})
 }

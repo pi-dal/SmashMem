@@ -234,6 +234,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/threads", s.handleListThreads)
 	s.mux.HandleFunc("POST /api/v1/threads/capture", s.handleCaptureThread)
 	s.mux.HandleFunc("GET /api/v1/threads/{id}", s.handleGetThread)
+	s.mux.HandleFunc("GET /api/v1/threads/{id}/activity", s.handleGetThreadActivity)
+	s.mux.HandleFunc("GET /api/v1/threads/{id}/steps", s.handleGetThreadSteps)
+	s.mux.HandleFunc("GET /api/v1/threads/{id}/steps/{step_id}", s.handleGetThreadStepDetail)
 	s.mux.HandleFunc("GET /api/v1/threads/{id}/contrasts", s.handleThreadContrasts)
 	s.mux.HandleFunc("POST /api/v1/m0/search", s.handleSearchM0Paged)
 	s.mux.HandleFunc("POST /api/v1/import", s.handleImport)
@@ -819,6 +822,81 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 		PayloadBytes: len(arts) * 120,
 	})
 	writeJSON(w, 200, map[string]any{"thread": t, "artifacts": arts, "steps": steps, "smash_hits": hits})
+}
+
+func (s *Server) handleGetThreadActivity(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sinceToken := strings.TrimSpace(r.URL.Query().Get("since_token"))
+	if sinceToken == "" {
+		sinceToken = strings.Trim(strings.TrimSpace(r.Header.Get("If-None-Match")), `"`)
+	}
+	limit := queryInt(r, "limit", 40)
+	res, err := s.store.ThreadActivity(r.Context(), id, sinceToken, limit)
+	if err != nil {
+		writeErr(w, 404, err)
+		return
+	}
+	if res.RevisionToken != "" {
+		w.Header().Set("ETag", `"`+res.RevisionToken+`"`)
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) handleGetThreadSteps(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	id := r.PathValue("id")
+	q := r.URL.Query()
+	includeTools := true
+	if raw := strings.TrimSpace(q.Get("include_tools")); raw != "" {
+		includeTools = raw != "0" && strings.ToLower(raw) != "false"
+	}
+	includeThread := q.Get("include_thread") == "1" || strings.EqualFold(q.Get("include_thread"), "true")
+	previewBytes := queryInt(r, "preview_bytes", 4096)
+	if raw := strings.TrimSpace(q.Get("preview_bytes")); raw == "0" {
+		previewBytes = 0
+	}
+	res, err := s.store.ThreadStepsPage(r.Context(), id, store.ThreadStepsPageOptions{
+		Offset:            queryInt(r, "offset", 0),
+		Limit:             queryInt(r, "limit", 60),
+		Query:             q.Get("q"),
+		IncludeTools:      includeTools,
+		PreviewBytes:      previewBytes,
+		ExpectedSessionID: strings.TrimSpace(q.Get("session_id")),
+		IncludeThread:     includeThread,
+		HitLimit:          queryInt(r, "hit_limit", 40),
+	})
+	if err != nil {
+		writeErr(w, 404, err)
+		return
+	}
+	if res.RevisionToken != "" {
+		w.Header().Set("ETag", `"`+res.RevisionToken+`"`)
+	}
+	ws := ""
+	if res.Thread != nil {
+		ws = res.Thread.Workspace
+	}
+	s.maybeRecordRESTHit(r, start, store.AgentHitInput{
+		Action:       "smash_raw",
+		Outcome:      "hit",
+		Workspace:    ws,
+		Query:        "threads steps " + id,
+		MatchedDocs:  []string{res.ThreadID},
+		PayloadBytes: len(res.Steps) * 120,
+	})
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) handleGetThreadStepDetail(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	stepID := r.PathValue("step_id")
+	expectedSession := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	res, err := s.store.ThreadStepDetail(r.Context(), id, stepID, expectedSession)
+	if err != nil {
+		writeErr(w, 404, err)
+		return
+	}
+	writeJSON(w, 200, res)
 }
 
 func (s *Server) handleListAgentHits(w http.ResponseWriter, r *http.Request) {
