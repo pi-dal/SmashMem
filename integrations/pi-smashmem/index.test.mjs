@@ -479,6 +479,43 @@ test("WriteGuard blocks only when allowed===false and passes when allowed===true
   }
 });
 
+test("WriteGuard surfaces real Go GuardCheckResponse blocks[].triggers and preserves 1200ms default timeout", async () => {
+  const defaults = resolveConfig({});
+  assert.equal(defaults.guardTimeoutMs, 1200);
+
+  const srv = await startMockServer((url, body) => {
+    if (url === "/api/v1/guard/check") {
+      assert.deepEqual(body, {
+        tools: { write: "write" },
+        ident_args: ["path"],
+        calls: [{ tool: "write", args: { path: "config/prod.yaml" } }],
+      });
+      return {
+        body: {
+          allowed: false,
+          blocks: [{ call: 0, triggers: ["mem-prod-policy"] }],
+          notices: [],
+          withheld_records: [],
+          records_checked: 8523,
+        },
+      };
+    }
+    return { status: 404, body: {} };
+  });
+
+  try {
+    const h = createSmashMemHandlers({ apiUrl: srv.url });
+    const blocked = await h.onToolCall({
+      toolName: "write",
+      input: { path: "config/prod.yaml" },
+    });
+    assert.equal(blocked?.block, true);
+    assert.match(blocked?.reason ?? "", /mem-prod-policy/);
+  } finally {
+    await srv.close();
+  }
+});
+
 test("fail-open and circuit-breaker backoff when smashmemd is unreachable", async () => {
   let calls = 0;
   let fakeNow = 1000;

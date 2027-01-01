@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1968,11 +1969,19 @@ type GuardCheckResponse struct {
 
 // Graph and guard must see the same typed links on current Diary revisions.
 func (s *Store) forEachDiaryLink(ctx context.Context, visit func(src, kind string, dst pgstore.Anchor)) error {
-	rows, err := s.db.Query(ctx, `
+	return s.forEachDiaryLinkWithRunner(ctx, s.db, visit)
+}
+
+func (s *Store) forEachDiaryLinkWithRunner(ctx context.Context, q queryRunner, visit func(src, kind string, dst pgstore.Anchor)) error {
+	if q == nil {
+		q = s.db
+	}
+	rows, err := q.Query(ctx, `
 		SELECT l.doc_id, l.kind, l.dst_doc, l.dst_revision, l.dst_eid
 		FROM pm_links l
 		JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision
-		WHERE l.scope=$1`, s.scope)
+		WHERE l.scope=$1
+		ORDER BY l.doc_id ASC, l.src_eid ASC, l.kind ASC, l.dst_doc ASC, l.dst_revision ASC, l.dst_eid ASC`, s.scope)
 	if err != nil {
 		return err
 	}
@@ -1986,37 +1995,69 @@ func (s *Store) forEachDiaryLink(ctx context.Context, visit func(src, kind strin
 }
 
 // EvaluateWriteGuard projects live Layer-D active entries + typed links into SMASH/core/guard and evaluates tool calls.
+// All active entries, evidence proofs, and dependency links are read inside a single REPEATABLE READ snapshot.
 func (s *Store) EvaluateWriteGuard(ctx context.Context, req GuardCheckRequest) (GuardCheckResponse, error) {
-	rows, err := s.db.Query(ctx, `
-		SELECT d.doc_id, d.head_revision, e.eid, e.body, pm_entry_reason($1, e.doc_id, e.revision, e.eid)
-		FROM pm_documents d
-		JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
-		WHERE d.scope=$1 AND e.status='active'`, s.scope)
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
 	if err != nil {
 		return GuardCheckResponse{}, err
 	}
-	defer rows.Close()
+	defer func() { _ = tx.Rollback(ctx) }()
 
-	var gs guard.Store
+	type activeEntryRow struct {
+		anchor pgstore.Anchor
+		body   string
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT d.doc_id, d.head_revision, e.eid, e.body
+		FROM pm_documents d
+		JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
+		WHERE d.scope=$1 AND e.status='active'
+		ORDER BY d.doc_id ASC, e.eid ASC`, s.scope)
+	if err != nil {
+		return GuardCheckResponse{}, err
+	}
+	var entries []activeEntryRow
+	var anchors []pgstore.Anchor
 	for rows.Next() {
-		var doc, eid, body string
-		var rev int
-		var reason *string
-		if err := rows.Scan(&doc, &rev, &eid, &body, &reason); err != nil {
+		var row activeEntryRow
+		if err := rows.Scan(&row.anchor.Doc, &row.anchor.Revision, &row.anchor.EID, &row.body); err != nil {
+			rows.Close()
 			return GuardCheckResponse{}, err
 		}
-		gs.Records = append(gs.Records, guard.Record{
-			ID:    doc,
-			Text:  body,
-			Valid: reason == nil,
-		})
+		entries = append(entries, row)
+		anchors = append(anchors, row.anchor)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return GuardCheckResponse{}, err
 	}
-	if err := s.forEachDiaryLink(ctx, func(src, kind string, dst pgstore.Anchor) {
+
+	reasons, err := s.headEntryReasonsBatch(ctx, tx, anchors)
+	if err != nil {
+		return GuardCheckResponse{}, err
+	}
+
+	var gs guard.Store
+	gs.Records = make([]guard.Record, len(entries))
+	for i, row := range entries {
+		reason, ok := reasons[row.anchor]
+		gs.Records[i] = guard.Record{
+			ID:    row.anchor.Doc,
+			Text:  row.body,
+			Valid: ok && reason == "",
+		}
+	}
+
+	if err := s.forEachDiaryLinkWithRunner(ctx, tx, func(src, kind string, dst pgstore.Anchor) {
 		gs.Links = append(gs.Links, guard.Link{Source: src, Kind: kind, Target: dst.Doc})
 	}); err != nil {
+		return GuardCheckResponse{}, err
+	}
+
+	if err := tx.Rollback(ctx); err != nil && err != pgx.ErrTxClosed {
 		return GuardCheckResponse{}, err
 	}
 
@@ -2040,10 +2081,11 @@ func (s *Store) EvaluateWriteGuard(ctx context.Context, req GuardCheckRequest) (
 	verdict := guard.Evaluate(gs, cfg, req.Calls)
 	notices := guard.NoticesFor(gs, tools)
 	wmap := guard.Withheld(gs)
-	var wids []string
+	wids := make([]string, 0, len(wmap))
 	for id := range wmap {
 		wids = append(wids, id)
 	}
+	sort.Strings(wids)
 	return GuardCheckResponse{
 		Allowed:  !verdict.Blocked,
 		Blocks:   verdict.Blocks,

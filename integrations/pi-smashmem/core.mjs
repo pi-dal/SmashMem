@@ -417,7 +417,12 @@ export function createSmashMemHandlers(rawConfig = {}, deps = {}) {
       const reasons = [];
       if (Array.isArray(verdict.blocks)) {
         for (const b of verdict.blocks.slice(0, 3)) {
-          const msg = b?.reason || b?.message || (b?.record ? `record ${b.record}` : "");
+          const triggers = Array.isArray(b?.triggers) ? b.triggers.filter(Boolean).join(", ") : "";
+          const msg =
+            b?.reason ||
+            b?.message ||
+            (b?.record ? `record ${b.record}` : "") ||
+            (triggers ? `triggers: ${triggers}` : "");
           if (msg) reasons.push(String(msg));
         }
       }

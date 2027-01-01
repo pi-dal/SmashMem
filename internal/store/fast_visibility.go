@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
@@ -25,6 +26,7 @@ type verifiedProjKey struct {
 	scope        string
 	projectionID string
 	projXmin     string
+	projCtid     string
 	sourceID     string
 	sourceXmin   string
 	sourceCtid   string
@@ -177,7 +179,7 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 	if hasChunkSchema {
 		rows, err = q.Query(ctx, `
 			SELECT p.projection_id, p.source_id, COALESCE(p.parent_projection_id, ''),
-				p.byte_start, p.byte_end, p.digest, p.xmin::text,
+				p.byte_start, p.byte_end, p.digest, p.xmin::text, p.ctid::text,
 				(s.source_id IS NOT NULL) AS has_src,
 				COALESCE(s.withdrawn, true) AS withdrawn,
 				COALESCE(s.xmin::text, '') AS s_xmin,
@@ -192,7 +194,7 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 	} else {
 		rows, err = q.Query(ctx, `
 			SELECT p.projection_id, p.source_id, COALESCE(p.parent_projection_id, ''),
-				p.byte_start, p.byte_end, p.digest, p.xmin::text,
+				p.byte_start, p.byte_end, p.digest, p.xmin::text, p.ctid::text,
 				(s.source_id IS NOT NULL) AS has_src,
 				COALESCE(s.withdrawn, true) AS withdrawn,
 				COALESCE(s.xmin::text, '') AS s_xmin,
@@ -209,11 +211,11 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 		return nil, err
 	}
 	for rows.Next() {
-		var pid, srcID, parentID, pXmin, sXmin, sCtid, storageMode string
+		var pid, srcID, parentID, pXmin, pCtid, sXmin, sCtid, storageMode string
 		var start, end, bodyBytes int
 		var digest, bodySHA []byte
 		var hasSrc, withdrawn, bodyIsNull bool
-		if err := rows.Scan(&pid, &srcID, &parentID, &start, &end, &digest, &pXmin, &hasSrc, &withdrawn, &sXmin, &sCtid, &storageMode, &bodyBytes, &bodyIsNull, &bodySHA); err != nil {
+		if err := rows.Scan(&pid, &srcID, &parentID, &start, &end, &digest, &pXmin, &pCtid, &hasSrc, &withdrawn, &sXmin, &sCtid, &storageMode, &bodyBytes, &bodyIsNull, &bodySHA); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -239,6 +241,7 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 				scope:        s.scope,
 				projectionID: pid,
 				projXmin:     pXmin,
+				projCtid:     pCtid,
 				sourceID:     srcID,
 				sourceXmin:   sXmin,
 				sourceCtid:   sCtid,
@@ -272,6 +275,7 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 					scope:        s.scope,
 					projectionID: pid,
 					projXmin:     pXmin,
+					projCtid:     pCtid,
 					sourceID:     srcID,
 					sourceXmin:   sXmin,
 					sourceCtid:   sCtid,
@@ -373,22 +377,45 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 			return nil, err
 		}
 
+		refsMonotonic := make(map[string]bool, len(refsBySource))
+		for sid, list := range refsBySource {
+			mono := true
+			for j := 1; j < len(list); j++ {
+				if list[j].byteStart < list[j-1].byteStart || list[j].byteEnd < list[j-1].byteEnd {
+					mono = false
+					break
+				}
+			}
+			refsMonotonic[sid] = mono
+		}
+
 		var uncachedChunked []chunkedProj
 		neededHashesMap := map[string][]byte{}
 		for i := range chunkedList {
 			cp := chunkedList[i]
 			allRefs := refsBySource[cp.sourceID]
+			mono := refsMonotonic[cp.sourceID]
+			startIdx := 0
+			if mono && len(allRefs) > 0 {
+				startIdx = sort.Search(len(allRefs), func(k int) bool {
+					return allRefs[k].byteEnd > cp.start
+				})
+			}
 			var overlap []chunkRefMeta
 			cursor := cp.start
 			prevIdx := -1
 			metaOK := true
 			stampHash := sha256.New()
-			for _, rm := range allRefs {
+			for j := startIdx; j < len(allRefs); j++ {
+				rm := allRefs[j]
 				if rm.byteEnd <= cp.start {
 					continue
 				}
 				if rm.byteStart >= cp.end {
-					break
+					if mono {
+						break
+					}
+					continue
 				}
 				if prevIdx >= 0 && rm.idx != prevIdx+1 {
 					metaOK = false
@@ -681,6 +708,168 @@ func (s *Store) entryReasonsBatch(ctx context.Context, q queryRunner, anchors []
 			out[a] = "missing"
 			continue
 		}
+		dr := docRev{a.Doc, a.Revision}
+		var pids []string
+		if revHasEntryManifest[dr] {
+			pids = entryProjs[a]
+			if len(pids) == 0 {
+				out[a] = "missing"
+				continue
+			}
+		} else {
+			if !revExists[dr] {
+				out[a] = "missing"
+				continue
+			}
+			pids = revProjs[dr]
+			if len(pids) == 0 {
+				out[a] = "missing"
+				continue
+			}
+		}
+		r := ""
+		for _, pid := range pids {
+			r = minNonEmptyReason(r, projReasons[pid])
+		}
+		out[a] = r
+	}
+	return out, nil
+}
+
+// headEntryReasonsBatch evaluates pm_entry_reason(s.scope, doc, head_rev, eid)
+// in batch for anchors already verified to exist on current head revisions
+// within the same REPEATABLE READ snapshot q. It avoids re-scanning historical
+// revisions and sending large doc_id parameter arrays while matching
+// pm_entry_reason and pm_revision_reason semantics identically.
+func (s *Store) headEntryReasonsBatch(ctx context.Context, q queryRunner, anchors []pgstore.Anchor) (map[pgstore.Anchor]string, error) {
+	if q == nil {
+		q = s.db
+	}
+	out := make(map[pgstore.Anchor]string, len(anchors))
+	if len(anchors) == 0 {
+		return out, nil
+	}
+
+	type docRev struct {
+		doc string
+		rev int
+	}
+
+	unique := make([]pgstore.Anchor, 0, len(anchors))
+	revSet := make(map[docRev]struct{}, len(anchors))
+	for _, a := range anchors {
+		if _, seen := out[a]; seen {
+			continue
+		}
+		out[a] = "missing"
+		unique = append(unique, a)
+		revSet[docRev{a.Doc, a.Revision}] = struct{}{}
+	}
+
+	// 1. Load pm_entry_manifest rows for all current head revisions in this scope.
+	//    Note: includes non-active sibling eids on head revisions so revHasEntryManifest
+	//    matches EXISTS (SELECT 1 FROM pm_entry_manifest WHERE doc_id AND revision).
+	revHasEntryManifest := make(map[docRev]bool, len(revSet))
+	entryProjs := make(map[pgstore.Anchor][]string, len(unique))
+	allProjIDs := make([]string, 0, len(unique))
+
+	mrows, err := q.Query(ctx, `
+		SELECT em.doc_id, em.revision, em.eid, em.projection_id
+		FROM pm_documents d
+		JOIN pm_entry_manifest em
+		  ON em.scope=d.scope AND em.doc_id=d.doc_id AND em.revision=d.head_revision
+		WHERE d.scope=$1`, s.scope)
+	if err != nil {
+		return nil, err
+	}
+	for mrows.Next() {
+		var a pgstore.Anchor
+		var pid string
+		if err := mrows.Scan(&a.Doc, &a.Revision, &a.EID, &pid); err != nil {
+			mrows.Close()
+			return nil, err
+		}
+		dr := docRev{a.Doc, a.Revision}
+		if _, wantedRev := revSet[dr]; !wantedRev {
+			continue
+		}
+		revHasEntryManifest[dr] = true
+		if _, wantedEntry := out[a]; wantedEntry {
+			entryProjs[a] = append(entryProjs[a], pid)
+			allProjIDs = append(allProjIDs, pid)
+		}
+	}
+	mrows.Close()
+	if err := mrows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 2. Fallback to pm_revisions + pm_manifest for head revisions without pm_entry_manifest rows.
+	var fallbackDocs []string
+	fallbackDocSet := map[string]struct{}{}
+	for _, a := range unique {
+		dr := docRev{a.Doc, a.Revision}
+		if !revHasEntryManifest[dr] {
+			if _, ok := fallbackDocSet[a.Doc]; !ok {
+				fallbackDocSet[a.Doc] = struct{}{}
+				fallbackDocs = append(fallbackDocs, a.Doc)
+			}
+		}
+	}
+	revExists := map[docRev]bool{}
+	revProjs := map[docRev][]string{}
+	if len(fallbackDocs) > 0 {
+		rrows, err := q.Query(ctx, `
+			SELECT doc_id, revision FROM pm_revisions
+			WHERE scope=$1 AND doc_id = ANY($2)`, s.scope, fallbackDocs)
+		if err != nil {
+			return nil, err
+		}
+		for rrows.Next() {
+			var dr docRev
+			if err := rrows.Scan(&dr.doc, &dr.rev); err != nil {
+				rrows.Close()
+				return nil, err
+			}
+			revExists[dr] = true
+		}
+		rrows.Close()
+		if err := rrows.Err(); err != nil {
+			return nil, err
+		}
+
+		pmrows, err := q.Query(ctx, `
+			SELECT doc_id, revision, projection_id FROM pm_manifest
+			WHERE scope=$1 AND doc_id = ANY($2)`, s.scope, fallbackDocs)
+		if err != nil {
+			return nil, err
+		}
+		for pmrows.Next() {
+			var dr docRev
+			var pid string
+			if err := pmrows.Scan(&dr.doc, &dr.rev, &pid); err != nil {
+				pmrows.Close()
+				return nil, err
+			}
+			if _, wantedRev := revSet[dr]; wantedRev {
+				revProjs[dr] = append(revProjs[dr], pid)
+				allProjIDs = append(allProjIDs, pid)
+			}
+		}
+		pmrows.Close()
+		if err := pmrows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	// 3. Batch-verify every referenced projection in the same snapshot.
+	projReasons, err := s.projectionReasonsBatch(ctx, q, allProjIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	// 4. Resolve per-entry reason matching pm_entry_reason / pm_revision_reason.
+	for _, a := range unique {
 		dr := docRev{a.Doc, a.Revision}
 		var pids []string
 		if revHasEntryManifest[dr] {
