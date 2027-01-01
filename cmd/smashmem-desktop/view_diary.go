@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/AstraFoundry/design/packages/mygo/sunbeam"
@@ -465,7 +464,7 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 								a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: thread, Title: sel.Label}})
 							})
 							quietButton(c, p, lucide.Sparkles(), "Distill", func() {
-								a.requestProposals("/api/v1/llm/distill/" + url.PathEscape(thread))
+								a.distillThread(thread)
 							})
 						}
 					}

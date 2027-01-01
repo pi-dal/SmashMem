@@ -59,6 +59,9 @@ func Start(parentCtx context.Context, cfg config.Config, watch bool) (*Instance,
 		_ = imp.StartWatcher(ctx)
 	}
 	llmSvc := llm.New(s, cfg.LLM)
+	go func() {
+		_, _ = llmSvc.DrainPendingProposals(ctx)
+	}()
 	if watch && cfg.LLM.AutoMemoryEnabled() {
 		startAutoMemoryLoop(ctx, s, llmSvc)
 	}

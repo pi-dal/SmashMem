@@ -197,7 +197,7 @@ func (a *application) memoryReader(c *ui.Context, p deskColors) {
 				a.selectPage(pageAI)
 			}).Disabled(a.ai.pending)
 			quietButton(c, p, lucide.Sparkles(), "Suggest links", func() {
-				a.requestProposals("/api/v1/llm/suggest-links/" + url.PathEscape(m.Doc))
+				a.suggestMemoryLinks(m.Doc)
 			})
 			quietButton(c, p, lucide.Link(), "Link", func() { a.memLinkOpen = !a.memLinkOpen })
 		})

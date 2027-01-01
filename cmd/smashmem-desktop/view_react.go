@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"math"
-	"net/url"
 	"strings"
 
 	"github.com/AstraFoundry/design/packages/mygo/sunbeam"
@@ -1035,7 +1034,7 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 				a.navigate(location{page: pageThreads, thread: &th})
 			})
 			quietButton(c, p, lucide.Sparkles(), "Distill", func() {
-				a.requestProposals("/api/v1/llm/distill/" + url.PathEscape(activeTh.ThreadID))
+				a.distillThread(activeTh.ThreadID)
 			})
 		})
 	}

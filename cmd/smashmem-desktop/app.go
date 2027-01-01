@@ -70,7 +70,6 @@ type statusPayload struct {
 type location struct {
 	graph           graphLocation
 	collectionQuery string
-	contextReview   bool
 	page            string
 	thread          *store.Thread
 	memory          *store.Memory
@@ -123,7 +122,7 @@ type application struct {
 	homeMemories                                                  []store.Memory
 	homeThreads                                                   []store.Thread
 	collection                                                    []store.GraphNode
-	libraryByAgent, contextReview                                 bool
+	libraryByAgent                                                bool
 	collectionQuery, memoryType                                   string
 	ai                                                            assistantState
 	skillNames                                                    []string
@@ -151,11 +150,10 @@ type application struct {
 	forceExitFn       func()
 	onBootChange      func(bool)
 
-	// Home (Working Memory + Proposals)
+	// Home (Working Memory)
 	wm        store.WorkingMemory
 	wmEditor  string
 	wmEditing bool
-	proposals []store.Proposal
 
 	// Diary and focused evidence
 	graphData                              store.ThreeLayerGraph
@@ -300,23 +298,23 @@ type application struct {
 func newApplication(apiURL string) *application {
 	cfg, _ := config.Load()
 	return &application{
-		cfg:             cfg,
-		skillRoot:       defaultSkillRoot(),
-		apiURL:          strings.TrimRight(apiURL, "/"),
-		client:          &http.Client{Timeout: 30 * time.Second},
-		events:          make(chan func(), 128),
-		stopCh:          make(chan struct{}),
-		shutdownDone:    make(chan struct{}),
-		notify:          func() {},
-		page:            pageHome,
-		history:         []location{{page: pageHome}},
-		memoryType:      "decision",
-		searchTab:       "Memories",
-		historyIndex:    0,
-		settingsTab:     settingsConnectors,
-		connectorTab:    "AI Tools",
-		aiModelTab:      "Magpie",
-		modelGroup:      "Recommended",
+		cfg:               cfg,
+		skillRoot:         defaultSkillRoot(),
+		apiURL:            strings.TrimRight(apiURL, "/"),
+		client:            &http.Client{Timeout: 30 * time.Second},
+		events:            make(chan func(), 128),
+		stopCh:            make(chan struct{}),
+		shutdownDone:      make(chan struct{}),
+		notify:            func() {},
+		page:              pageHome,
+		history:           []location{{page: pageHome}},
+		memoryType:        "decision",
+		searchTab:         "Memories",
+		historyIndex:      0,
+		settingsTab:       settingsConnectors,
+		connectorTab:      "AI Tools",
+		aiModelTab:        "Magpie",
+		modelGroup:        "Recommended",
 		threadShowTools:   true,
 		threadSelectedRow: -1,
 		agentHitDays:      7,
@@ -325,12 +323,12 @@ func newApplication(apiURL string) *application {
 		threadStepLoading: map[string]bool{},
 		threadStepErr:     map[string]string{},
 		threadBodyCancels: map[string]context.CancelFunc{},
-		apiMethod:       "GET",
-		guardToolInput:  "restore_snapshot",
-		guardArgInput:   "cluster=db1",
-		guardIdentInput: "cluster",
-		apiPathInput:    "/status",
-		closureSQLInput: "SELECT doc_id, revision, eid, left(body, 120) AS preview FROM v_active_d LIMIT 10",
+		apiMethod:         "GET",
+		guardToolInput:    "restore_snapshot",
+		guardArgInput:     "cluster=db1",
+		guardIdentInput:   "cluster",
+		apiPathInput:      "/status",
+		closureSQLInput:   "SELECT doc_id, revision, eid, left(body, 120) AS preview FROM v_active_d LIMIT 10",
 	}
 }
 
@@ -592,7 +590,6 @@ func (a *application) moveTo(index int) {
 		h.selected, h.query = a.selectedNodeID, a.graphSearch
 	}
 	a.history[a.historyIndex].collectionQuery = a.collectionQuery
-	a.history[a.historyIndex].contextReview = a.contextReview
 	a.historyIndex = index
 	dest := a.history[index]
 	if dest.page == pageGraph {
@@ -637,7 +634,6 @@ func (a *application) moveTo(index int) {
 	a.resetAPIResponse()
 	a.resetClosureSQL()
 	a.noticeMsg = ""
-	a.contextReview = dest.contextReview
 	a.refreshCurrentPage()
 }
 
@@ -840,7 +836,7 @@ func (a *application) refreshCurrentPage() {
 	case pageGuard:
 		a.resetGuard()
 	case pageHome, pageContext:
-		a.homeMemories, a.homeThreads, a.proposals = nil, nil, nil
+		a.homeMemories, a.homeThreads = nil, nil
 		if !a.wmEditing {
 			a.wm = store.WorkingMemory{}
 			a.wmEditor = ""
@@ -916,9 +912,6 @@ func (a *application) loadPageData(p string, request uint64) {
 			mu       sync.Mutex
 			firstErr error
 			wm       store.WorkingMemory
-			pr       struct {
-				Proposals []store.Proposal `json:"proposals"`
-			}
 			memories struct{ Memories []store.Memory }
 			threads  struct{ Threads []store.Thread }
 		)
@@ -932,14 +925,10 @@ func (a *application) loadPageData(p string, request uint64) {
 			}
 			mu.Unlock()
 		}
-		wg.Add(2)
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			recordErr(a.getJSON("/api/v1/working-memory", &wm))
-		}()
-		go func() {
-			defer wg.Done()
-			recordErr(a.getJSON("/api/v1/proposals?status=pending", &pr))
 		}()
 		if p == pageHome {
 			wg.Add(2)
@@ -965,7 +954,6 @@ func (a *application) loadPageData(p string, request uint64) {
 				a.wm = wm
 				a.wmEditor = wm.Content
 			}
-			a.proposals = pr.Proposals
 			if p == pageHome {
 				a.homeMemories = memories.Memories
 				a.homeThreads = threads.Threads
@@ -1182,10 +1170,47 @@ func (a *application) submitAction(method, path string, in, out any, success fun
 	}()
 }
 
-func (a *application) requestProposals(path string) {
-	var out struct{ Proposals []store.Proposal }
-	a.submitAction("POST", path, struct{}{}, &out, func() {
-		a.noticeMsg = fmt.Sprintf("%d proposals for review in Context", len(out.Proposals))
+func (a *application) distillThread(threadID string) {
+	var out struct {
+		Committed int              `json:"committed"`
+		Proposals []store.Proposal `json:"proposals"`
+	}
+	a.submitAction("POST", "/api/v1/llm/distill/"+url.PathEscape(threadID), struct{}{}, &out, func() {
+		n := max(out.Committed, len(out.Proposals))
+		switch n {
+		case 0:
+			a.noticeMsg = "No new memories to distill"
+		case 1:
+			a.noticeMsg = "Distilled 1 memory into Layer D"
+		default:
+			a.noticeMsg = fmt.Sprintf("Distilled %d memories into Layer D", n)
+		}
+		a.refreshAll()
+	})
+}
+
+func (a *application) suggestMemoryLinks(doc string) {
+	var out struct {
+		LinksAdded int              `json:"links_added"`
+		HeadID     string           `json:"head_id"`
+		Proposals  []store.Proposal `json:"proposals"`
+	}
+	a.submitAction("POST", "/api/v1/llm/suggest-links/"+url.PathEscape(doc), struct{}{}, &out, func() {
+		if out.HeadID != "" && a.selectedMemory != nil && a.selectedMemory.Doc == doc {
+			next := *a.selectedMemory
+			next.ID = out.HeadID
+			a.selectedMemory = &next
+			a.history[a.historyIndex].memory = &next
+		}
+		n := max(out.LinksAdded, len(out.Proposals))
+		switch n {
+		case 0:
+			a.noticeMsg = "No new related memories found"
+		case 1:
+			a.noticeMsg = "Linked 1 related memory"
+		default:
+			a.noticeMsg = fmt.Sprintf("Linked %d related memories", n)
+		}
 		a.refreshAll()
 	})
 }
@@ -1295,9 +1320,9 @@ func (a *application) addMemoryAction() {
 }
 
 const (
-	threadPageSize      = 20
-	threadStepPageSize  = 60
-	threadToolPreviewB  = 4096
+	threadPageSize     = 20
+	threadStepPageSize = 60
+	threadToolPreviewB = 4096
 )
 
 func (a *application) showThreadPage(page int) {

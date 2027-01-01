@@ -21,9 +21,8 @@ type AutoMemoryReport struct {
 
 // startAutoMemoryLoop runs the background Feynman pipeline when the watcher and
 // LLM are enabled: settled sessions are distilled into durable Layer-D memories,
-// soft `related` associations auto-commit without polluting formal dependency
-// closures, and closure-propagating edge proposals (requires/corrects/supplements/
-// supersedes) remain pending in sm_proposals for explicit human approval.
+// and same-workspace inferred associations commit directly as non-closure-propagating
+// `related` links without polluting formal Cl_T dependency closures or requiring review.
 func startAutoMemoryLoop(ctx context.Context, s *store.Store, llmSvc *llm.Service) {
 	go func() {
 		// Defer first background pass so startup stays snappy and low-power.
@@ -68,6 +67,11 @@ func RunAutoMemoryPass(
 	}
 	cutoff := time.Now().Add(-idleAfter)
 
+	if drainRep, err := llmSvc.DrainPendingProposals(ctx); err == nil {
+		rep.CommittedMemories += drainRep.CommittedMemories
+		rep.CommittedLinks += drainRep.CommittedLinks
+	}
+
 	// 1. Auto-distill recent settled visible sessions not yet distilled since last update.
 	tRows, err := s.DB().Query(ctx, `
 		SELECT t.thread_id
@@ -101,17 +105,13 @@ func RunAutoMemoryPass(
 			return rep, ctx.Err()
 		}
 		passCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		props, derr := llmSvc.DistillThread(passCtx, tid)
+		_, mems, derr := llmSvc.DistillAndCommit(passCtx, tid)
 		cancel()
 		if derr != nil {
 			continue
 		}
 		rep.DistilledThreads++
-		for _, prop := range props {
-			if _, mem, rerr := s.ResolveProposal(ctx, prop.ProposalID, true); rerr == nil && mem != nil {
-				rep.CommittedMemories++
-			}
-		}
+		rep.CommittedMemories += len(mems)
 	}
 
 	// 2. Auto-link recent visible Layer-D memories that have not yet run llm_links.
@@ -164,24 +164,13 @@ func RunAutoMemoryPass(
 			return rep, ctx.Err()
 		}
 		passCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
-		props, lerr := llmSvc.SuggestLinks(passCtx, doc)
+		committed, _, lerr := llmSvc.SuggestAndCommitLinks(passCtx, doc)
 		cancel()
 		if lerr != nil {
 			continue
 		}
 		rep.LinkedDocs++
-		for _, prop := range props {
-			// Only auto-commit non-closure-propagating soft associations (`related`).
-			// Closure-propagating links (requires/corrects/supplements/supersedes) carry
-			// hard ReadDelivery/W^up/WriteGuard authority and remain pending for human approval.
-			if prop.LinkKind != pgstore.Related {
-				rep.PendingStrongLinks++
-				continue
-			}
-			if _, _, rerr := s.ResolveProposal(ctx, prop.ProposalID, true); rerr == nil {
-				rep.CommittedLinks++
-			}
-		}
+		rep.CommittedLinks += len(committed)
 	}
 
 	// 3. Auto-refresh today's Working Memory when new Layer-D knowledge landed.

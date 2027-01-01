@@ -4,7 +4,6 @@ import (
 	_ "embed"
 	"fmt"
 	_ "image/jpeg"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -144,9 +143,6 @@ func (a *application) viewHome(c *ui.Context, p deskColors) {
 			})
 			ui.Text(c, fmt.Sprintf("%d projections  ·  %d hyperedges  ·  %d memory links", st.ProjectionsM0, st.HGHyperedgesE, st.LinksD)).FontSize(13).TextColor(p.Muted).Padding(0, 10)
 		})
-		if len(a.proposals) > 0 {
-			quietButton(c, p, lucide.List(), fmt.Sprintf("Review proposals (%d)", len(a.proposals)), func() { a.selectPage(pageContext); a.contextReview = true })
-		}
 		a.timeline(c, p)
 	})
 }
@@ -235,9 +231,7 @@ func (a *application) viewContext(c *ui.Context, p deskColors) {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 			pageTitle(c, p, "Context")
 			ui.Row(c).Gap(8).Children(func() {
-				if a.contextReview {
-					quietButton(c, p, lucide.RefreshCw(), "Refresh", a.refreshCurrentPage)
-				} else if a.wmEditing {
+				if a.wmEditing {
 					quietButton(c, p, nil, "Cancel", func() { a.wmEditing = false; a.wmEditor = a.wm.Content })
 					primaryButton(c, p, "Save", func() { a.updateBrief(false) })
 				} else {
@@ -246,18 +240,15 @@ func (a *application) viewContext(c *ui.Context, p deskColors) {
 				}
 			})
 		})
-		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			pillTab(c, p, "Working memory", !a.contextReview, func() { a.contextReview = false })
-			pillTab(c, p, fmt.Sprintf("Pending reviews (%d)", len(a.proposals)), a.contextReview, func() { a.contextReview = true })
-			ui.Spacer(c)
+		if a.wm.DayKey != "" && (a.wmEditing || !strings.Contains(a.wm.Content, a.wm.DayKey)) {
 			ui.Text(c, a.wm.DayKey).FontSize(14).TextColor(p.Tertiary)
-		})
-		if a.contextReview {
-			a.reviewProposals(c, p)
-			return
 		}
 		if a.wmEditing {
 			components.TextBox(c, &a.wmEditor, components.TextBoxOptions{Multiline: true}).FillWidth().Height(360)
+		} else if strings.TrimSpace(a.wm.Content) == "" {
+			surface(c, p).Children(func() {
+				ui.Text(c, "No working memory brief yet. Refresh brief to generate today's summary or Edit to write your own.").FontSize(14).TextColor(p.Muted)
+			})
 		} else {
 			renderMarkdown(c, p, a.wm.Content)
 		}
@@ -286,36 +277,4 @@ func (a *application) updateBrief(refresh bool) {
 			}
 		})
 	}()
-}
-
-func (a *application) reviewProposals(c *ui.Context, p deskColors) {
-	ui.Column(c).FillWidth().Gap(10).Children(func() {
-		ui.Text(c, fmt.Sprintf("Pending Reviews (%d)", len(a.proposals))).FontSize(14).FontWeight(600).TextColor(p.Ink)
-		if len(a.proposals) == 0 {
-			surface(c, p).Children(func() {
-				ui.Text(c, "Everything is reviewed. Distill a thread or suggest links from a memory to review new proposals.").FontSize(13).TextColor(p.Muted)
-			})
-			return
-		}
-		for _, prop := range a.proposals {
-			prop := prop
-			surface(c, p).Children(func() {
-				ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(10).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-						softTag(c, p, "type", prop.UnitType)
-						ui.Text(c, prop.Title).FontSize(14).FontWeight(600).TextColor(p.Ink)
-					})
-					ui.Row(c).Gap(8).Children(func() {
-						quietButton(c, p, nil, "Dismiss", func() {
-							a.submitAction("POST", "/api/v1/proposals/"+url.PathEscape(prop.ProposalID)+"/resolve", map[string]any{"approve": false}, nil, a.refreshAll)
-						})
-						quietButton(c, p, nil, "Approve", func() {
-							a.submitAction("POST", "/api/v1/proposals/"+url.PathEscape(prop.ProposalID)+"/resolve", map[string]any{"approve": true}, nil, a.refreshAll)
-						})
-					})
-				})
-				ui.Text(c, prop.Body).FontSize(13).TextColor(p.Muted).Selectable()
-			})
-		}
-	})
 }

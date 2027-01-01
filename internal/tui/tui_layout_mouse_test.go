@@ -271,21 +271,17 @@ func TestTUIInteractivityAllTabs(t *testing.T) {
 		t.Fatalf("expected confirming withdraw to drop visible memory count to 23:\n%s", ansi.Strip(m.View()))
 	}
 
-	// 2. Home tab: approve pending proposal with 'a', and mouse-wheel scroll Working Memory on left
+	// 2. Home tab: full-width Working Memory with zero Pending Proposals review pane, scrollable across full width
 	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
 	m = execCmd(m, cmd)
-	if !strings.Contains(ansi.Strip(m.View()), "Pending Proposals (1)") {
-		t.Fatalf("expected 1 pending proposal on Home tab")
+	homePlain := ansi.Strip(m.View())
+	if strings.Contains(homePlain, "Pending Proposals") || strings.Contains(homePlain, "a Approve") || strings.Contains(homePlain, "x Reject") {
+		t.Fatalf("expected Home tab to omit legacy Pending Proposals review pane:\n%s", homePlain)
 	}
-	wmBefore := ansi.Strip(m.View())
-	m, _ = m.Update(tea.MouseMsg{X: 15, Y: 10, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+	wmBefore := homePlain
+	m, _ = m.Update(tea.MouseMsg{X: 85, Y: 10, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
 	if ansi.Strip(m.View()) == wmBefore {
-		t.Fatalf("expected mouse wheel down on Home left pane to scroll Working Memory")
-	}
-	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	m = execCmd(m, cmd)
-	if !strings.Contains(ansi.Strip(m.View()), "Pending Proposals (0)") {
-		t.Fatalf("expected 'a' to approve proposal and refresh count to 0:\n%s", ansi.Strip(m.View()))
+		t.Fatalf("expected mouse wheel down anywhere on full-width Home pane to scroll Working Memory")
 	}
 
 	// 2b. Graph tab: filter layers with 'f' and click connected edge to jump

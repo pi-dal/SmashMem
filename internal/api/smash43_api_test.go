@@ -98,28 +98,24 @@ func TestSmash43EndToEndRESTAndMCPFlow(t *testing.T) {
 	}
 	var distillResp struct {
 		Proposals []store.Proposal `json:"proposals"`
+		Committed int              `json:"committed"`
 	}
 	if err := json.Unmarshal(body, &distillResp); err != nil || len(distillResp.Proposals) == 0 {
 		t.Fatalf("decode distill proposals: len=%d err=%v body=%s", len(distillResp.Proposals), err, string(body))
 	}
-
-	// Approve proposals over HTTP API
+	if distillResp.Committed != len(distillResp.Proposals) {
+		t.Fatalf("expected HTTP distill to directly commit all proposals into Layer D without manual approval, got proposals=%d committed=%d body=%s",
+			len(distillResp.Proposals), distillResp.Committed, string(body))
+	}
 	var approvedDocs []string
 	for _, p := range distillResp.Proposals {
-		c2, b2 := postJSON("/api/v1/proposals/"+p.ProposalID+"/resolve", map[string]any{"approve": true})
-		if c2 != 200 {
-			t.Fatalf("resolve proposal %s: code=%d body=%s", p.ProposalID, c2, string(b2))
+		if p.Status != "approved" || p.ResultDoc == "" {
+			t.Fatalf("expected auto-approved proposal with result_doc, got %+v", p)
 		}
-		var res struct {
-			Memory *store.Memory `json:"memory"`
-		}
-		_ = json.Unmarshal(b2, &res)
-		if res.Memory != nil {
-			approvedDocs = append(approvedDocs, res.Memory.Doc)
-		}
+		approvedDocs = append(approvedDocs, p.ResultDoc)
 	}
-	if len(approvedDocs) == 0 {
-		t.Fatalf("expected >=1 approved memory doc")
+	if st, err := s.Stats(ctx); err != nil || st.PendingProposals != 0 {
+		t.Fatalf("expected 0 pending proposals after HTTP distill, stats=%+v err=%v", st, err)
 	}
 
 	// 3. Record 3 zero-yield FeedbackEvents on the first distilled draft via MCP HTTP (/mcp) -> verify SelectInlineContext demotes it!
@@ -177,5 +173,36 @@ func TestSmash43EndToEndRESTAndMCPFlow(t *testing.T) {
 	var ccRes store.CompactSupplementsResult
 	if err := json.Unmarshal(ccBody, &ccRes); err != nil || !ccRes.Compacted || ccRes.Memory == nil {
 		t.Fatalf("expected Compacted=true via REST, got res=%+v err=%v body=%s", ccRes, err, string(ccBody))
+	}
+
+	// 5. POST /api/v1/llm/suggest-links/{doc} commits same-workspace inferred associations directly as `related` with 0 pending proposals.
+	postJSON("/api/v1/memories", map[string]any{
+		"doc":   "mem-e2e-link-old",
+		"title": "Old rotation_timeout policy",
+		"body":  "Set vault_rotation_worker rotation_timeout=30s.",
+	})
+	postJSON("/api/v1/memories", map[string]any{
+		"doc":   "mem-e2e-link-new",
+		"title": "Updated rotation_timeout policy",
+		"body":  "Instead of rotation_timeout=30s, set vault_rotation_worker rotation_timeout=120s.",
+	})
+	slCode, slBody := postJSON("/api/v1/llm/suggest-links/mem-e2e-link-new", map[string]any{})
+	if slCode != 200 {
+		t.Fatalf("POST suggest-links: code=%d body=%s", slCode, string(slBody))
+	}
+	var slResp struct {
+		Proposals  []store.Proposal `json:"proposals"`
+		LinksAdded int              `json:"links_added"`
+	}
+	if err := json.Unmarshal(slBody, &slResp); err != nil || slResp.LinksAdded < 1 {
+		t.Fatalf("expected suggest-links to directly commit >=1 related link, got resp=%+v err=%v body=%s", slResp, err, string(slBody))
+	}
+	for _, p := range slResp.Proposals {
+		if p.Status != "approved" || p.LinkKind != "related" {
+			t.Fatalf("expected approved related link proposal from HTTP suggest-links, got %+v", p)
+		}
+	}
+	if st, err := s.Stats(ctx); err != nil || st.PendingProposals != 0 {
+		t.Fatalf("expected 0 pending proposals after HTTP suggest-links, stats=%+v err=%v", st, err)
 	}
 }

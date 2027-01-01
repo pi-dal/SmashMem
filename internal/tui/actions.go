@@ -27,7 +27,6 @@ type (
 	msgLoaded struct {
 		status    statusData
 		wm        store.WorkingMemory
-		proposals []store.Proposal
 		graph     store.ThreeLayerGraph
 		memories  []store.Memory
 		threads   []store.Thread
@@ -71,11 +70,6 @@ func (m Model) cmdReload() tea.Cmd {
 			return out
 		}
 		_ = getJSON(client, apiURL+"/api/v1/working-memory", &out.wm)
-		var pr struct {
-			Proposals []store.Proposal `json:"proposals"`
-		}
-		_ = getJSON(client, apiURL+"/api/v1/proposals?status=pending", &pr)
-		out.proposals = pr.Proposals
 
 		_ = getJSON(client, apiURL+"/api/v1/graph/layers?limit=60", &out.graph)
 
@@ -188,20 +182,6 @@ func (m Model) cmdGuardCheck() tea.Cmd {
 	}
 }
 
-func (m Model) cmdResolveProposal(proposalID string, approve bool) tea.Cmd {
-	apiURL, client := m.apiURL, m.client
-	return func() tea.Msg {
-		err := postJSON(client, apiURL+"/api/v1/proposals/"+url.PathEscape(proposalID)+"/resolve", map[string]any{
-			"approve": approve,
-		}, nil)
-		verb := "Rejected"
-		if approve {
-			verb = "Approved"
-		}
-		return msgAction{notice: verb + " proposal " + proposalID, err: err, reload: true}
-	}
-}
-
 func (m Model) cmdAddMemory(in store.AddMemoryInput) tea.Cmd {
 	apiURL, client := m.apiURL, m.client
 	return func() tea.Msg {
@@ -222,11 +202,13 @@ func (m Model) cmdDistillThread(threadID string) tea.Cmd {
 	apiURL, client := m.apiURL, m.client
 	return func() tea.Msg {
 		var out struct {
+			Committed int              `json:"committed"`
 			Proposals []store.Proposal `json:"proposals"`
 		}
 		err := postJSON(client, apiURL+"/api/v1/llm/distill/"+url.PathEscape(threadID), map[string]any{}, &out)
+		n := max(out.Committed, len(out.Proposals))
 		return msgAction{
-			notice: fmt.Sprintf("Distilled %s -> %d proposal(s)", threadID, len(out.Proposals)),
+			notice: fmt.Sprintf("Distilled %s -> %d memory(ies) committed", threadID, n),
 			err:    err,
 			reload: true,
 		}

@@ -233,7 +233,7 @@ func (svc *Service) validateLinkDrafts(
 		if workspacesConflict(srcWS, svc.resolveMemoryWorkspace(ctx, dst)) {
 			continue
 		}
-		if alreadyLinked[dstDoc+"|"+kind] || seenInBatch[dstDoc] {
+		if alreadyLinked[dstDoc+"|*"] || alreadyLinked[dstDoc+"|"+kind] || seenInBatch[dstDoc] {
 			continue
 		}
 		if svc.wouldCreateClosureCycle(ctx, src.Doc, kind, dstDoc) {

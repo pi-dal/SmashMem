@@ -976,6 +976,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 		}
 		if len(dDocs) > 0 {
 			inferredReason := map[string]string{}
+			inferredPairReason := map[string]string{}
 			if prows, perr := s.db.Query(ctx, `
 				SELECT link_src, link_kind, link_dst, COALESCE(body, '')
 				FROM sm_proposals
@@ -985,6 +986,9 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 					var lsrc, lkind, ldst, lbody string
 					if prows.Scan(&lsrc, &lkind, &ldst, &lbody) == nil {
 						inferredReason[lsrc+"|"+lkind+"|"+ldst] = lbody
+						if _, exists := inferredPairReason[lsrc+"|"+ldst]; !exists {
+							inferredPairReason[lsrc+"|"+ldst] = lbody
+						}
 					}
 				}
 				prows.Close()
@@ -1009,6 +1013,13 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 					if reason, ok := inferredReason[src+"|"+kind+"|"+dst.Doc]; ok {
 						res.Edges[before].Origin = "inferred"
 						res.Edges[before].Reason = reason
+					} else if kind == pgstore.Related {
+						if reason, ok := inferredPairReason[src+"|"+dst.Doc]; ok {
+							res.Edges[before].Origin = "inferred"
+							res.Edges[before].Reason = reason
+						} else {
+							res.Edges[before].Origin = "authored"
+						}
 					} else {
 						res.Edges[before].Origin = "authored"
 					}

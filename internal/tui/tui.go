@@ -59,7 +59,6 @@ type Model struct {
 
 	status       statusData
 	wm           store.WorkingMemory
-	proposals    []store.Proposal
 	graph        store.ThreeLayerGraph
 	graphLayer   string
 	highlight    map[string]bool
@@ -181,7 +180,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errMsg = ""
 		m.status = msg.status
 		m.wm = msg.wm
-		m.proposals = msg.proposals
 		m.graph = msg.graph
 		m.memories = msg.memories
 		m.threads = msg.threads
@@ -287,20 +285,16 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if msg.Button == tea.MouseButtonWheelUp {
 			delta = -3
 		}
+		if m.tab == tabHome {
+			m.wmOff = clampInt(m.wmOff+delta, 0, frame.leftMaxOff)
+			return m, nil
+		}
 		hitPane := m.hitPaneAt(frame.zones, msg.X, msg.Y)
 		if hitPane == zonePaneRight {
-			if m.tab == tabHome {
-				// Home right pane is proposals list
-				return m.moveCursor(delta/3, frame)
-			}
 			m.rightOff = clampInt(m.rightOff+delta, 0, frame.rightMaxOff)
 			return m, nil
 		}
 		if hitPane == zonePaneLeft {
-			if m.tab == tabHome {
-				m.wmOff = clampInt(m.wmOff+delta, 0, frame.leftMaxOff)
-				return m, nil
-			}
 			if m.tab == tabGuard {
 				return m, nil
 			}
@@ -511,14 +505,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.runActionID("search")
 
 	// Tab-specific actions
-	case "a":
-		if m.tab == tabHome {
-			return m.runActionID("approve")
-		}
 	case "x":
-		if m.tab == tabHome {
-			return m.runActionID("reject")
-		}
 		if m.tab == tabGraph {
 			return m.runActionID("clear_graph")
 		}
@@ -630,12 +617,8 @@ func (m Model) scrollOrMove(delta int, frame renderedFrame) (tea.Model, tea.Cmd)
 		return m, nil
 	}
 	if m.tab == tabHome {
-		if !m.focusRight {
-			// Scroll Working Memory
-			m.wmOff = clampInt(m.wmOff+delta, 0, frame.leftMaxOff)
-			return m, nil
-		}
-		return m.moveCursor(delta, frame)
+		m.wmOff = clampInt(m.wmOff+delta, 0, frame.leftMaxOff)
+		return m, nil
 	}
 	if m.focusRight {
 		m.rightOff = clampInt(m.rightOff+delta, 0, frame.rightMaxOff)
@@ -645,7 +628,7 @@ func (m Model) scrollOrMove(delta int, frame renderedFrame) (tea.Model, tea.Cmd)
 }
 
 func (m Model) jumpStartEnd(toEnd bool, frame renderedFrame) (tea.Model, tea.Cmd) {
-	if m.tab == tabHome && !m.focusRight {
+	if m.tab == tabHome {
 		if toEnd {
 			m.wmOff = frame.leftMaxOff
 		} else {
@@ -653,7 +636,7 @@ func (m Model) jumpStartEnd(toEnd bool, frame renderedFrame) (tea.Model, tea.Cmd
 		}
 		return m, nil
 	}
-	if m.focusRight && m.tab != tabHome {
+	if m.focusRight {
 		if toEnd {
 			m.rightOff = frame.rightMaxOff
 		} else {
@@ -698,9 +681,6 @@ func (m Model) moveCursor(delta int, frame renderedFrame) (tea.Model, tea.Cmd) {
 
 func (m *Model) syncListOffset(frame renderedFrame) {
 	viewRows := frame.leftViewRows
-	if m.tab == tabHome {
-		viewRows = frame.rightViewRows
-	}
 	if viewRows < 1 {
 		viewRows = 1
 	}
@@ -732,18 +712,6 @@ func (m Model) runActionID(id string) (tea.Model, tea.Cmd) {
 		m.busy = true
 		m.notice = "Refreshing Working Memory…"
 		return m, m.cmdRefreshWM()
-	case "approve":
-		if len(m.proposals) > 0 && m.cursor < len(m.proposals) {
-			m.busy = true
-			return m, m.cmdResolveProposal(m.proposals[m.cursor].ProposalID, true)
-		}
-		return m, nil
-	case "reject":
-		if len(m.proposals) > 0 && m.cursor < len(m.proposals) {
-			m.busy = true
-			return m, m.cmdResolveProposal(m.proposals[m.cursor].ProposalID, false)
-		}
-		return m, nil
 	case "backtrace":
 		nodes := m.visibleGraphNodes()
 		if len(nodes) > 0 && m.cursor < len(nodes) {
@@ -1012,7 +980,7 @@ func (m Model) switchTab(t tabID) (tea.Model, tea.Cmd) {
 	m.rightOff = 0
 	m.confirmWithdrawDoc = ""
 	m.guardEditing = false
-	m.focusRight = (t == tabHome && len(m.proposals) > 0)
+	m.focusRight = false
 	m.clampAll()
 	if t == tabThreads && len(m.threads) > 0 {
 		return m, m.cmdLoadThreadArts(m.threads[0].ThreadID)
@@ -1042,8 +1010,6 @@ func (m *Model) clampCursor() {
 
 func (m Model) listLen() int {
 	switch m.tab {
-	case tabHome:
-		return len(m.proposals)
 	case tabGraph:
 		return len(m.visibleGraphNodes())
 	case tabMemories:

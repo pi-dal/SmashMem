@@ -1445,22 +1445,33 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDistillThread(w http.ResponseWriter, r *http.Request) {
 	tid := r.PathValue("thread_id")
-	props, err := s.llm.DistillThread(r.Context(), tid)
+	props, mems, err := s.llm.DistillAndCommit(r.Context(), tid)
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"proposals": props})
+	writeJSON(w, 200, map[string]any{
+		"proposals": props,
+		"committed": len(mems),
+	})
 }
 
 func (s *Server) handleSuggestLinks(w http.ResponseWriter, r *http.Request) {
 	doc := r.PathValue("doc")
-	props, err := s.llm.SuggestLinks(r.Context(), doc)
+	props, mem, err := s.llm.SuggestAndCommitLinks(r.Context(), doc)
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"proposals": props})
+	headID := ""
+	if mem != nil {
+		headID = mem.ID
+	}
+	writeJSON(w, 200, map[string]any{
+		"proposals":   props,
+		"links_added": len(props),
+		"head_id":     headID,
+	})
 }
 
 func (s *Server) handleMagpieStatus(w http.ResponseWriter, r *http.Request) {

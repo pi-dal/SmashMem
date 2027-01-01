@@ -59,6 +59,28 @@ func TestRunAutoMemoryPassDistillsLinksAndCommitsAutomatically(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Also seed a legacy pending strong link proposal to verify RunAutoMemoryPass drains backlog to 0.
+	if _, err := s.AddMemory(ctx, store.AddMemoryInput{
+		Doc:       "mem-legacy-target",
+		Title:     "Legacy target policy",
+		Body:      "Cluster sync baseline.",
+		UnitType:  "fact",
+		Workspace: "/Users/dev/SmashMem",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddProposal(ctx, store.Proposal{
+		ProposalID: "prop-legacy-pending",
+		Kind:       "link",
+		Title:      "mem-old-lease --supplements--> mem-legacy-target",
+		Body:       "legacy pending inferred qualifier",
+		LinkSrc:    "mem-old-lease",
+		LinkKind:   pgstore.Supplements,
+		LinkDst:    "mem-legacy-target",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	llmSvc := llm.New(s, config.LLMConfig{}) // deterministic offline path in tests
 	rep, err := daemon.RunAutoMemoryPass(ctx, s, llmSvc, 5, 10, 30*time.Second)
 	if err != nil {
@@ -67,11 +89,11 @@ func TestRunAutoMemoryPassDistillsLinksAndCommitsAutomatically(t *testing.T) {
 	if rep.DistilledThreads != 1 || rep.CommittedMemories < 1 {
 		t.Fatalf("expected 1 auto-distilled thread & >=1 auto-committed memory, got %+v", rep)
 	}
-	if rep.PendingStrongLinks < 1 {
-		t.Fatalf("expected >=1 closure-propagating link proposal held pending for human approval, got %+v", rep)
+	if rep.PendingStrongLinks != 0 {
+		t.Fatalf("expected 0 pending strong links under policy 1a direct related commit, got %+v", rep)
 	}
-	if rep.CommittedLinks != 0 {
-		t.Fatalf("expected 0 auto-committed closure-propagating links, got %+v", rep)
+	if rep.CommittedLinks < 2 {
+		t.Fatalf("expected >=2 auto-committed related links (drained backlog + newly inferred), got %+v", rep)
 	}
 	if !rep.RefreshedBrief {
 		t.Fatal("expected working memory brief to refresh after auto-commit")
@@ -81,11 +103,11 @@ func TestRunAutoMemoryPassDistillsLinksAndCommitsAutomatically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.PendingProposals < 1 {
-		t.Errorf("expected >=1 pending closure-propagating link proposal awaiting approval, got %d", st.PendingProposals)
+	if st.PendingProposals != 0 {
+		t.Errorf("expected 0 pending proposals after RunAutoMemoryPass, got %d", st.PendingProposals)
 	}
-	if st.MemoriesD < 2 || st.LinksD != 0 {
-		t.Errorf("expected >=2 D memories and 0 unapproved strong D links, got memories=%d links=%d", st.MemoriesD, st.LinksD)
+	if st.MemoriesD < 3 || st.LinksD < 2 {
+		t.Errorf("expected >=3 D memories and >=2 committed related D links, got memories=%d links=%d", st.MemoriesD, st.LinksD)
 	}
 
 	// Second pass must be idempotent (zero duplicate work).

@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"net/url"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -120,7 +119,7 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 							a.openGraphNode("M0:" + t.SourceID)
 						})
 						primaryButton(c, p, "Distill", func() {
-							a.requestProposals("/api/v1/llm/distill/" + url.PathEscape(t.ThreadID))
+							a.distillThread(t.ThreadID)
 						})
 					})
 				})
@@ -280,7 +279,7 @@ func (a *application) viewThreads(c *ui.Context, p deskColors) {
 					}
 				}
 
-				ui.Column(c.Key("row-"+st.ID)).FillWidth().Gap(8).Children(func() {
+				ui.Column(c.Key("row-" + st.ID)).FillWidth().Gap(8).Children(func() {
 					if hasInlineSkills {
 						hasRemainingMsg := !isTool && strings.TrimSpace(st.Body) != ""
 						msgMatches := hasRemainingMsg && (qMsg == "" || strings.Contains(strings.ToLower(st.Body+" "+st.Role), qMsg))

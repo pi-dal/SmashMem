@@ -46,22 +46,22 @@ type FeynmanProgress struct {
 
 // FeynmanReport summarizes a completed RunFeynmanBackfill run.
 type FeynmanReport struct {
-	StartedAt         time.Time                 `json:"started_at"`
-	DurationMs        float64                   `json:"duration_ms"`
-	Sources           []string                  `json:"sources"`
-	Model             string                    `json:"model"`
-	Imports           map[string]importers.ImportReport `json:"imports,omitempty"`
-	TotalThreadsFound int                       `json:"total_threads_found"`
-	DistilledThreads  int                       `json:"distilled_threads"`
-	DistillErrors     int                       `json:"distill_errors"`
-	CommittedMemories int                       `json:"committed_memories"`
-	TotalLinkDocs     int                       `json:"total_link_docs"`
-	LinkedDocs         int                       `json:"linked_docs"`
-	LinkSkipped        int                       `json:"link_skipped"`
-	LinkErrors         int                       `json:"link_errors"`
-	CommittedLinks     int                       `json:"committed_links"`
-	PendingStrongLinks int                       `json:"pending_strong_links"`
-	RefreshedBrief     bool                      `json:"refreshed_brief"`
+	StartedAt          time.Time                         `json:"started_at"`
+	DurationMs         float64                           `json:"duration_ms"`
+	Sources            []string                          `json:"sources"`
+	Model              string                            `json:"model"`
+	Imports            map[string]importers.ImportReport `json:"imports,omitempty"`
+	TotalThreadsFound  int                               `json:"total_threads_found"`
+	DistilledThreads   int                               `json:"distilled_threads"`
+	DistillErrors      int                               `json:"distill_errors"`
+	CommittedMemories  int                               `json:"committed_memories"`
+	TotalLinkDocs      int                               `json:"total_link_docs"`
+	LinkedDocs         int                               `json:"linked_docs"`
+	LinkSkipped        int                               `json:"link_skipped"`
+	LinkErrors         int                               `json:"link_errors"`
+	CommittedLinks     int                               `json:"committed_links"`
+	PendingStrongLinks int                               `json:"pending_strong_links"`
+	RefreshedBrief     bool                              `json:"refreshed_brief"`
 }
 
 // RunFeynmanBackfill imports all pending sessions across the configured sources and runs
@@ -96,6 +96,11 @@ func RunFeynmanBackfill(
 			p.Elapsed = time.Since(start)
 			opts.Progress(p)
 		}
+	}
+
+	if drainRep, err := llmSvc.DrainPendingProposals(ctx); err == nil {
+		rep.CommittedMemories += drainRep.CommittedMemories
+		rep.CommittedLinks += drainRep.CommittedLinks
 	}
 
 	// Phase 1: Import all sessions across requested sources (limit=0 means unlimited).
@@ -154,7 +159,7 @@ func RunFeynmanBackfill(
 						return
 					}
 					callCtx, cancel := context.WithTimeout(ctx, distillTimeout)
-					props, derr := llmSvc.DistillThread(callCtx, tid)
+					_, mems, derr := llmSvc.DistillAndCommit(callCtx, tid)
 					cancel()
 					if derr != nil {
 						errCnt.Add(1)
@@ -163,11 +168,7 @@ func RunFeynmanBackfill(
 						}
 					} else {
 						distilledCnt.Add(1)
-						for _, prop := range props {
-							if _, mem, rerr := s.ResolveProposal(ctx, prop.ProposalID, true); rerr == nil && mem != nil {
-								memCommitted.Add(1)
-							}
-						}
+						memCommitted.Add(int64(len(mems)))
 					}
 					d := int(doneCount.Add(1))
 					if d == 1 || d%10 == 0 || d == len(threadIDs) {
@@ -235,17 +236,8 @@ func RunFeynmanBackfill(
 							linkedCnt.Add(1)
 							if len(props) > 0 {
 								resolveMu.Lock()
-								for _, prop := range props {
-									// Never auto-commit LLM-inferred closure-propagating edges into Layer D;
-									// leave requires/corrects/supplements/supersedes pending for explicit approval.
-									if prop.LinkKind != pgstore.Related {
-										pendingStrong.Add(1)
-										continue
-									}
-									if _, _, rerr := s.ResolveProposal(ctx, prop.ProposalID, true); rerr == nil {
-										linkCommitted.Add(1)
-									}
-								}
+								committed, _ := llmSvc.CommitLinkProposals(ctx, props)
+								linkCommitted.Add(int64(len(committed)))
 								resolveMu.Unlock()
 							}
 						}

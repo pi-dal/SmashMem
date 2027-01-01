@@ -275,7 +275,7 @@ func (m Model) renderFooter(W, rowY int, zones *[]hitZone) string {
 	var hints []string
 	switch m.tab {
 	case tabHome:
-		hints = []string{"h/l pane", "j/k scroll/select", "a approve", "x reject", "R refresh WM", "s import", "S sync", "? help", "q quit"}
+		hints = []string{"j/k scroll", "PgUp/PgDn page", "g/G top/end", "R refresh WM", "s import", "S sync", "M Magpie", "? help", "q quit"}
 	case tabGraph:
 		hints = []string{"h/l pane", "f layer", "b backtrace", "c closure Cl_T", "d drift", "x clear", "Enter jump", "? help", "q quit"}
 	case tabMemories:
@@ -307,136 +307,60 @@ func splitWidths(W, leftPct, minLeft, minRight int) (leftW, rightW int) {
 	return leftW, rightW
 }
 
-// ── Tab 1: Home (Working Memory + Pending Proposals) ─────────────────────────
+// ── Tab 1: Home (Full-width Working Memory) ─────────────────────────────────
 func (m Model) renderHome(W, bodyTop, bodyH int, hover hoverState, zones *[]hitZone) ([]string, int, int, int, int) {
-	leftW, rightW := splitWidths(W, 56, 30, 26)
 	*zones = append(*zones,
-		hitZone{X1: 0, Y1: bodyTop, X2: leftW, Y2: bodyTop + bodyH, Kind: zonePaneLeft},
-		hitZone{X1: leftW + 1, Y1: bodyTop, X2: W, Y2: bodyTop + bodyH, Kind: zonePaneRight},
+		hitZone{X1: 0, Y1: bodyTop, X2: W, Y2: bodyTop + bodyH, Kind: zonePaneLeft},
 	)
 
-	// Left Pane: Working Memory (Markdown rendered!)
-	leftTextW := max(10, leftW-4)
-	leftContentH := max(2, bodyH-2)
-	leftToolbar := renderChipRow([]chipItem{
+	textW := max(10, W-4)
+	contentH := max(2, bodyH-2)
+	toolbar := renderChipRow([]chipItem{
 		{Label: "R Refresh", Kind: zoneAction, ID: "refresh_wm"},
 		{Label: "s Import", Kind: zoneAction, ID: "sync"},
 		{Label: "S Sync", Kind: zoneAction, ID: "cross_sync"},
 		{Label: "M Magpie", Kind: zoneAction, ID: "magpie"},
-	}, 2, bodyTop+1, leftTextW, hover, zones)
+	}, 2, bodyTop+1, textW, hover, zones)
 
 	wmText := strings.TrimSpace(m.wm.Content)
 	var wmRendered []string
 	if wmText == "" {
-		wmRendered = wrapText("No Working Memory yet. Press Shift+R or click [R Refresh] to synthesize today's briefing.", leftTextW)
+		wmRendered = wrapText("No Working Memory yet. Press Shift+R or click [R Refresh] to synthesize today's briefing.", textW)
 		for i := range wmRendered {
 			wmRendered[i] = stMuted.Render(wmRendered[i])
 		}
 	} else {
-		wmRendered = renderMarkdown(wmText, leftTextW)
+		wmRendered = renderMarkdown(wmText, textW)
 	}
-	wmViewRows := max(1, leftContentH-2)
+	wmViewRows := max(1, contentH-2)
 	wmMaxOff := max(0, len(wmRendered)-wmViewRows)
 	wmOff := min(max(0, m.wmOff), wmMaxOff)
 	wmEnd := min(len(wmRendered), wmOff+wmViewRows)
 
-	leftLines := make([]string, 0, leftContentH)
-	leftLines = append(leftLines, leftToolbar, stDim.Render(strings.Repeat("─", leftTextW)))
-	leftLines = append(leftLines, wmRendered[wmOff:wmEnd]...)
+	lines := make([]string, 0, contentH)
+	lines = append(lines, toolbar, stDim.Render(strings.Repeat("─", textW)))
+	lines = append(lines, wmRendered[wmOff:wmEnd]...)
 
 	wmTitle := "Working Memory"
 	if m.wm.DayKey != "" {
 		wmTitle += " · " + m.wm.DayKey
 	}
-	leftBox := renderPaneBox(paneSpec{
-		OuterW:         leftW,
+	box := renderPaneBox(paneSpec{
+		OuterW:         W,
 		OuterH:         bodyH,
 		Title:          wmTitle,
 		RightBadge:     m.wm.Source,
 		FooterInfo:     scrollFooterText(wmOff, wmViewRows, len(wmRendered)),
-		Focused:        !m.focusRight,
-		Hovered:        hover.in(0, bodyTop, leftW, bodyTop+bodyH),
-		Lines:          leftLines,
+		Focused:        true,
+		Hovered:        hover.in(0, bodyTop, W, bodyTop+bodyH),
+		Lines:          lines,
 		ScrollOff:      wmOff,
 		TotalLines:     len(wmRendered),
 		ViewRows:       wmViewRows,
 		ScrollStartRow: 2,
 	})
 
-	// Right Pane: Pending Proposals (List + Selected Markdown Preview + Approve/Reject)
-	rightTextW := max(10, rightW-4)
-	rightContentH := max(2, bodyH-2)
-	rightBaseX := leftW + 1 + 2
-
-	rightLines := make([]string, 0, rightContentH)
-	propListRows := max(2, rightContentH/2-1)
-	if len(m.proposals) == 0 {
-		propListRows = rightContentH
-	}
-	pStart, pEnd, pMaxOff := computeListWindow(len(m.proposals), m.cursor, propListRows, m.leftOff)
-
-	if len(m.proposals) == 0 {
-		rightLines = append(rightLines, stMuted.Render("No pending proposals."), "")
-		for _, wl := range wrapText("Use Threads → [D Distill] or MCP/Desktop to propose Layer-D memories.", rightTextW) {
-			rightLines = append(rightLines, stDim.Render(wl))
-		}
-	} else {
-		for i := pStart; i < pEnd; i++ {
-			p := m.proposals[i]
-			rowY := bodyTop + 1 + len(rightLines)
-			tag := fmt.Sprintf("[%s]", p.UnitType)
-			rowText := tag + " " + clip(p.Title, max(6, rightTextW-ansi.StringWidth(tag)-4))
-			rowHovered := hover.in(leftW+2, rowY, W-1, rowY+1)
-			switch {
-			case i == m.cursor:
-				rightLines = append(rightLines, fitSelectedRow("▸ ", rowText, rightTextW))
-			case rowHovered:
-				rightLines = append(rightLines, fitHoverRow("· ", rowText, rightTextW))
-			default:
-				rightLines = append(rightLines, "  "+stMuted.Render(tag)+" "+stInk.Render(clip(p.Title, max(6, rightTextW-ansi.StringWidth(tag)-4))))
-			}
-			*zones = append(*zones, hitZone{
-				X1: leftW + 2, Y1: rowY, X2: W - 1, Y2: rowY + 1,
-				Kind: zoneListItem, Index: i,
-			})
-		}
-
-		// Selected Proposal Detail + Approve / Reject chips
-		if m.cursor >= 0 && m.cursor < len(m.proposals) && len(rightLines)+3 <= rightContentH {
-			sel := m.proposals[m.cursor]
-			rightLines = append(rightLines, stDim.Render(strings.Repeat("─", rightTextW)))
-			chipY := bodyTop + 1 + len(rightLines)
-			actRow := renderChipRow([]chipItem{
-				{Label: "a Approve", Kind: zoneAction, ID: "approve", Tone: "ok"},
-				{Label: "x Reject", Kind: zoneAction, ID: "reject", Tone: "danger"},
-			}, rightBaseX, chipY, rightTextW, hover, zones)
-			rightLines = append(rightLines, actRow)
-			if len(rightLines) < rightContentH {
-				rightLines = append(rightLines, stTitle.Render(clip(sel.Title, rightTextW)))
-			}
-			for _, wl := range renderMarkdown(sel.Body, rightTextW) {
-				if len(rightLines) >= rightContentH {
-					break
-				}
-				rightLines = append(rightLines, wl)
-			}
-		}
-	}
-
-	rightBox := renderPaneBox(paneSpec{
-		OuterW:     rightW,
-		OuterH:     bodyH,
-		Title:      fmt.Sprintf("Pending Proposals (%d)", len(m.proposals)),
-		FooterInfo: scrollFooterText(pStart, propListRows, len(m.proposals)),
-		Focused:    m.focusRight,
-		Hovered:    hover.in(leftW+1, bodyTop, W, bodyTop+bodyH),
-		Lines:      rightLines,
-		ScrollOff:  pStart,
-		TotalLines: len(m.proposals),
-		ViewRows:   propListRows,
-	})
-
-	return joinPaneColumns(leftBox, rightBox), wmMaxOff, pMaxOff, wmViewRows, propListRows
+	return box, wmMaxOff, 0, wmViewRows, 0
 }
 
 // ── Tab 2: Graph (Three-Layer Graph + Provenance & Lineage Inspector) ────────
@@ -1330,7 +1254,7 @@ func (m Model) renderHelpModal(W, H int, hover hoverState, zones *[]hitZone) []s
 		"  g / G         Top / bottom         ? / Esc    Toggle / close help",
 		"",
 		stTitle.Render("Actions by Tab"),
-		"  Home:      a approve · x reject · R refresh WM · S sync · M Magpie",
+		"  Home:      j/k scroll · R refresh WM · s import · S sync · M Magpie",
 		"  Graph:     f layer filter · b backtrace · c closure · d drift · x clear",
 		"  Memories:  / search · n new memory · d withdraw · c clear filter",
 		"  Threads:   f source filter · t toggle tools · e expand · D distill",

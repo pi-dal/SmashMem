@@ -663,18 +663,14 @@ func TestDesktopAppAllPagesAndDiaryGraph(t *testing.T) {
 		savePNG(t, captureDir, "13-identities.png", tt)
 		checkView("agents")
 		click("Context")
-		if !visible("Working memory") {
-			t.Error("missing Context navigation")
+		waitCondition(t, tt, func() bool { return visible("Refresh brief") && visible("Edit") })
+		for _, txt := range tt.Texts() {
+			if strings.Contains(strings.ToLower(txt), "pending review") || strings.Contains(strings.ToLower(txt), "review proposals") {
+				t.Fatalf("unexpected legacy proposal review UI in Context: %q", txt)
+			}
 		}
-		waitCondition(t, tt, func() bool { return visible("Edit") })
 		savePNG(t, captureDir, "12-context.png", tt)
 		checkView("context")
-		click("Pending reviews (0)")
-		checkView("pending-review-queue")
-		if !visible("Pending Reviews (0)") {
-			t.Fatal("missing review queue")
-		}
-		click("Working memory")
 		click("Edit")
 		checkView("working-memory-editor")
 		click("Cancel")
@@ -1111,6 +1107,75 @@ func TestProposalFailureIsVisible(t *testing.T) {
 	waitCondition(t, tt, func() bool { return a.errMsg != "" || a.noticeMsg != "" })
 	if a.errMsg == "" || !slices.Contains(tt.Texts(), a.errMsg) {
 		t.Fatalf("missing error, notice=%q", a.noticeMsg)
+	}
+}
+
+func TestDirectDistillAndSuggestLinksCommitWithoutPendingReviews(t *testing.T) {
+	var distillCalled, linksCalled bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/v1/llm/distill/th-direct":
+			distillCalled = true
+			_, _ = w.Write([]byte(`{"committed":2,"proposals":[{"proposal_id":"p1","status":"approved","result_doc":"mem-1"},{"proposal_id":"p2","status":"approved","result_doc":"mem-2"}]}`))
+		case r.Method == "POST" && r.URL.Path == "/api/v1/llm/suggest-links/mem-1":
+			linksCalled = true
+			_, _ = w.Write([]byte(`{"links_added":1,"head_id":"mem-1@2#e1","proposals":[{"proposal_id":"pl1","kind":"link","link_kind":"related","status":"approved","result_doc":"mem-1"}]}`))
+		case r.URL.Path == "/api/v1/proposals":
+			_, _ = w.Write([]byte(`{"proposals":[{"proposal_id":"legacy","status":"pending","title":"mem-a --supplements--> mem-b"}]}`))
+		case r.URL.Path == "/api/v1/working-memory":
+			_, _ = w.Write([]byte(`{"day_key":"2027-01-01","source":"deterministic_brief","content":"## Focus\n- Direct commit enabled"}`))
+		case r.URL.Path == "/api/v1/memories/mem-1/history":
+			if linksCalled {
+				_, _ = w.Write([]byte(`{"revisions":[{"id":"mem-1@2#e1","doc":"mem-1","revision":2,"eid":"e1","title":"Direct memory","body":"Grounded decision","status":"active","unit_type":"decision","visible":true},{"id":"mem-1@1#e1","doc":"mem-1","revision":1,"eid":"e1","title":"Direct memory","body":"Grounded decision","status":"active","unit_type":"decision","visible":true}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"revisions":[{"id":"mem-1@1#e1","doc":"mem-1","revision":1,"eid":"e1","title":"Direct memory","body":"Grounded decision","status":"active","unit_type":"decision","visible":true}]}`))
+			}
+		case r.URL.Path == "/api/v1/memories":
+			_, _ = w.Write([]byte(`{"memories":[{"id":"mem-1@1#e1","doc":"mem-1","revision":1,"eid":"e1","title":"Direct memory","body":"Grounded decision","status":"active","unit_type":"decision","visible":true}]}`))
+		case r.URL.Path == "/api/v1/threads/th-direct/steps":
+			_, _ = w.Write([]byte(`{"verified":true,"total_steps":1,"filtered_steps":1,"steps":[{"artifact_id":"a1","kind":"message","role":"user","step":1,"body":"Hello"}]}`))
+		case r.URL.Path == "/api/v1/threads":
+			_, _ = w.Write([]byte(`{"threads":[{"thread_id":"th-direct","title":"Direct thread"}],"total":1}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	a := newApplication(ts.URL)
+	a.online = true
+	tt := ui.NewTester(a.view, 1280, 760)
+	a.selectPage(pageHome)
+	waitCondition(t, tt, func() bool { return a.wm.DayKey == "2027-01-01" })
+	for _, txt := range tt.Texts() {
+		if strings.Contains(strings.ToLower(txt), "review proposals") || strings.Contains(strings.ToLower(txt), "pending review") {
+			t.Fatalf("Home rendered legacy proposal review banner: %q", txt)
+		}
+	}
+
+	a.navigate(location{page: pageThreads, thread: &store.Thread{ThreadID: "th-direct", Title: "Direct thread"}})
+	waitCondition(t, tt, func() bool { return a.threadVerified })
+	if err := tt.Click("Distill"); err != nil {
+		t.Fatal(err)
+	}
+	waitCondition(t, tt, func() bool { return distillCalled && a.noticeMsg != "" })
+	if strings.Contains(strings.ToLower(a.noticeMsg), "review") || !strings.Contains(a.noticeMsg, "2 memories") {
+		t.Fatalf("expected direct-commit Distill notice, got %q", a.noticeMsg)
+	}
+
+	mem := store.Memory{ID: "mem-1@1#e1", Doc: "mem-1", Revision: 1, EID: "e1", Title: "Direct memory", Body: "Grounded decision", Status: "active", UnitType: "decision", Visible: true}
+	a.navigate(location{page: pageMemories, memory: &mem})
+	waitCondition(t, tt, func() bool { return !a.memoryLoading && tt.HasText("Suggest links") })
+	a.noticeMsg = ""
+	if err := tt.Click("Suggest links"); err != nil {
+		t.Fatal(err)
+	}
+	waitCondition(t, tt, func() bool { return linksCalled && a.noticeMsg != "" && !a.memoryLoading })
+	if strings.Contains(strings.ToLower(a.noticeMsg), "review") || !strings.Contains(a.noticeMsg, "1 related memory") {
+		t.Fatalf("expected direct-commit Suggest links notice, got %q", a.noticeMsg)
+	}
+	if a.selectedMemory == nil || a.selectedMemory.ID != "mem-1@2#e1" {
+		t.Fatalf("expected selectedMemory to advance to new head revision mem-1@2#e1, got %+v", a.selectedMemory)
 	}
 }
 
@@ -1570,7 +1635,7 @@ func TestInlineSkillsRenderAsToolStrips(t *testing.T) {
 	}
 	if err := s.UpsertThread(ctx, store.Thread{
 		ThreadID: "pi:inline-demo", SourceKind: "pi", SourceID: "src-inline-demo", SessionID: "sess-inline-demo",
-		Title: `<skill name="impeccable" location="/Users/dev/.agents/skills/impeccable…`,
+		Title:     `<skill name="impeccable" location="/Users/dev/.agents/skills/impeccable…`,
 		Workspace: "/projects/SmashMem", TurnCount: 5, ArtifactCount: 5,
 	}); err != nil {
 		t.Fatal(err)
