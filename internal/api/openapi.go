@@ -105,7 +105,7 @@ func OpenAPISpec(baseURL string) map[string]any {
 		"openapi": "3.1.0",
 		"info": map[string]any{
 			"title":       "SmashMem Local API",
-			"version":     "0.1.30",
+			"version":     "0.1.31",
 			"description": "Local REST & MCP API for SmashMem — Extensible Three-Layer Graph (M0 / E / D) built on SMASH.",
 		},
 		"servers": []map[string]any{{"url": baseURL}},
