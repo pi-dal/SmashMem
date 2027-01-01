@@ -7,12 +7,184 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/jackc/pgx/v5"
 )
+
+const maxSessionStatsCacheEntries = 8192
+
+// sessionArtifactsMVCCKey binds cached per-session artifact counts (including
+// Layer-E SmashMem tool_call counts) to the live PostgreSQL MVCC tuple multiset
+// of pm_hg_artifacts for (scope, session_id). Any INSERT, DELETE, or UPDATE on
+// pm_hg_artifacts changes the MVCC key and triggers immediate recomputation.
+type sessionArtifactsMVCCKey struct {
+	scope      string
+	sessionID  string
+	totalSteps int
+	msgCount   int
+	toolCount  int
+	xor0       int64
+	xor1       int64
+	sum2       string
+	sum3       string
+}
+
+type sessionArtifactStats struct {
+	totalSteps     int
+	msgCount       int
+	toolCount      int
+	emptyProjCount int
+	smashStepCount int
+	m0Anchored     bool
+}
+
+type sessionStatsCache struct {
+	mu      sync.RWMutex
+	entries map[sessionArtifactsMVCCKey]sessionArtifactStats
+}
+
+func newSessionStatsCache() *sessionStatsCache {
+	return &sessionStatsCache{
+		entries: make(map[sessionArtifactsMVCCKey]sessionArtifactStats, 256),
+	}
+}
+
+func (c *sessionStatsCache) get(k sessionArtifactsMVCCKey) (sessionArtifactStats, bool) {
+	if c == nil {
+		return sessionArtifactStats{}, false
+	}
+	c.mu.RLock()
+	v, ok := c.entries[k]
+	c.mu.RUnlock()
+	return v, ok
+}
+
+func (c *sessionStatsCache) set(k sessionArtifactsMVCCKey, v sessionArtifactStats) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if len(c.entries) >= maxSessionStatsCacheEntries {
+		c.entries = make(map[sessionArtifactsMVCCKey]sessionArtifactStats, 256)
+	}
+	c.entries[k] = v
+	c.mu.Unlock()
+}
+
+func (s *Store) computeSessionArtifactStats(ctx context.Context, q dbQuerier, sessionID string, hasReuse bool) (sessionArtifactsMVCCKey, sessionArtifactStats, error) {
+	if q == nil {
+		q = s.db
+	}
+	var key sessionArtifactsMVCCKey
+	key.scope = s.scope
+	key.sessionID = sessionID
+	var st sessionArtifactStats
+
+	if err := q.QueryRow(ctx, `
+		SELECT
+			COUNT(*)::int,
+			COUNT(*) FILTER (WHERE kind NOT IN ('tool_call', 'tool_return'))::int,
+			COUNT(*) FILTER (WHERE kind IN ('tool_call', 'tool_return'))::int,
+			COUNT(*) FILTER (WHERE projection_id IS NULL OR projection_id = '')::int,
+			COALESCE(BIT_XOR(hashtextextended(
+				artifact_id || '|' || kind || '|' || step_idx::text || '|' ||
+				COALESCE(projection_id, '') || '|' || COALESCE(encode(body_sha256, 'hex'), '') || '|' ||
+				xmin::text || '|' || ctid::text, 0)), 0),
+			COALESCE(BIT_XOR(hashtextextended(
+				artifact_id || '|' || kind || '|' || step_idx::text || '|' ||
+				COALESCE(projection_id, '') || '|' || COALESCE(encode(body_sha256, 'hex'), '') || '|' ||
+				xmin::text || '|' || ctid::text, 1)), 0),
+			COALESCE(SUM(hashtextextended(
+				artifact_id || '|' || xmin::text || '|' || ctid::text, 2)::numeric)::text, '0'),
+			COALESCE(SUM(hashtextextended(
+				COALESCE(projection_id, '') || '|' || COALESCE(encode(body_sha256, 'hex'), '') || '|' ||
+				xmin::text || '|' || ctid::text, 3)::numeric)::text, '0')
+		FROM pm_hg_artifacts
+		WHERE scope = $1 AND session_id = $2`,
+		s.scope, sessionID).Scan(
+		&st.totalSteps, &st.msgCount, &st.toolCount, &st.emptyProjCount,
+		&key.xor0, &key.xor1, &key.sum2, &key.sum3,
+	); err != nil {
+		return key, st, err
+	}
+	key.totalSteps = st.totalSteps
+	key.msgCount = st.msgCount
+	key.toolCount = st.toolCount
+
+	if cached, ok := s.sessStatCache.get(key); ok {
+		return key, cached, nil
+	}
+
+	if st.totalSteps > 0 {
+		if err := q.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM pm_hg_artifacts a2
+				JOIN pm_projections p2 ON p2.scope = a2.scope AND p2.projection_id = a2.projection_id
+				WHERE a2.scope = $1 AND a2.session_id = $2 AND length(p2.digest) = 32
+			)`, s.scope, sessionID).Scan(&st.m0Anchored); err != nil {
+			return key, st, err
+		}
+	}
+
+	if st.toolCount > 0 {
+		// Deduplicate shared body_sha256 rows before joining pm_artifact_bodies so
+		// repeated tool_call bodies are probed and detoasted at most once per session.
+		var srows pgx.Rows
+		var err error
+		if hasReuse {
+			srows, err = q.Query(ctx, `
+				SELECT a.body, 1 AS cnt
+				FROM pm_hg_artifacts a
+				WHERE a.scope = $1 AND a.session_id = $2 AND a.kind = 'tool_call'
+				  AND a.body IS NOT NULL
+				  AND (a.body ILIKE '%smash_%' OR a.body ILIKE '%smashmem%')
+				UNION ALL
+				SELECT ab.body, g.cnt
+				FROM (
+					SELECT body_sha256, COUNT(*)::int AS cnt
+					FROM pm_hg_artifacts
+					WHERE scope = $1 AND session_id = $2 AND kind = 'tool_call' AND body_sha256 IS NOT NULL
+					GROUP BY body_sha256
+				) g
+				JOIN pm_artifact_bodies ab ON ab.scope = $1 AND ab.body_sha256 = g.body_sha256
+				WHERE ab.body ILIKE '%smash_%' OR ab.body ILIKE '%smashmem%'`,
+				s.scope, sessionID)
+		} else {
+			srows, err = q.Query(ctx, `
+				SELECT body, 1 AS cnt
+				FROM pm_hg_artifacts
+				WHERE scope = $1 AND session_id = $2 AND kind = 'tool_call'
+				  AND (body ILIKE '%smash_%' OR body ILIKE '%smashmem%')`,
+				s.scope, sessionID)
+		}
+		if err != nil {
+			return key, st, err
+		}
+		for srows.Next() {
+			var b string
+			var cnt int
+			if err := srows.Scan(&b, &cnt); err != nil {
+				srows.Close()
+				return key, st, err
+			}
+			if IsSmashMemToolCall("", b) {
+				st.smashStepCount += cnt
+			}
+		}
+		srows.Close()
+		if err := srows.Err(); err != nil {
+			return key, st, err
+		}
+	}
+
+	s.sessStatCache.set(key, st)
+	return key, st, nil
+}
 
 // ThreadActivityResult is the lightweight per-session polling payload returned by
 // GET /api/v1/threads/{id}/activity. It verifies live visibility without loading
@@ -319,24 +491,7 @@ func (s *Store) ThreadStepsPage(ctx context.Context, threadID string, opts Threa
 		Steps:          []ThreadStep{},
 	}
 
-	// Lightweight session-level counts without transferring full bodies.
-	if err := s.db.QueryRow(ctx, `
-		SELECT
-			COUNT(*),
-			COUNT(*) FILTER (WHERE kind NOT IN ('tool_call', 'tool_return')),
-			COUNT(*) FILTER (WHERE kind IN ('tool_call', 'tool_return')),
-			EXISTS (
-				SELECT 1
-				FROM pm_hg_artifacts a2
-				JOIN pm_projections p2 ON p2.scope=a2.scope AND p2.projection_id=a2.projection_id
-				WHERE a2.scope=$1 AND a2.session_id=$2 AND length(p2.digest)=32
-			)
-		FROM pm_hg_artifacts
-		WHERE scope=$1 AND session_id=$2`, s.scope, t.SessionID).Scan(
-		&res.TotalSteps, &res.MsgCount, &res.ToolCount, &res.M0Anchored); err != nil {
-		return ThreadStepsPageResult{}, err
-	}
-
+	// Reuse MVCC-verified session-level counts and deduplicated SmashMem tool_call count.
 	artTbl, err := s.artifactReadTable(ctx)
 	if err != nil {
 		return ThreadStepsPageResult{}, err
@@ -345,73 +500,182 @@ func (s *Store) ThreadStepsPage(ctx context.Context, threadID string, opts Threa
 	if err != nil {
 		return ThreadStepsPageResult{}, err
 	}
-
-	// Count Layer-E SmashMem tool calls precisely without reading non-matching bodies.
-	if srows, err := s.db.Query(ctx, `
-		SELECT body FROM `+artTbl+`
-		WHERE scope=$1 AND session_id=$2 AND kind='tool_call'
-		  AND (body ILIKE '%smash_%' OR body ILIKE '%smashmem%')`, s.scope, t.SessionID); err == nil {
-		for srows.Next() {
-			var b string
-			if srows.Scan(&b) == nil && IsSmashMemToolCall("", b) {
-				res.SmashStepCount++
-			}
-		}
-		srows.Close()
+	hasReuse := artTbl == "pm_hg_artifacts_effective"
+	_, sessStats, err := s.computeSessionArtifactStats(ctx, s.db, t.SessionID, hasReuse)
+	if err != nil {
+		return ThreadStepsPageResult{}, err
 	}
+	res.TotalSteps = sessStats.totalSteps
+	res.MsgCount = sessStats.msgCount
+	res.ToolCount = sessStats.toolCount
+	res.SmashStepCount = sessStats.smashStepCount
+	res.M0Anchored = sessStats.m0Anchored
 
-	// Query only the requested window, truncating oversized tool bodies in SQL when preview_bytes > 0.
 	qTrim := strings.TrimSpace(opts.Query)
 	qLike := "%" + qTrim + "%"
 	previewSQL := opts.PreviewBytes
 	if previewSQL < 0 {
 		previewSQL = 0
 	}
-	// Read slightly more chars in SQL when previewing so UTF-8 byte capping in Go is exact.
 	sqlCharCap := previewSQL
 
-	rows, err := s.db.Query(ctx, `
-		WITH ordered AS (
-			SELECT
-				artifact_id,
-				kind,
-				step_idx,
-				COALESCE(projection_id, '') AS projection_id,
-				octet_length(body) AS body_bytes,
-				CASE
-					WHEN body = '' THEN 0
-					ELSE length(body) - length(replace(body, E'\n', '')) + 1
-				END AS body_lines,
-				CASE
-					WHEN $6 > 0 AND kind IN ('tool_call', 'tool_return') AND octet_length(body) > $6
-					THEN left(body, $6)
-					ELSE body
-				END AS body_text,
-				(row_number() OVER (ORDER BY step_idx ASC, artifact_id ASC) - 1)::int AS global_idx
-			FROM `+artTbl+`
-			WHERE scope=$1 AND session_id=$2
-		),
-		filtered AS (
-			SELECT *
-			FROM ordered
-			WHERE ($3::bool OR kind NOT IN ('tool_call', 'tool_return'))
-			  AND ($4 = '' OR body_text ILIKE $5 OR kind ILIKE $5
-			       OR ($6 > 0 AND kind IN ('tool_call', 'tool_return') AND body_bytes > $6 AND EXISTS (
-			           SELECT 1 FROM `+artTbl+` af
-			           WHERE af.scope=$1 AND af.session_id=$2 AND af.artifact_id=ordered.artifact_id
-			             AND af.body ILIKE $5
-			       )))
-		)
-		SELECT artifact_id, kind, step_idx, projection_id, body_bytes, body_lines, body_text, global_idx,
-		       COUNT(*) OVER ()::int AS filtered_total
-		FROM filtered
-		ORDER BY global_idx ASC
-		LIMIT $7 OFFSET $8`,
-		s.scope, t.SessionID, opts.IncludeTools, qTrim, qLike, sqlCharCap, opts.Limit, opts.Offset)
-	if err != nil {
-		return ThreadStepsPageResult{}, err
+	type pageLocator struct {
+		artID  string
+		kind   pgstore.HGKind
+		step   int
+		projID string
+		idx    int
+	}
+	var pageLocs []pageLocator
+
+	// Phase 1: Locate <= Limit rows by lightweight ID + ordering without detoasting or
+	// counting newlines across all 30k artifacts.
+	switch {
+	case qTrim == "" && opts.IncludeTools:
+		res.FilteredSteps = res.TotalSteps
+		if opts.Offset < res.TotalSteps && res.TotalSteps > 0 {
+			rows, err := s.db.Query(ctx, `
+				SELECT artifact_id, kind, step_idx, COALESCE(projection_id, '')
+				FROM pm_hg_artifacts
+				WHERE scope = $1 AND session_id = $2
+				ORDER BY step_idx ASC, artifact_id ASC
+				LIMIT $3 OFFSET $4`,
+				s.scope, t.SessionID, opts.Limit, opts.Offset)
+			if err != nil {
+				return ThreadStepsPageResult{}, err
+			}
+			i := 0
+			for rows.Next() {
+				var loc pageLocator
+				var kind string
+				if err := rows.Scan(&loc.artID, &kind, &loc.step, &loc.projID); err != nil {
+					rows.Close()
+					return ThreadStepsPageResult{}, err
+				}
+				loc.kind = pgstore.HGKind(kind)
+				loc.idx = opts.Offset + i
+				pageLocs = append(pageLocs, loc)
+				i++
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return ThreadStepsPageResult{}, err
+			}
+		}
+
+	case qTrim == "" && !opts.IncludeTools:
+		res.FilteredSteps = res.MsgCount
+		if opts.Offset < res.MsgCount && res.MsgCount > 0 {
+			rows, err := s.db.Query(ctx, `
+				WITH ordered AS (
+					SELECT artifact_id, kind, step_idx, COALESCE(projection_id, '') AS projection_id,
+					       (row_number() OVER (ORDER BY step_idx ASC, artifact_id ASC) - 1)::int AS global_idx
+					FROM pm_hg_artifacts
+					WHERE scope = $1 AND session_id = $2
+				)
+				SELECT artifact_id, kind, step_idx, projection_id, global_idx
+				FROM ordered
+				WHERE kind NOT IN ('tool_call', 'tool_return')
+				ORDER BY global_idx ASC
+				LIMIT $3 OFFSET $4`,
+				s.scope, t.SessionID, opts.Limit, opts.Offset)
+			if err != nil {
+				return ThreadStepsPageResult{}, err
+			}
+			for rows.Next() {
+				var loc pageLocator
+				var kind string
+				if err := rows.Scan(&loc.artID, &kind, &loc.step, &loc.projID, &loc.idx); err != nil {
+					rows.Close()
+					return ThreadStepsPageResult{}, err
+				}
+				loc.kind = pgstore.HGKind(kind)
+				pageLocs = append(pageLocs, loc)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return ThreadStepsPageResult{}, err
+			}
+		}
+
+	default:
+		var rows pgx.Rows
+		if hasReuse {
+			rows, err = s.db.Query(ctx, `
+				WITH ordered AS (
+					SELECT a.artifact_id, a.kind, a.step_idx, COALESCE(a.projection_id, '') AS projection_id,
+					       COALESCE(a.body, ab.body, '') AS full_body,
+					       (row_number() OVER (ORDER BY a.step_idx ASC, a.artifact_id ASC) - 1)::int AS global_idx
+					FROM pm_hg_artifacts a
+					LEFT JOIN pm_artifact_bodies ab
+					  ON ab.scope = a.scope AND ab.body_sha256 = a.body_sha256
+					WHERE a.scope = $1 AND a.session_id = $2
+				),
+				filtered AS (
+					SELECT artifact_id, kind, step_idx, projection_id, global_idx
+					FROM ordered
+					WHERE ($3::bool OR kind NOT IN ('tool_call', 'tool_return'))
+					  AND (full_body ILIKE $4 OR kind ILIKE $4)
+				)
+				SELECT artifact_id, kind, step_idx, projection_id, global_idx,
+				       COUNT(*) OVER ()::int AS filtered_total
+				FROM filtered
+				ORDER BY global_idx ASC
+				LIMIT $5 OFFSET $6`,
+				s.scope, t.SessionID, opts.IncludeTools, qLike, opts.Limit, opts.Offset)
+		} else {
+			rows, err = s.db.Query(ctx, `
+				WITH ordered AS (
+					SELECT artifact_id, kind, step_idx, COALESCE(projection_id, '') AS projection_id,
+					       COALESCE(body, '') AS full_body,
+					       (row_number() OVER (ORDER BY step_idx ASC, artifact_id ASC) - 1)::int AS global_idx
+					FROM pm_hg_artifacts
+					WHERE scope = $1 AND session_id = $2
+				),
+				filtered AS (
+					SELECT artifact_id, kind, step_idx, projection_id, global_idx
+					FROM ordered
+					WHERE ($3::bool OR kind NOT IN ('tool_call', 'tool_return'))
+					  AND (full_body ILIKE $4 OR kind ILIKE $4)
+				)
+				SELECT artifact_id, kind, step_idx, projection_id, global_idx,
+				       COUNT(*) OVER ()::int AS filtered_total
+				FROM filtered
+				ORDER BY global_idx ASC
+				LIMIT $5 OFFSET $6`,
+				s.scope, t.SessionID, opts.IncludeTools, qLike, opts.Limit, opts.Offset)
+		}
+		if err != nil {
+			return ThreadStepsPageResult{}, err
+		}
+		for rows.Next() {
+			var loc pageLocator
+			var kind string
+			var filteredTotal int
+			if err := rows.Scan(&loc.artID, &kind, &loc.step, &loc.projID, &loc.idx, &filteredTotal); err != nil {
+				rows.Close()
+				return ThreadStepsPageResult{}, err
+			}
+			loc.kind = pgstore.HGKind(kind)
+			res.FilteredSteps = filteredTotal
+			pageLocs = append(pageLocs, loc)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return ThreadStepsPageResult{}, err
+		}
+		if len(pageLocs) == 0 && opts.Offset > 0 {
+			_ = s.db.QueryRow(ctx, `
+				SELECT COUNT(*)
+				FROM `+artTbl+`
+				WHERE scope = $1 AND session_id = $2
+				  AND ($3::bool OR kind NOT IN ('tool_call', 'tool_return'))
+				  AND (body ILIKE $4 OR kind ILIKE $4)`,
+				s.scope, t.SessionID, opts.IncludeTools, qLike).Scan(&res.FilteredSteps)
+		}
 	}
 
+	// Phase 2: Hydrate body metrics & previews ONLY for the <= Limit artifacts on this page.
 	type rawPageRow struct {
 		art       pgstore.HGArtifact
 		idx       int
@@ -419,54 +683,88 @@ func (s *Store) ThreadStepsPage(ctx context.Context, threadID string, opts Threa
 		bodyLines int
 		truncated bool
 	}
-	var pageRows []rawPageRow
-	projIDSet := make(map[string]struct{}, opts.Limit)
+	pageRows := make([]rawPageRow, 0, len(pageLocs))
+	projIDSet := make(map[string]struct{}, len(pageLocs))
 	var projIDs []string
 	var msgProjIDs []string
 	msgProjSet := map[string]struct{}{}
-	for rows.Next() {
-		var r rawPageRow
-		var kind string
-		var filteredTotal int
-		if err := rows.Scan(&r.art.ID, &kind, &r.art.Step, &r.art.ProjectionID, &r.bodyBytes, &r.bodyLines, &r.art.Body, &r.idx, &filteredTotal); err != nil {
-			rows.Close()
+
+	if len(pageLocs) > 0 {
+		artIDs := make([]string, len(pageLocs))
+		for i, loc := range pageLocs {
+			artIDs[i] = loc.artID
+		}
+		type hydratedBody struct {
+			bytes int
+			lines int
+			text  string
+		}
+		hydrated := make(map[string]hydratedBody, len(artIDs))
+		hrows, err := s.db.Query(ctx, `
+			SELECT artifact_id,
+			       octet_length(body) AS body_bytes,
+			       CASE
+			           WHEN body = '' THEN 0
+			           ELSE length(body) - length(replace(body, E'\n', '')) + 1
+			       END AS body_lines,
+			       CASE
+			           WHEN $4 > 0 AND kind IN ('tool_call', 'tool_return') AND octet_length(body) > $4
+			           THEN left(body, $4)
+			           ELSE body
+			       END AS body_text
+			FROM `+artTbl+`
+			WHERE scope = $1 AND session_id = $2 AND artifact_id = ANY($3)`,
+			s.scope, t.SessionID, artIDs, sqlCharCap)
+		if err != nil {
 			return ThreadStepsPageResult{}, err
 		}
-		r.art.Kind = pgstore.HGKind(kind)
-		res.FilteredSteps = filteredTotal
-		isTool := r.art.Kind == pgstore.HGToolCall || r.art.Kind == pgstore.HGToolReturn
-		if opts.PreviewBytes > 0 && isTool && r.bodyBytes > opts.PreviewBytes {
-			r.art.Body, _ = truncateStepPreviewUTF8(r.art.Body, opts.PreviewBytes)
-			r.truncated = true
-		}
-		pageRows = append(pageRows, r)
-		if r.art.ProjectionID != "" {
-			if _, seen := projIDSet[r.art.ProjectionID]; !seen {
-				projIDSet[r.art.ProjectionID] = struct{}{}
-				projIDs = append(projIDs, r.art.ProjectionID)
+		for hrows.Next() {
+			var aid string
+			var hb hydratedBody
+			if err := hrows.Scan(&aid, &hb.bytes, &hb.lines, &hb.text); err != nil {
+				hrows.Close()
+				return ThreadStepsPageResult{}, err
 			}
-			if !isTool {
-				if _, seen := msgProjSet[r.art.ProjectionID]; !seen {
-					msgProjSet[r.art.ProjectionID] = struct{}{}
-					msgProjIDs = append(msgProjIDs, r.art.ProjectionID)
+			hydrated[aid] = hb
+		}
+		hrows.Close()
+		if err := hrows.Err(); err != nil {
+			return ThreadStepsPageResult{}, err
+		}
+
+		for _, loc := range pageLocs {
+			hb := hydrated[loc.artID]
+			r := rawPageRow{
+				art: pgstore.HGArtifact{
+					ID:           loc.artID,
+					Kind:         loc.kind,
+					Step:         loc.step,
+					Body:         hb.text,
+					ProjectionID: loc.projID,
+				},
+				idx:       loc.idx,
+				bodyBytes: hb.bytes,
+				bodyLines: hb.lines,
+			}
+			isTool := loc.kind == pgstore.HGToolCall || loc.kind == pgstore.HGToolReturn
+			if opts.PreviewBytes > 0 && isTool && r.bodyBytes > opts.PreviewBytes {
+				r.art.Body, _ = truncateStepPreviewUTF8(r.art.Body, opts.PreviewBytes)
+				r.truncated = true
+			}
+			pageRows = append(pageRows, r)
+			if loc.projID != "" {
+				if _, seen := projIDSet[loc.projID]; !seen {
+					projIDSet[loc.projID] = struct{}{}
+					projIDs = append(projIDs, loc.projID)
+				}
+				if !isTool {
+					if _, seen := msgProjSet[loc.projID]; !seen {
+						msgProjSet[loc.projID] = struct{}{}
+						msgProjIDs = append(msgProjIDs, loc.projID)
+					}
 				}
 			}
 		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return ThreadStepsPageResult{}, err
-	}
-
-	// If offset was past the last filtered match, compute filtered_total cleanly.
-	if len(pageRows) == 0 && opts.Offset > 0 {
-		_ = s.db.QueryRow(ctx, `
-			SELECT COUNT(*)
-			FROM `+artTbl+`
-			WHERE scope=$1 AND session_id=$2
-			  AND ($3::bool OR kind NOT IN ('tool_call', 'tool_return'))
-			  AND ($4 = '' OR body ILIKE $5 OR kind ILIKE $5)`,
-			s.scope, t.SessionID, opts.IncludeTools, qTrim, qLike).Scan(&res.FilteredSteps)
 	}
 
 	// Load projection anchors ONLY for the <= Limit rows in this window.
@@ -514,9 +812,7 @@ func (s *Store) ThreadStepsPage(ctx context.Context, threadID string, opts Threa
 
 	if opts.IncludeThread {
 		t = s.resolveThreadFallbackTitle(ctx, t)
-		single := []Thread{t}
-		s.populateThreadSmashCounts(ctx, single)
-		t = single[0]
+		s.populateSingleThreadSmashCountWithKnownSteps(ctx, s.db, &t, res.SmashStepCount)
 		hits, err := s.ListThreadAgentHits(ctx, t, opts.HitLimit)
 		if err != nil {
 			return ThreadStepsPageResult{}, err
@@ -533,9 +829,7 @@ func (s *Store) ThreadStepsPage(ctx context.Context, threadID string, opts Threa
 		res.SmashHits = hits
 	} else {
 		// Provide current revision token even on non-header page fetches for consistency.
-		single := []Thread{t}
-		s.populateThreadSmashCounts(ctx, single)
-		t = single[0]
+		s.populateSingleThreadSmashCountWithKnownSteps(ctx, s.db, &t, res.SmashStepCount)
 		hits, _ := s.ListThreadAgentHits(ctx, t, opts.HitLimit)
 		res.RevisionToken = computeThreadRevisionToken(t, t.SmashCallCount, t.LastSmashOutcome, hits)
 	}

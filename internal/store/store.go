@@ -32,10 +32,11 @@ type Store struct {
 	pg    *pgstore.Store
 	scope string
 
-	mu        sync.RWMutex
-	analyzers map[string]GraphAnalyzer
-	adapters  map[string]AdapterInfo
-	projCache *projVerifyCache
+	mu            sync.RWMutex
+	analyzers     map[string]GraphAnalyzer
+	adapters      map[string]AdapterInfo
+	projCache     *projVerifyCache
+	sessStatCache *sessionStatsCache
 }
 
 // New wraps an open pgxpool.Pool with SMASH/pgstore and SmashMem companion capabilities.
@@ -44,12 +45,13 @@ func New(db *pgxpool.Pool, scope string) *Store {
 		scope = "default"
 	}
 	s := &Store{
-		db:        db,
-		pg:        pgstore.New(db),
-		scope:     scope,
-		analyzers: map[string]GraphAnalyzer{},
-		adapters:  map[string]AdapterInfo{},
-		projCache: newProjVerifyCache(),
+		db:            db,
+		pg:            pgstore.New(db),
+		scope:         scope,
+		analyzers:     map[string]GraphAnalyzer{},
+		adapters:      map[string]AdapterInfo{},
+		projCache:     newProjVerifyCache(),
+		sessStatCache: newSessionStatsCache(),
 	}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("SMASHMEM_LEGACY_VIS")), "1") ||
 		strings.EqualFold(strings.TrimSpace(os.Getenv("SMASHMEM_LEGACY_VIS")), "true") {

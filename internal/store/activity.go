@@ -855,6 +855,33 @@ func (s *Store) ListThreadAgentHits(ctx context.Context, t Thread, limit int) ([
 	return out, rows.Err()
 }
 
+func (s *Store) populateSingleThreadSmashCountWithKnownSteps(ctx context.Context, q dbQuerier, t *Thread, smashStepCount int) {
+	if t == nil || t.ThreadID == "" {
+		return
+	}
+	if q == nil {
+		q = s.db
+	}
+	var cnt int
+	var lastOut string
+	err := q.QueryRow(ctx, `
+		SELECT COUNT(*)::int, COALESCE((ARRAY_AGG(outcome ORDER BY id DESC))[1], '')
+		FROM sm_agent_hits
+		WHERE scope=$1 AND thread_id=$2
+		  AND NOT (transport = 'gateway' AND outcome = 'empty')`,
+		s.scope, t.ThreadID).Scan(&cnt, &lastOut)
+	if err == nil && cnt > 0 {
+		t.SmashCallCount = cnt
+		t.LastSmashOutcome = lastOut
+	}
+	if smashStepCount > t.SmashCallCount {
+		t.SmashCallCount = smashStepCount
+		if t.LastSmashOutcome == "" {
+			t.LastSmashOutcome = "hit"
+		}
+	}
+}
+
 func (s *Store) populateThreadSmashCounts(ctx context.Context, threads []Thread) {
 	if len(threads) == 0 {
 		return
