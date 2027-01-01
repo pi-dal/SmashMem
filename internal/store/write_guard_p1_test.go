@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"testing"
@@ -18,6 +19,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pi-dal/smashmem/internal/store"
 )
+
+func testRaceEnabled() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, s := range info.Settings {
+		if s.Key == "-race" && s.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
 
 func TestEvaluateWriteGuardP1ExactMVCCBoundedAllocsAndCrossProcessParity(t *testing.T) {
 	srv, err := pgtest.Start()
@@ -287,12 +301,17 @@ func TestEvaluateWriteGuardP1ExactMVCCBoundedAllocsAndCrossProcessParity(t *test
 	t.Logf("P1_GUARD_8585_50KPROJS warm_p50=%v warm_p95=%v allocs_op=%d alloc_bytes_op=%d stage=%+v", p50, p95, allocsPerOp, allocBytesPerOp, s.LastGuardStageProfile())
 
 	// Unoptimized path re-transfers all 8,585 e.body strings + ANY(8585) projection_ids + text xmin/ctid (~30.7 MB/op).
-	// Exact per-tuple MVCC reuse must keep warm allocation < 12 MiB/op and warm p50 < 50ms, p95 < 100ms.
+	// Exact per-tuple MVCC reuse must keep warm allocation < 12 MiB/op and warm p50 < 50ms, p95 < 100ms
+	// (under -race ThreadSanitizer instrumentation, core/guard.Evaluate alone adds ~22ms of TSan CPU checks).
 	if allocBytesPerOp > 12*1024*1024 {
 		t.Fatalf("warm EvaluateWriteGuard allocated %d bytes/op (> 12 MiB/op budget); full body/projection round-trip not eliminated", allocBytesPerOp)
 	}
-	if p50 >= 50*time.Millisecond || p95 >= 100*time.Millisecond {
-		t.Fatalf("warm EvaluateWriteGuard latency p50=%v p95=%v exceeds target (p50<50ms, p95<100ms)", p50, p95)
+	maxP50, maxP95 := 50*time.Millisecond, 100*time.Millisecond
+	if testRaceEnabled() {
+		maxP50, maxP95 = 150*time.Millisecond, 250*time.Millisecond
+	}
+	if p50 >= maxP50 || p95 >= maxP95 {
+		t.Fatalf("warm EvaluateWriteGuard latency p50=%v p95=%v exceeds target (p50<%v, p95<%v, race=%v)", p50, p95, maxP50, maxP95, testRaceEnabled())
 	}
 
 	// Adversarial cross-process parity checks:
