@@ -1081,7 +1081,7 @@ func (s *Server) handleReActGraph(w http.ResponseWriter, r *http.Request) {
 	}
 	offset := queryInt(r, "offset", 0)
 	limit := queryInt(r, "limit", 500)
-	g, err := s.store.BuildReActGraph(r.Context(), threadID, mode, offset, limit)
+	g, err := s.store.BuildReActGraphFocused(r.Context(), threadID, q.Get("projection_id"), mode, offset, limit)
 	if err != nil {
 		if errors.Is(err, store.ErrSessionUnavailable) {
 			writeErr(w, 404, err)

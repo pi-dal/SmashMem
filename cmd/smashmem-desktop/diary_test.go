@@ -1,12 +1,20 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/buildsense-ai/pledge-mem/pgstore/pgtest"
 	"github.com/egoist/mygo/ui"
+	"github.com/pi-dal/smashmem/internal/api"
+	"github.com/pi-dal/smashmem/internal/config"
+	"github.com/pi-dal/smashmem/internal/importers"
+	"github.com/pi-dal/smashmem/internal/llm"
 	"github.com/pi-dal/smashmem/internal/store"
 )
 
@@ -776,5 +784,191 @@ func TestDiaryProjectionAdmission(t *testing.T) {
 		if p, err := diaryProjection(g, path, input); err == nil || len(p.Nodes) != 0 {
 			t.Errorf("%s leaked %+v", test, p)
 		}
+	}
+}
+
+func TestSourceAndProvenanceRoutesRenderReActHypergraph(t *testing.T) {
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "source-react-ui-test")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	l1 := "[user step=1] Trace source graph in ReAct form.\n"
+	l2 := "[tool_call step=2] bash {\"cmd\":\"go test ./...\"}\n"
+	l3 := "[tool_return step=3] ok github.com/pi-dal/smashmem 0.8s\n"
+	l4 := "[assistant step=4] Source graph now renders as a ReAct execution hypergraph.\n"
+	raw := []byte(l1 + l2 + l3 + l4)
+	if err := s.PG().PutSource(ctx, s.Scope(), "src-pi-react", raw); err != nil {
+		t.Fatal(err)
+	}
+	o1 := len(l1)
+	o2 := o1 + len(l2)
+	o3 := o2 + len(l3)
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "p-1", Source: "src-pi-react", Start: 0, End: o1, Body: l1})
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "p-2", Source: "src-pi-react", Start: o1, End: o2, Body: l2})
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "p-3", Source: "src-pi-react", Start: o2, End: o3, Body: l3})
+	_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: "p-4", Source: "src-pi-react", Start: o3, End: len(raw), Body: l4})
+
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-react", pgstore.HGArtifact{ID: "a-1", Kind: pgstore.HGMessage, Step: 1, Body: "Trace source graph in ReAct form.", ProjectionID: "p-1"})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-react", pgstore.HGArtifact{ID: "a-2", Kind: pgstore.HGToolCall, Step: 2, Body: `bash {"cmd":"go test ./..."}`, ProjectionID: "p-2"})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-react", pgstore.HGArtifact{ID: "a-3", Kind: pgstore.HGToolReturn, Step: 3, Body: "ok github.com/pi-dal/smashmem 0.8s", ProjectionID: "p-3"})
+	_ = s.PG().PutArtifact(ctx, s.Scope(), "sess-pi-react", pgstore.HGArtifact{ID: "a-4", Kind: pgstore.HGMessage, Step: 4, Body: "Source graph now renders as a ReAct execution hypergraph.", ProjectionID: "p-4"})
+	if err := s.PG().AppendHyperedge(ctx, s.Scope(), "sess-pi-react", pgstore.Hyperedge{
+		ID: "he-1", Step: 2, Vis: []string{"a-1"}, Out: []string{"a-2"},
+		FnEdges: []pgstore.FnEdge{{CallID: "a-2", ReturnID: "a-3"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PG().AppendHyperedge(ctx, s.Scope(), "sess-pi-react", pgstore.Hyperedge{
+		ID: "he-2", Step: 4, Vis: []string{"a-1", "a-2", "a-3"}, Out: []string{"a-4"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertThread(ctx, store.Thread{
+		ThreadID: "pi:react-src", SourceKind: "pi", SourceID: "src-pi-react", SessionID: "sess-pi-react",
+		Title: "Source ReAct hypergraph trace", Workspace: "/projects/SmashMem", TurnCount: 4, ArtifactCount: 4,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	memSess, err := s.AddMemory(ctx, store.AddMemoryInput{
+		Doc: "mem-react-src", Title: "Render Source as ReAct hypergraph", Body: "Session M0 sources render as ReAct execution hypergraphs.",
+		UnitType: "decision", ProjectionID: "p-4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Also seed a manual memory (M0 source with zero Layer-E artifacts).
+	memManual, err := s.AddMemory(ctx, store.AddMemoryInput{
+		Doc: "mem-manual-note", Title: "Manual project note", Body: "Standalone manual memory with no Layer-E session.",
+		UnitType: "fact",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	httpSrv := api.New(cfg, s, importers.NewManager(s, cfg.Sources), llm.New(s, cfg.LLM), "16.15")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	a := newApplication(ts.URL)
+	tt := ui.NewTester(a.view, 1280, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	a.refreshAll()
+	waitCondition(t, tt, func() bool { return a.online })
+
+	// 1. Direct Source view (Threads "View source" / Library "View in graph" -> openGraphNode("M0:...")).
+	a.openGraphNode("M0:src-pi-react")
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if len(a.reactGraph.Nodes) != 6 || a.reactGraph.Stats.Hyperedges != 2 || a.reactGraph.Stats.FnEdges != 1 {
+		t.Fatalf("expected M0:src-pi-react to load full 6-node ReAct hypergraph, got reactNodes=%d graphNodes=%d",
+			len(a.reactGraph.Nodes), len(a.graphData.Nodes))
+	}
+	if _, ok := tt.Find("Session ReAct graph"); !ok {
+		t.Fatalf("expected ReAct canvas for M0 source, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("M0:src-pi-react") || !tt.HasText("Open conversation") {
+		t.Fatalf("expected M0 source identifier & Open conversation in ReAct inspector, texts=%v", tt.Texts())
+	}
+	captureDir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+	savePNG(t, captureDir, "source-react-orbital-light.png", tt)
+	if err := tt.Click("Detailed view"); err != nil {
+		t.Fatalf("click Detailed view on Source ReAct graph: %v", err)
+	}
+	for range 4 {
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	savePNG(t, captureDir, "source-react-detailed-light.png", tt)
+	checkSurface(t, tt, "source-react-detailed-light", false)
+	if err := tt.Click("Detailed view"); err != nil {
+		t.Fatalf("toggle Detailed view off: %v", err)
+	}
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+
+	// 2. Memory "Open source" (1a): verifies revision & projection fail-closed, opens ReAct graph with A:a-4 selected.
+	a.navigate(location{
+		page: pageGraph,
+		graph: graphLocation{
+			diary: "D:" + memSess.Doc, anchor: memSess.ID,
+			projection: "p-4", focus: "M0:src-pi-react", selected: "M0:src-pi-react",
+		},
+	})
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if len(a.reactGraph.Nodes) != 6 || a.reactSelectedID != "A:a-4" {
+		t.Fatalf("Memory Open source should open ReAct graph with A:a-4 selected, got nodes=%d sel=%q",
+			len(a.reactGraph.Nodes), a.reactSelectedID)
+	}
+	if !tt.HasText("p-4") || !tt.HasText("M0:src-pi-react") {
+		t.Fatalf("Memory Open source ReAct inspector missing projection/source metadata: %v", tt.Texts())
+	}
+
+	// Stale anchor on Memory Open source must still fail closed.
+	a.navigate(location{
+		page: pageGraph,
+		graph: graphLocation{
+			diary: "D:" + memSess.Doc, anchor: memSess.Doc + "@99#e1",
+			projection: "p-4", focus: "M0:src-pi-react", selected: "M0:src-pi-react",
+		},
+	})
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if !a.graphFailed || len(a.reactGraph.Nodes) != 0 {
+		t.Fatalf("stale memory revision must fail closed, got failed=%v nodes=%d", a.graphFailed, len(a.reactGraph.Nodes))
+	}
+
+	// 3. Diary "Dig into evidence" -> "Dig to source" (1a): opens ReAct graph with A:a-4 selected & Evidence breadcrumb.
+	a.navigate(location{page: pageGraph, graph: graphLocation{diary: "D:" + memSess.Doc, anchor: memSess.ID}})
+	waitCondition(t, tt, func() bool { return !a.graphLoading && len(a.graphData.Nodes) == 2 })
+	if err := tt.Click("Dig to source"); err != nil {
+		t.Fatalf("click Dig to source: %v", err)
+	}
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if len(a.reactGraph.Nodes) != 6 || a.reactSelectedID != "A:a-4" {
+		t.Fatalf("Dig to source should open ReAct graph with A:a-4 selected, got nodes=%d sel=%q",
+			len(a.reactGraph.Nodes), a.reactSelectedID)
+	}
+	if _, ok := tt.Find("Evidence"); !ok {
+		t.Fatalf("Dig to source missing Evidence breadcrumb: %v", tt.Texts())
+	}
+
+	// 4. Execution step trace ("Trace step N" / Artifacts "View in graph" -> openGraphNode("E:...")):
+	// opens ReAct graph with A:a-2 selected and paired "View output" navigation.
+	a.openGraphNode(store.ExecutionNodeID("sess-pi-react", "a-2"))
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if len(a.reactGraph.Nodes) != 6 || a.reactSelectedID != "A:a-2" {
+		t.Fatalf("step trace should open ReAct graph with A:a-2 selected, got nodes=%d sel=%q",
+			len(a.reactGraph.Nodes), a.reactSelectedID)
+	}
+	if !tt.HasText("View output") || !tt.HasText("M0:src-pi-react") {
+		t.Fatalf("step trace ReAct inspector missing View output or M0 anchor: %v", tt.Texts())
+	}
+
+	// 5. Manual non-session M0 source falls back cleanly to standalone M0 node without error.
+	var manualSrc string
+	for _, src := range memManual.ProjectionSources {
+		manualSrc = src
+	}
+	if manualSrc == "" {
+		t.Fatalf("manual memory missing projection source: %+v", memManual)
+	}
+	a.openGraphNode("M0:" + manualSrc)
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if a.graphFailed || len(a.reactGraph.Nodes) != 0 || len(a.graphData.Nodes) != 1 || a.graphData.Nodes[0].ID != "M0:"+manualSrc {
+		t.Fatalf("manual M0 fallback unexpected: failed=%v react=%d data=%+v",
+			a.graphFailed, len(a.reactGraph.Nodes), a.graphData.Nodes)
 	}
 }

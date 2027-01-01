@@ -213,9 +213,18 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 				}
 			}
 		}
+		winW, _ := c.Size()
+		narrowCanvas := (winW > 0 && winW < 1160) || (state.width > 0 && state.width < 520)
+		statsMaxW := float32(320)
+		if narrowCanvas {
+			statsMaxW = 180
+			if memoryMode {
+				statsMaxW = 132
+			}
+		}
 		a.graphCanvasProgress(c, p)
 		ui.Text(c, stats).Absolute().Bottom(18).Left(18).PassThrough().
-			FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").MaxWidth(320)
+			FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").MaxWidth(statsMaxW)
 
 		// Single compact Sunbeam Raised Floating HUD at bottom-right (no pagination).
 		hud := ui.Row(c.Key("react-canvas-hud")).Absolute().Bottom(12).Right(12).
@@ -224,7 +233,7 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 			Children(func() {
 				sunbeam.Layer(sunbeam.Raised, func() {
 					a.graphDimSegmented(c, p)
-					if !a.graph3D && len(rg.Nodes) > 2 && (state.width == 0 || state.width >= 520) {
+					if !a.graph3D && len(rg.Nodes) > 2 && !narrowCanvas {
 						zoomOutBtn := ui.ButtonBase(c.Key("react-hud-zoom-out")).Size(28, 28).Radius(14).Center().Shrink(0).
 							Label("Zoom out").Tooltip("Zoom out").Cursor(ui.CursorPointer).OnClick(func() { state.ZoomBy(0.72) })
 						sunbeam.Face(c, zoomOutBtn).Children(func() {
@@ -655,7 +664,7 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 					ui.Text(c, kindText).FontSize(12).FontWeight(500).TextColor(p.Ink).SingleLine()
 				})
 				ui.Spacer(c)
-				quietButton(c, p, lucide.List(), "Session", func() { a.reactSelectedID = "" })
+				quietButton(c, p, lucide.List(), "All steps", func() { a.reactSelectedID = "" })
 			})
 			ui.Text(c, sel.Title).FontSize(20).FontWeight(500).LetterSpacing(-0.2).LineHeight(1.25).TextColor(p.Ink).Margin(4, 0, 0, 0)
 			if sel.BranchState == "inactive" || sel.IsMeta || sel.ChildSessionID != "" {
@@ -708,7 +717,7 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 						a.navigate(location{page: pageThreads, thread: &th})
 					})
 				}
-				if sel.ArtifactID != "" && selTh.SessionID != "" {
+				if rg.Merged && sel.ArtifactID != "" && selTh.SessionID != "" {
 					quietButton(c, p, lucide.GitGraph(), "Trace to M0", func() {
 						a.openGraphNode(store.ExecutionNodeID(selTh.SessionID, sel.ArtifactID))
 					})
@@ -916,8 +925,14 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 		}
 
 		// Group 4: M0 Provenance anchor
-		if sel.ProjectionID != "" || sel.ArtifactID != "" || sel.Digest != "" || sel.ChildSessionID != "" || sel.BranchState == "inactive" {
+		sourceAnchor := ""
+		if selTh.SourceID != "" {
+			sourceAnchor = "M0:" + selTh.SourceID
+		}
+		if sourceAnchor != "" || sel.ProjectionID != "" || sel.ArtifactID != "" || sel.Digest != "" || sel.ChildSessionID != "" || sel.BranchState == "inactive" {
 			ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(12).Background(p.Well).Children(func() {
+				inspectorMetaRow(c, p, "Source", sourceAnchor)
+				inspectorMetaRow(c, p, "Workspace", selTh.Workspace)
 				inspectorMetaRow(c, p, "Artifact", sel.ArtifactID)
 				inspectorMetaRow(c, p, "Projection", sel.ProjectionID)
 				if sel.BranchState == "inactive" {
@@ -1026,6 +1041,9 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 				meta += fmt.Sprintf(" · %d %s", rg.Stats.Delegations, unit)
 			}
 			ui.Text(c, meta).FontSize(13).TextColor(p.Muted)
+			if activeTh.SourceID != "" {
+				ui.Text(c, "M0:"+activeTh.SourceID).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).Selectable()
+			}
 		})
 
 		ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
@@ -1039,8 +1057,9 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 		})
 	}
 
-	showSessions := !multiMerged && (a.reactInspectorTab == "sessions" || len(rg.Nodes) == 0)
-	if !multiMerged && len(rg.RecentThreads) > 0 {
+	isRootView := a.graphLocation().root()
+	showSessions := isRootView && !multiMerged && (a.reactInspectorTab == "sessions" || len(rg.Nodes) == 0)
+	if isRootView && !multiMerged && len(rg.RecentThreads) > 0 {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
 			pillTab(c, p, "Trace", !showSessions, func() { a.reactInspectorTab = "trace" })
 			pillTab(c, p, fmt.Sprintf("Sessions (%d)", len(rg.RecentThreads)), showSessions, func() { a.reactInspectorTab = "sessions" })

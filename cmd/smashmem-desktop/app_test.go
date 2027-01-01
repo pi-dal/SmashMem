@@ -131,6 +131,10 @@ func TestDesktopAppAllPagesAndDiaryGraph(t *testing.T) {
 	})
 	_ = s.PG().AppendHyperedge(ctx, s.Scope(), "sess-pi-demo", pgstore.Hyperedge{
 		ID: "he-demo-1", Step: 2, Vis: []string{"art-pi-1"}, Out: []string{"art-pi-2"},
+		FnEdges: []pgstore.FnEdge{{CallID: "art-pi-2", ReturnID: "art-pi-3"}},
+	})
+	_ = s.PG().AppendHyperedge(ctx, s.Scope(), "sess-pi-demo", pgstore.Hyperedge{
+		ID: "he-demo-2", Step: 4, Vis: []string{"art-pi-1", "art-pi-2", "art-pi-3"}, Out: []string{"art-pi-4"},
 	})
 	_ = s.UpsertThread(ctx, store.Thread{
 		ThreadID: "pi:demo-1", SourceKind: "pi", SourceID: "src-pi-demo", SessionID: "sess-pi-demo",
@@ -323,9 +327,9 @@ func TestDesktopAppAllPagesAndDiaryGraph(t *testing.T) {
 	}
 	checkView("diary-evidence")
 	click("Dig to source")
-	waitCondition(t, tt, func() bool { return visible("M0:src-pi-demo") })
-	if len(a.graphData.Nodes) != 2 || a.graphData.Counts["M0"] != 1 || !visible("Open conversation") {
-		t.Fatalf("expected the selected step and its source, got %v", a.graphData.Counts)
+	waitCondition(t, tt, func() bool { return !a.graphLoading && visible("M0:src-pi-demo") })
+	if len(a.reactGraph.Nodes) != 6 || a.reactSelectedID != "A:art-pi-1" || !visible("Open conversation") {
+		t.Fatalf("expected ReAct source graph with A:art-pi-1 selected, got nodes=%d sel=%q", len(a.reactGraph.Nodes), a.reactSelectedID)
 	}
 	checkView("diary-source")
 	click("Evidence")
@@ -446,9 +450,9 @@ func TestDesktopAppAllPagesAndDiaryGraph(t *testing.T) {
 						t.Error("memory projection cannot open M0")
 					} else {
 						click("Open source")
-						waitCondition(t, tt, func() bool { return visible("M0:src-pi-demo") })
-						if len(a.graphData.Nodes) != 2 || !visible("proj-pi-demo-1") {
-							t.Fatalf("memory source lost its projection: %v", tt.Texts())
+						waitCondition(t, tt, func() bool { return !a.graphLoading && visible("M0:src-pi-demo") })
+						if len(a.reactGraph.Nodes) != 6 || a.reactSelectedID != "A:art-pi-1" || !visible("proj-pi-demo-1") {
+							t.Fatalf("memory source lost its ReAct projection: nodes=%d sel=%q texts=%v", len(a.reactGraph.Nodes), a.reactSelectedID, tt.Texts())
 						}
 						a.goBack()
 						waitCondition(t, tt, func() bool { return visible("Trace in Graph") })
@@ -534,17 +538,17 @@ func TestDesktopAppAllPagesAndDiaryGraph(t *testing.T) {
 				savePNG(t, captureDir, "anchors.png", tt)
 				checkView("thread-anchors")
 				click("Trace step 1")
-				waitCondition(t, tt, func() bool { return a.page == pageGraph && visible("E:sess-pi-demo/art-pi-1") })
+				waitCondition(t, tt, func() bool { return a.page == pageGraph && !a.graphLoading && visible("M0:src-pi-demo") })
 				savePNG(t, captureDir, "step-trace.png", tt)
 				checkView("graph-step")
-				if a.graphData.Counts["E"] != 1 || a.graphData.Counts["M0"] != 1 || len(a.graphData.Nodes) != 2 || visible("Search diary") {
-					t.Fatalf("step trace escaped the selected projection: %v", a.graphData.Counts)
+				if len(a.reactGraph.Nodes) != 6 || a.reactSelectedID != "A:art-pi-1" || !visible("proj-pi-demo-1") || visible("Search diary") {
+					t.Fatalf("step trace did not open ReAct graph on selected projection: nodes=%d sel=%q", len(a.reactGraph.Nodes), a.reactSelectedID)
 				}
-				if !visible("Open source") {
-					t.Error("missing jump to M0")
+				if !visible("All steps") {
+					t.Error("missing jump to full ReAct session overview")
 				} else {
-					click("Open source")
-					waitCondition(t, tt, func() bool { return visible("M0:src-pi-demo") })
+					click("All steps")
+					waitCondition(t, tt, func() bool { return a.reactSelectedID == "" && visible("M0:src-pi-demo") })
 					savePNG(t, captureDir, "source-trace.png", tt)
 					checkView("graph-source")
 				}
@@ -620,8 +624,14 @@ func TestDesktopAppAllPagesAndDiaryGraph(t *testing.T) {
 			checkView("library-" + strings.ToLower(name))
 			click("View in graph")
 			waitCondition(t, tt, func() bool { return !a.graphLoading })
-			if a.page != pageGraph || a.graphLocation().focus == "" || a.selectedNodeID != a.graphLocation().focus || a.graphData.Counts["D"] != 0 || a.graphData.Counts["M0"] != 1 {
-				t.Fatalf("unexpected %s graph: %+v %v", name, a.graphLocation(), a.graphData.Counts)
+			if a.page != pageGraph || a.graphLocation().focus == "" || a.selectedNodeID != a.graphLocation().focus || len(a.reactGraph.Nodes) != 6 || visible("Search diary") {
+				t.Fatalf("unexpected %s ReAct graph: %+v react=%d data=%v", name, a.graphLocation(), len(a.reactGraph.Nodes), a.graphData.Counts)
+			}
+			if name == "Artifacts" && a.reactSelectedID == "" {
+				t.Fatalf("Artifacts View in graph should pre-select target step in ReAct graph")
+			}
+			if name == "Library" && (a.reactSelectedID != "" || !visible("M0:src-pi-demo")) {
+				t.Fatalf("Library View in graph should show session ReAct overview anchored to M0: sel=%q", a.reactSelectedID)
 			}
 			checkView("graph-from-" + strings.ToLower(name))
 			click("Diary graph")

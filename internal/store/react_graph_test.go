@@ -233,3 +233,144 @@ func TestBuildMergedReActGraphSupportsMoreThan64Sessions(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildReActGraphResolvesSourceExecutionStepAndManualFallbackFailClosed(t *testing.T) {
+	srv, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srv.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srv.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "react-source-step-test")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	var lines []string
+	for i := 1; i <= 8; i++ {
+		lines = append(lines, fmt.Sprintf("[step=%d] line payload %d\n", i, i))
+	}
+	raw := []byte(lines[0] + lines[1] + lines[2] + lines[3] + lines[4] + lines[5] + lines[6] + lines[7])
+	if err := s.PG().PutSource(ctx, s.Scope(), "src-sess-v1", raw[:len(lines[0])+len(lines[1])]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PG().PutSource(ctx, s.Scope(), "src-sess-v2", raw); err != nil {
+		t.Fatal(err)
+	}
+	off := 0
+	for i, ln := range lines {
+		pid := fmt.Sprintf("proj-%d", i+1)
+		aid := fmt.Sprintf("art-%d", i+1)
+		src := "src-sess-v2"
+		if i == 0 {
+			src = "src-sess-v1"
+		}
+		if err := s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{
+			ID: pid, Source: src, Start: off, End: off + len(ln), Body: ln,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		off += len(ln)
+		kind := pgstore.HGMessage
+		if i%2 == 1 {
+			kind = pgstore.HGToolCall
+		}
+		if err := s.PG().PutArtifact(ctx, s.Scope(), "sess-deep", pgstore.HGArtifact{
+			ID: aid, Kind: kind, Step: i + 1, Body: fmt.Sprintf("step %d body", i+1), ProjectionID: pid,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.PG().AppendHyperedge(ctx, s.Scope(), "sess-deep", pgstore.Hyperedge{
+		ID: "he-deep", Step: 8, Vis: []string{"art-1", "art-6", "art-7"}, Out: []string{"art-8"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertThread(ctx, store.Thread{
+		ThreadID: "pi:deep", SourceKind: "pi", SourceID: "src-sess-v1", SessionID: "sess-deep",
+		Title: "Deep session", Workspace: "/ws/deep", TurnCount: 2, ArtifactCount: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertThread(ctx, store.Thread{
+		ThreadID: "pi:deep", SourceKind: "pi", SourceID: "src-sess-v2", SessionID: "sess-deep",
+		Title: "Deep session", Workspace: "/ws/deep", TurnCount: 8, ArtifactCount: 8,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Resolve by M0:<current_source>, M0:<historical_source>, and session_id.
+	for _, target := range []string{"M0:src-sess-v2", "M0:src-sess-v1", "sess-deep"} {
+		rg, err := s.BuildReActGraph(ctx, target, "session", 0, 20)
+		if err != nil {
+			t.Fatalf("BuildReActGraph(%s): %v", target, err)
+		}
+		if rg.TotalSteps != 8 || rg.Stats.Hyperedges != 1 || rg.Thread.SessionID != "sess-deep" {
+			t.Fatalf("target %s: unexpected ReAct graph %+v thread=%+v", target, rg.Stats, rg.Thread)
+		}
+	}
+
+	// 2. Resolve by E:<session>/<artifact> and center window around step 8 even when limit=3.
+	stepTarget := store.ExecutionNodeID("sess-deep", "art-8")
+	rgWindow, err := s.BuildReActGraph(ctx, stepTarget, "session", 0, 3)
+	if err != nil {
+		t.Fatalf("BuildReActGraph(%s): %v", stepTarget, err)
+	}
+	foundArt8 := false
+	for _, nd := range rgWindow.Nodes {
+		if nd.ID == "A:art-8" {
+			foundArt8 = true
+			break
+		}
+	}
+	if !foundArt8 {
+		t.Fatalf("windowed E target %s did not include A:art-8: window=%d..%d nodes=%+v",
+			stepTarget, rgWindow.WindowStart, rgWindow.WindowEnd, rgWindow.Nodes)
+	}
+
+	// Unknown artifact inside a valid session must fail closed.
+	if _, err := s.BuildReActGraph(ctx, store.ExecutionNodeID("sess-deep", "art-missing"), "session", 0, 20); !errors.Is(err, store.ErrSessionUnavailable) {
+		t.Fatalf("expected ErrSessionUnavailable for missing E artifact, got %v", err)
+	}
+
+	// 3. Non-session manual M0 source (0 Layer-E artifacts) returns TotalSteps=0 without error when visible,
+	// and ErrSessionUnavailable once withdrawn.
+	if err := s.PG().PutSource(ctx, s.Scope(), "src-mem-manual", []byte("manual note")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{
+		ID: "proj-manual", Source: "src-mem-manual", Start: 0, End: 11, Body: "manual note",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manualRG, err := s.BuildReActGraph(ctx, "M0:src-mem-manual", "session", 0, 20)
+	if err != nil {
+		t.Fatalf("manual non-session M0 source should return empty ReActGraph, got err=%v", err)
+	}
+	if manualRG.TotalSteps != 0 || len(manualRG.Nodes) != 0 {
+		t.Fatalf("expected empty ReActGraph for manual M0 source, got %+v", manualRG)
+	}
+	if err := s.PG().WithdrawSource(ctx, s.Scope(), "src-mem-manual"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BuildReActGraph(ctx, "M0:src-mem-manual", "session", 0, 20); !errors.Is(err, store.ErrSessionUnavailable) {
+		t.Fatalf("withdrawn manual M0 source must fail closed, got %v", err)
+	}
+
+	// 4. Withdrawing historical source src-sess-v1 must fail closed for the session across all selectors.
+	if err := s.PG().WithdrawSource(ctx, s.Scope(), "src-sess-v1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"pi:deep", "M0:src-sess-v2", "M0:src-sess-v1", stepTarget} {
+		if _, err := s.BuildReActGraph(ctx, target, "session", 0, 20); !errors.Is(err, store.ErrSessionUnavailable) {
+			t.Fatalf("target %s should fail closed after ancestor source withdrawal, got %v", target, err)
+		}
+	}
+}

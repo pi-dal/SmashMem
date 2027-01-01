@@ -94,6 +94,145 @@ type ReActGraph struct {
 
 var ErrSessionUnavailable = errors.New("session unavailable or source withdrawn")
 
+func (s *Store) verifyFocusProjectionForSource(ctx context.Context, focusProjID, rawM0Source string) error {
+	var pSrc string
+	err := s.db.QueryRow(ctx, `
+		SELECT p.source_id
+		FROM pm_projections p
+		JOIN pm_sources s ON s.scope=p.scope AND s.source_id=p.source_id
+		WHERE p.scope=$1 AND p.projection_id=$2 AND NOT s.withdrawn`, s.scope, focusProjID).Scan(&pSrc)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrSessionUnavailable
+		}
+		return err
+	}
+	if rawM0Source != "" && pSrc != rawM0Source {
+		return ErrSessionUnavailable
+	}
+	allowed, err := s.admittedProjections(ctx, []string{focusProjID})
+	if err != nil {
+		return err
+	}
+	if !allowed[focusProjID] {
+		return ErrSessionUnavailable
+	}
+	return nil
+}
+
+func (s *Store) resolveDirectReActTarget(
+	ctx context.Context,
+	artTbl, projTbl, trimmedTarget, focusSess, rawM0Source string,
+	isM0Target bool,
+	focusProjID string,
+) (Thread, bool, error) {
+	candSess := focusSess
+	candSrc := rawM0Source
+
+	if isM0Target {
+		var withdrawn bool
+		if err := s.db.QueryRow(ctx, `
+			SELECT withdrawn FROM pm_sources WHERE scope=$1 AND source_id=$2`,
+			s.scope, rawM0Source).Scan(&withdrawn); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return Thread{}, false, ErrSessionUnavailable
+			}
+			return Thread{}, false, err
+		}
+		if withdrawn {
+			return Thread{}, false, ErrSessionUnavailable
+		}
+		if focusProjID != "" {
+			if err := s.verifyFocusProjectionForSource(ctx, focusProjID, rawM0Source); err != nil {
+				return Thread{}, false, err
+			}
+		}
+		_ = s.db.QueryRow(ctx, `
+			SELECT a.session_id
+			FROM `+artTbl+` a
+			JOIN `+projTbl+` p ON p.scope=a.scope AND p.projection_id=a.projection_id
+			WHERE a.scope=$1 AND p.source_id=$2
+			ORDER BY a.step_idx ASC, a.artifact_id ASC
+			LIMIT 1`, s.scope, rawM0Source).Scan(&candSess)
+		if candSess == "" {
+			// Verify existing projections on this standalone manual M0 source are admitted.
+			rows, err := s.db.Query(ctx, `
+				SELECT projection_id FROM pm_projections WHERE scope=$1 AND source_id=$2 LIMIT 64`,
+				s.scope, rawM0Source)
+			if err != nil {
+				return Thread{}, false, err
+			}
+			var pids []string
+			for rows.Next() {
+				var pid string
+				if err := rows.Scan(&pid); err != nil {
+					rows.Close()
+					return Thread{}, false, err
+				}
+				pids = append(pids, pid)
+			}
+			rows.Close()
+			if len(pids) > 0 {
+				allowed, err := s.admittedProjections(ctx, pids)
+				if err != nil {
+					return Thread{}, false, err
+				}
+				for _, pid := range pids {
+					if !allowed[pid] {
+						return Thread{}, false, ErrSessionUnavailable
+					}
+				}
+			}
+			return Thread{
+				SourceID:   rawM0Source,
+				SourceKind: inferSourceKindFromID(rawM0Source),
+				Title:      rawM0Source,
+			}, true, nil
+		}
+	} else if candSess == "" {
+		candSess = trimmedTarget
+	}
+
+	var hasArts, hasWithdrawn bool
+	if err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pm_hg_artifacts WHERE scope=$1 AND session_id=$2
+		),
+		EXISTS (
+			SELECT 1
+			FROM `+artTbl+` a
+			JOIN `+projTbl+` p ON p.scope=a.scope AND p.projection_id=a.projection_id
+			JOIN pm_sources s ON s.scope=p.scope AND s.source_id=p.source_id
+			WHERE a.scope=$1 AND a.session_id=$2 AND s.withdrawn
+		)`, s.scope, candSess).Scan(&hasArts, &hasWithdrawn); err != nil {
+		return Thread{}, false, err
+	}
+	if !hasArts || hasWithdrawn {
+		return Thread{}, false, ErrSessionUnavailable
+	}
+	if candSrc == "" {
+		_ = s.db.QueryRow(ctx, `
+			SELECT p.source_id
+			FROM `+artTbl+` a
+			JOIN `+projTbl+` p ON p.scope=a.scope AND p.projection_id=a.projection_id
+			JOIN pm_sources s ON s.scope=p.scope AND s.source_id=p.source_id
+			WHERE a.scope=$1 AND a.session_id=$2 AND NOT s.withdrawn
+			ORDER BY a.step_idx DESC, a.artifact_id DESC
+			LIMIT 1`, s.scope, candSess).Scan(&candSrc)
+	}
+	srcKind := inferSourceKindFromID(candSrc)
+	if srcKind == "source" {
+		srcKind = ""
+	}
+	return Thread{
+		ThreadID:   candSess,
+		SessionID:  candSess,
+		SourceID:   candSrc,
+		SourceKind: srcKind,
+		Title:      candSess,
+	}, false, nil
+}
+
 func extractToolNameFromBody(body string) string {
 	s := strings.TrimSpace(body)
 	if s == "" {
@@ -176,6 +315,16 @@ func isNoiseBoilerplateMessage(body string) bool {
 // Checkpoints) and computes Memory Graph retention flags (so Memory Graph is a
 // true cleaned filter over Session Graph and Diary entries appear as projections).
 func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offset, limit int) (ReActGraph, error) {
+	return s.BuildReActGraphFocused(ctx, threadID, "", mode, offset, limit)
+}
+
+// BuildReActGraphFocused resolves threadID (a thread_id, session_id, source_id,
+// M0:<source_id>, or E:<session_id>/<artifact_id>) into its fail-closed ReAct
+// execution hypergraph, optionally centering the window on focusProjID or the
+// target E:<session_id>/<artifact_id>. For a visible non-withdrawn M0:<source_id>
+// that has zero Layer-E execution artifacts (e.g. a manual memory source), it
+// returns TotalSteps=0 and nil error after verifying projection admission.
+func (s *Store) BuildReActGraphFocused(ctx context.Context, threadID, focusProjID, mode string, offset, limit int) (ReActGraph, error) {
 	if mode != "memory" {
 		mode = "session"
 	}
@@ -185,11 +334,22 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 	if limit > 5000 {
 		limit = 5000
 	}
+	callerOffset := offset
 	if offset < 0 {
 		offset = 0
 	}
+	focusProjID = strings.TrimSpace(focusProjID)
 
 	out := ReActGraph{Mode: mode}
+
+	artTbl, err := s.artifactReadTable(ctx)
+	if err != nil {
+		return out, err
+	}
+	projTbl, err := s.projectionReadTable(ctx)
+	if err != nil {
+		return out, err
+	}
 
 	// Load recent visible sessions with execution artifacts for quick switching.
 	recentRows, err := s.db.Query(ctx, `
@@ -222,47 +382,183 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 	}
 	recentRows.Close()
 
-	// Resolve requested thread (or default to the latest visible session).
-	if strings.TrimSpace(threadID) == "" {
+	trimmedTarget := strings.TrimSpace(threadID)
+	focusSess, focusArt := executionKey(trimmedTarget)
+	isM0Target := strings.HasPrefix(trimmedTarget, "M0:")
+	rawM0Source := ""
+	if isM0Target {
+		rawM0Source = strings.TrimPrefix(trimmedTarget, "M0:")
+		if rawM0Source == "" {
+			return out, ErrSessionUnavailable
+		}
+	}
+
+	// Resolve requested thread/session/source (or default to the latest visible session).
+	if trimmedTarget == "" {
 		if len(out.RecentThreads) == 0 {
 			return out, nil
 		}
 		out.Thread = out.RecentThreads[0]
 	} else {
 		var agentName string
+		lookupKey := trimmedTarget
+		if focusSess != "" {
+			lookupKey = focusSess
+		}
 		row := s.db.QueryRow(ctx, `
 			SELECT t.thread_id, t.source_kind, t.source_id, t.session_id, t.title, t.workspace,
 			       t.turn_count, t.artifact_count, t.started_at, t.updated_at,
 			       COALESCE(t.agent_name, '')
 			FROM sm_threads t
 			JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
-			WHERE t.scope=$1 AND (t.thread_id=$2 OR t.source_id=$2 OR 'M0:'||t.source_id=$2)
+			WHERE t.scope=$1
+			  AND (
+			      ($4 = '' AND (t.thread_id=$2 OR t.source_id=$2 OR 'M0:'||t.source_id=$2 OR t.session_id=$2))
+			      OR ($4 <> '' AND t.session_id=$3)
+			  )
 			  AND NOT s.withdrawn
 			  AND NOT EXISTS (
 			      SELECT 1 FROM sm_thread_sources ts
 			      JOIN pm_sources ws ON ws.scope=ts.scope AND ws.source_id=ts.source_id
 			      WHERE ts.scope=t.scope AND ts.thread_id=t.thread_id AND ts.session_id=t.session_id AND ws.withdrawn
-			  )`, s.scope, threadID)
-		if err := row.Scan(&out.Thread.ThreadID, &out.Thread.SourceKind, &out.Thread.SourceID, &out.Thread.SessionID,
+			  )
+			ORDER BY t.updated_at DESC, t.thread_id DESC
+			LIMIT 1`, s.scope, lookupKey, focusSess, focusArt)
+		err := row.Scan(&out.Thread.ThreadID, &out.Thread.SourceKind, &out.Thread.SourceID, &out.Thread.SessionID,
 			&out.Thread.Title, &out.Thread.Workspace, &out.Thread.TurnCount, &out.Thread.ArtifactCount,
-			&out.Thread.StartedAt, &out.Thread.UpdatedAt, &agentName); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return out, ErrSessionUnavailable
+			&out.Thread.StartedAt, &out.Thread.UpdatedAt, &agentName)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Fallback 1: historical non-withdrawn versioned source/session in sm_thread_sources.
+			histRow := s.db.QueryRow(ctx, `
+				SELECT ts.thread_id,
+				       COALESCE(t.source_kind, ''),
+				       ts.source_id,
+				       ts.session_id,
+				       COALESCE(t.title, ''),
+				       COALESCE(NULLIF(ts.workspace, ''), t.workspace, ''),
+				       COALESCE(t.turn_count, 0),
+				       COALESCE(t.artifact_count, 0),
+				       COALESCE(t.started_at, ts.created_at),
+				       COALESCE(t.updated_at, ts.created_at),
+				       COALESCE(t.agent_name, '')
+				FROM sm_thread_sources ts
+				JOIN pm_sources s ON s.scope=ts.scope AND s.source_id=ts.source_id
+				LEFT JOIN sm_threads t ON t.scope=ts.scope AND t.thread_id=ts.thread_id
+				WHERE ts.scope=$1
+				  AND (
+				      ($4 = '' AND (ts.source_id=$2 OR 'M0:'||ts.source_id=$2 OR ts.session_id=$2))
+				      OR ($4 <> '' AND ts.session_id=$3)
+				  )
+				  AND NOT s.withdrawn
+				  AND (t.source_id IS NULL OR t.session_id <> ts.session_id OR EXISTS (
+				      SELECT 1 FROM pm_sources hs
+				      WHERE hs.scope=t.scope AND hs.source_id=t.source_id AND NOT hs.withdrawn
+				  ))
+				  AND NOT EXISTS (
+				      SELECT 1 FROM sm_thread_sources ts2
+				      JOIN pm_sources ws ON ws.scope=ts2.scope AND ws.source_id=ts2.source_id
+				      WHERE ts2.scope=ts.scope AND ts2.thread_id=ts.thread_id AND ts2.session_id=ts.session_id AND ws.withdrawn
+				  )
+				ORDER BY ts.created_at DESC
+				LIMIT 1`, s.scope, lookupKey, focusSess, focusArt)
+			err = histRow.Scan(&out.Thread.ThreadID, &out.Thread.SourceKind, &out.Thread.SourceID, &out.Thread.SessionID,
+				&out.Thread.Title, &out.Thread.Workspace, &out.Thread.TurnCount, &out.Thread.ArtifactCount,
+				&out.Thread.StartedAt, &out.Thread.UpdatedAt, &agentName)
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Fallback 2: direct Layer-E session without sm_threads, OR standalone manual M0 source.
+			resolved, emptyManual, ferr := s.resolveDirectReActTarget(ctx, artTbl, projTbl, trimmedTarget, focusSess, rawM0Source, isM0Target, focusProjID)
+			if ferr != nil {
+				return out, ferr
 			}
+			out.Thread = resolved
+			if emptyManual {
+				return out, nil
+			}
+			err = nil
+		}
+		if err != nil {
 			return out, err
+		}
+		if out.Thread.SourceKind == "" && out.Thread.SourceID != "" {
+			out.Thread.SourceKind = inferSourceKindFromID(out.Thread.SourceID)
 		}
 		out.Thread.Title = FormatSessionDisplayTitle(out.Thread.Title, out.Thread.Workspace, out.Thread.SourceKind, agentName, "")
 	}
 
 	sessID := out.Thread.SessionID
 	if sessID == "" {
+		if focusArt != "" {
+			return out, ErrSessionUnavailable
+		}
 		return out, nil
 	}
 
 	_ = s.db.QueryRow(ctx, `SELECT COUNT(*) FROM pm_hg_artifacts WHERE scope=$1 AND session_id=$2`, s.scope, sessID).Scan(&out.TotalSteps)
 	if out.TotalSteps == 0 {
+		if focusArt != "" {
+			return out, ErrSessionUnavailable
+		}
+		if focusProjID != "" {
+			if err := s.verifyFocusProjectionForSource(ctx, focusProjID, rawM0Source); err != nil {
+				return out, err
+			}
+		}
 		return out, nil
 	}
+
+	// Verify target E:<session>/<artifact> or focusProjID exists, is admitted, and center window when needed.
+	if focusArt != "" {
+		var ord int
+		var fpid string
+		err := s.db.QueryRow(ctx, `
+			SELECT ord, COALESCE(projection_id, '')
+			FROM (
+				SELECT artifact_id, projection_id,
+				       (ROW_NUMBER() OVER (ORDER BY step_idx ASC, artifact_id ASC) - 1)::int AS ord
+				FROM `+artTbl+`
+				WHERE scope=$1 AND session_id=$2
+			) ranked
+			WHERE artifact_id=$3`, s.scope, sessID, focusArt).Scan(&ord, &fpid)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return out, ErrSessionUnavailable
+			}
+			return out, err
+		}
+		if fpid != "" {
+			allowed, err := s.admittedProjections(ctx, []string{fpid})
+			if err != nil {
+				return out, err
+			}
+			if !allowed[fpid] {
+				return out, ErrSessionUnavailable
+			}
+		}
+		if callerOffset <= 0 && (ord < offset || ord >= offset+limit) {
+			offset = max(0, min(ord-limit/2, max(0, out.TotalSteps-limit)))
+		}
+	} else if focusProjID != "" {
+		if err := s.verifyFocusProjectionForSource(ctx, focusProjID, rawM0Source); err != nil {
+			return out, err
+		}
+		var ord int
+		err := s.db.QueryRow(ctx, `
+			SELECT ord
+			FROM (
+				SELECT projection_id,
+				       (ROW_NUMBER() OVER (ORDER BY step_idx ASC, artifact_id ASC) - 1)::int AS ord
+				FROM `+artTbl+`
+				WHERE scope=$1 AND session_id=$2
+			) ranked
+			WHERE projection_id=$3
+			ORDER BY ord ASC
+			LIMIT 1`, s.scope, sessID, focusProjID).Scan(&ord)
+		if err == nil && callerOffset <= 0 && (ord < offset || ord >= offset+limit) {
+			offset = max(0, min(ord-limit/2, max(0, out.TotalSteps-limit)))
+		}
+	}
+
 	if offset >= out.TotalSteps {
 		offset = max(0, out.TotalSteps-limit)
 	}
@@ -272,14 +568,6 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		id, kind, body, projID, projBody, digest, branchState string
 		step, bStart, bEnd                                    int
 		isMeta                                                bool
-	}
-	artTbl, err := s.artifactReadTable(ctx)
-	if err != nil {
-		return out, err
-	}
-	projTbl, err := s.projectionReadTable(ctx)
-	if err != nil {
-		return out, err
 	}
 	artRows, err := s.db.Query(ctx, `
 		SELECT a.artifact_id, a.kind, a.step_idx, a.body,
@@ -317,6 +605,17 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 	artRows.Close()
 	if len(arts) == 0 {
 		return out, nil
+	}
+	if len(projIDs) > 0 {
+		allowed, err := s.admittedProjections(ctx, projIDs)
+		if err != nil {
+			return out, err
+		}
+		for _, pid := range projIDs {
+			if !allowed[pid] {
+				return out, ErrSessionUnavailable
+			}
+		}
 	}
 	out.WindowStart = offset + 1
 	out.WindowEnd = offset + len(arts)

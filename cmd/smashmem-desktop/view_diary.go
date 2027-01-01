@@ -25,8 +25,7 @@ func (a *application) dig(id string) {
 		}
 		if route.focus != "" && n.Layer == "E" {
 			if src, _ := n.Properties["source_id"].(string); src != "" {
-				a.inspectNode("M0:" + src)
-				a.refreshGraph()
+				a.openGraphNode("M0:" + src)
 			}
 		} else if route.root() && n.Layer == "D" {
 			if anchor, _ := n.Properties["anchor"].(string); anchor != "" {
@@ -246,13 +245,13 @@ func (a *application) viewDiaryGraph(c *ui.Context, p deskColors) {
 							quietButton(c, p, nil, "Evidence", a.goBack)
 						}
 						components.Icon(c, lucide.ChevronRight()).Size(14, 14).TextColor(p.Muted)
-						if route.step != "" || (route.focus != "" && strings.HasPrefix(a.selectedNodeID, "M0:")) {
+						if reactMode || route.step != "" || (route.focus != "" && (strings.HasPrefix(route.focus, "M0:") || strings.HasPrefix(a.selectedNodeID, "M0:"))) {
 							sectionTitle(c, p, "Source")
 						} else {
 							sectionTitle(c, p, "Evidence")
 						}
 						ui.Spacer(c)
-						if len(a.graphData.Nodes) > 0 {
+						if reactMode || len(a.graphData.Nodes) > 0 {
 							ui.Row(c).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
 								ui.Text(c, "Detailed").FontSize(13).TextColor(p.Muted).SingleLine()
 								sw := sunbeam.Switch(c, &a.graphDetailed).Label("Detailed view")
@@ -264,7 +263,26 @@ func (a *application) viewDiaryGraph(c *ui.Context, p deskColors) {
 							components.IconButton(c, lucide.RefreshCw(), "Refresh graph", components.IconButtonPlain).OnClick(a.refreshGraph)
 						}
 					})
-					if len(a.graphData.Nodes) > 0 {
+					if reactMode && len(a.reactGraph.Nodes) > 0 {
+						th := a.activeReActThread(a.reactGraph)
+						subLabel := th.Title
+						if subLabel == "" && th.SourceID != "" {
+							subLabel = "M0:" + th.SourceID
+						}
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Padding(0, 2).Children(func() {
+							ui.Text(c, "M0 · E").Font("JetBrains Mono").FontSize(12).FontWeight(500).TextColor(p.Muted).SingleLine().Shrink(0)
+							if subLabel != "" {
+								ui.Text(c, "·").FontSize(12).TextColor(p.Muted).Shrink(0)
+								ui.Text(c, subLabel).FontWeight(500).FontSize(13).TextColor(p.Muted).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+							} else {
+								ui.Spacer(c)
+							}
+							ui.Row(c).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
+								pillTab(c, p, "Session", tab == "session", func() { a.setFocusedReActMode("session") })
+								pillTab(c, p, "Memory", tab == "memory", func() { a.setFocusedReActMode("memory") })
+							})
+						})
+					} else if len(a.graphData.Nodes) > 0 {
 						rootNode := a.graphData.Nodes[0]
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Padding(0, 2).Children(func() {
 							ui.Text(c, rootNode.Layer).Font("JetBrains Mono").FontSize(12).FontWeight(500).TextColor(p.Muted).SingleLine()

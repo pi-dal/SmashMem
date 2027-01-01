@@ -98,6 +98,12 @@ func (a *application) retryGraphFullLoad() {
 func (a *application) activeGraphTab() string {
 	route := a.graphLocation()
 	if !route.root() {
+		if len(a.reactGraph.Nodes) > 0 {
+			if route.scope == "memory" {
+				return "memory"
+			}
+			return "session"
+		}
 		return "diary"
 	}
 	switch route.scope {
@@ -137,7 +143,172 @@ func (a *application) openReActSession(scope, threadID string, offset int) {
 	}})
 }
 
+func parseExecutionArtifactID(id string) string {
+	if !strings.HasPrefix(id, "E:") {
+		return ""
+	}
+	_, art, ok := strings.Cut(id[2:], "/")
+	if !ok {
+		return ""
+	}
+	unesc, err := url.PathUnescape(art)
+	if err != nil {
+		return ""
+	}
+	return unesc
+}
+
+func isSourceOrStepRoute(route graphLocation) bool {
+	if route.root() {
+		return false
+	}
+	return route.step != "" || strings.HasPrefix(route.focus, "M0:") || strings.HasPrefix(route.focus, "E:")
+}
+
+func resolveFocusedReActSelection(rg store.ReActGraph, route graphLocation) string {
+	targetArt := ""
+	switch {
+	case route.step != "":
+		targetArt = parseExecutionArtifactID(route.step)
+	case strings.HasPrefix(route.focus, "E:"):
+		targetArt = parseExecutionArtifactID(route.focus)
+	}
+	if targetArt != "" {
+		wantID := "A:" + targetArt
+		for _, nd := range rg.Nodes {
+			if nd.ID == wantID || nd.ArtifactID == targetArt {
+				return nd.ID
+			}
+		}
+	}
+	if route.projection != "" {
+		for _, nd := range rg.Nodes {
+			if nd.ProjectionID == route.projection {
+				return nd.ID
+			}
+		}
+	}
+	return ""
+}
+
+func (a *application) loadFocusedSourceOrStep(ctx context.Context, route graphLocation) (store.ReActGraph, string, store.ThreeLayerGraph, error) {
+	mode := "session"
+	if route.scope == "memory" {
+		mode = "memory"
+	}
+
+	// 1. Enforce fail-closed revision & projection admission when drilling down from a Diary/Memory entry.
+	var verifiedFallback store.ThreeLayerGraph
+	hasVerifiedFallback := false
+	if route.diary != "" {
+		if route.focus != "" {
+			m, err := a.readDiaryCtx(ctx, route.diary)
+			if err != nil {
+				return store.ReActGraph{}, "", store.ThreeLayerGraph{}, err
+			}
+			if !m.Visible || m.ID != route.anchor || m.ProjectionSources[route.projection] == "" || "M0:"+m.ProjectionSources[route.projection] != route.focus {
+				return store.ReActGraph{}, "", store.ThreeLayerGraph{}, errEvidence
+			}
+		} else if route.step != "" {
+			g, err := a.fetchDiaryStage(ctx, route, 200)
+			if err != nil {
+				return store.ReActGraph{}, "", store.ThreeLayerGraph{}, err
+			}
+			verifiedFallback = g
+			hasVerifiedFallback = true
+		}
+	}
+
+	target := route.focus
+	projID := route.projection
+	if route.step != "" {
+		target = route.step
+		projID = ""
+	}
+
+	rg, err := a.fetchReActTargetCtx(ctx, mode, target, projID, 10000)
+	if err != nil {
+		if isWithheldOrMissingErr(err) {
+			return store.ReActGraph{}, "", store.ThreeLayerGraph{}, errEvidence
+		}
+		if isRouteNotFoundErr(err) {
+			if hasVerifiedFallback {
+				return store.ReActGraph{}, "", verifiedFallback, nil
+			}
+			g, ferr := a.fetchDiaryStage(ctx, route, 200)
+			return store.ReActGraph{}, "", g, ferr
+		}
+		return store.ReActGraph{}, "", store.ThreeLayerGraph{}, err
+	}
+
+	if len(rg.Nodes) > 0 {
+		selID := resolveFocusedReActSelection(rg, route)
+		if strings.HasPrefix(target, "E:") && selID == "" {
+			return store.ReActGraph{}, "", store.ThreeLayerGraph{}, errEvidence
+		}
+		return rg, selID, store.ThreeLayerGraph{}, nil
+	}
+
+	// TotalSteps == 0: valid only for non-withdrawn standalone M0 sources without Layer-E execution artifacts.
+	if strings.HasPrefix(target, "E:") {
+		return store.ReActGraph{}, "", store.ThreeLayerGraph{}, errEvidence
+	}
+	if hasVerifiedFallback {
+		return store.ReActGraph{}, "", verifiedFallback, nil
+	}
+	g, ferr := a.fetchDiaryStage(ctx, route, 40)
+	return store.ReActGraph{}, "", g, ferr
+}
+
 func (a *application) loadDiary(ctx context.Context, request uint64, route graphLocation) {
+	if isSourceOrStepRoute(route) {
+		rg, selReActID, fallbackGraph, err := a.loadFocusedSourceOrStep(ctx, route)
+		a.post(func() {
+			if request != a.graphRequest || ctx.Err() != nil {
+				return
+			}
+			a.graphLoading = false
+			if err != nil {
+				a.graphFailed = true
+				a.errMsg = err.Error()
+				if a.booting && a.page == pageGraph {
+					a.finishBoot()
+				}
+				return
+			}
+			if len(rg.Nodes) > 0 {
+				a.reactGraph = rg
+				a.reactState = reactCanvasState{}
+				a.reactSelectedID = selReActID
+				a.reactFocusedThread = rg.Thread.ThreadID
+				a.graphExpanding = false
+				a.graphExpandErr = ""
+				if a.booting && a.page == pageGraph {
+					a.finishBoot()
+				}
+				return
+			}
+			a.graphData = fallbackGraph
+			a.graphExpanding = false
+			a.graphExpandErr = ""
+			if a.booting && a.page == pageGraph {
+				a.finishBoot()
+			}
+			for _, n := range fallbackGraph.Nodes {
+				if n.ID == route.selected {
+					a.inspectNode(n.ID)
+					return
+				}
+			}
+			if route.focus != "" && len(fallbackGraph.Nodes) > 0 {
+				a.inspectNode(route.focus)
+			} else if len(fallbackGraph.Nodes) > 1 {
+				a.inspectNode(fallbackGraph.Nodes[1].ID)
+			}
+		})
+		return
+	}
+
 	if route.root() && (route.scope == "session" || route.scope == "memory") {
 		merged := strings.TrimSpace(route.reactThread) == ""
 		stage1Sessions := 10000
@@ -322,6 +493,10 @@ func (a *application) expandReActFull(ctx context.Context, request uint64, mode 
 }
 
 func (a *application) fetchReActCtx(ctx context.Context, mode, threadID string, sessions int) (store.ReActGraph, error) {
+	return a.fetchReActTargetCtx(ctx, mode, threadID, "", sessions)
+}
+
+func (a *application) fetchReActTargetCtx(ctx context.Context, mode, threadID, projectionID string, sessions int) (store.ReActGraph, error) {
 	var rg store.ReActGraph
 	var path string
 	if strings.TrimSpace(threadID) == "" {
@@ -333,9 +508,25 @@ func (a *application) fetchReActCtx(ctx context.Context, mode, threadID string, 
 	} else {
 		path = fmt.Sprintf("/api/v1/graph/react?mode=%s&limit=2000&thread_id=%s",
 			url.QueryEscape(mode), url.QueryEscape(threadID))
+		if strings.TrimSpace(projectionID) != "" {
+			path += "&projection_id=" + url.QueryEscape(strings.TrimSpace(projectionID))
+		}
 	}
 	err := a.getJSONCtx(ctx, path, &rg)
 	return rg, err
+}
+
+func (a *application) setFocusedReActMode(scope string) {
+	if scope != "memory" {
+		scope = "session"
+	}
+	h := &a.history[a.historyIndex].graph
+	if h.scope == scope {
+		return
+	}
+	h.scope = scope
+	a.reactGraph.Mode = scope
+	a.detailCameraKey = ""
 }
 
 func (a *application) setGraphScope(scope string) {
