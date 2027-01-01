@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buildsense-ai/pledge-mem/core/guard"
@@ -32,11 +33,14 @@ type Store struct {
 	pg    *pgstore.Store
 	scope string
 
-	mu            sync.RWMutex
-	analyzers     map[string]GraphAnalyzer
-	adapters      map[string]AdapterInfo
-	projCache     *projVerifyCache
-	sessStatCache *sessionStatsCache
+	mu                 sync.RWMutex
+	analyzers          map[string]GraphAnalyzer
+	adapters           map[string]AdapterInfo
+	projCache          *projVerifyCache
+	sessVisCache       *sessionVisCache
+	lastSessProf       SessionStageProfile
+	reuseSchemaPresent atomic.Bool
+	chunkSchemaPresent atomic.Bool
 }
 
 // New wraps an open pgxpool.Pool with SMASH/pgstore and SmashMem companion capabilities.
@@ -45,13 +49,13 @@ func New(db *pgxpool.Pool, scope string) *Store {
 		scope = "default"
 	}
 	s := &Store{
-		db:            db,
-		pg:            pgstore.New(db),
-		scope:         scope,
-		analyzers:     map[string]GraphAnalyzer{},
-		adapters:      map[string]AdapterInfo{},
-		projCache:     newProjVerifyCache(),
-		sessStatCache: newSessionStatsCache(),
+		db:           db,
+		pg:           pgstore.New(db),
+		scope:        scope,
+		analyzers:    map[string]GraphAnalyzer{},
+		adapters:     map[string]AdapterInfo{},
+		projCache:    newProjVerifyCache(),
+		sessVisCache: newSessionVisCache(),
 	}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("SMASHMEM_LEGACY_VIS")), "1") ||
 		strings.EqualFold(strings.TrimSpace(os.Getenv("SMASHMEM_LEGACY_VIS")), "true") {
@@ -184,8 +188,36 @@ func (s *Store) seedBuiltinExtensions(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) projectionReadTable(ctx context.Context) (string, error) {
+func (s *Store) hasContentReuseCached(ctx context.Context) (bool, error) {
+	if s.reuseSchemaPresent.Load() {
+		return true, nil
+	}
 	has, err := s.pg.HasContentReuseSchema(ctx)
+	if err != nil {
+		return false, err
+	}
+	if has {
+		s.reuseSchemaPresent.Store(true)
+	}
+	return has, nil
+}
+
+func (s *Store) hasSourceChunkSchemaCached(ctx context.Context, q queryRunner) (bool, error) {
+	if s.chunkSchemaPresent.Load() {
+		return true, nil
+	}
+	has, err := hasSourceChunkSchemaWithRunner(ctx, q)
+	if err != nil {
+		return false, err
+	}
+	if has {
+		s.chunkSchemaPresent.Store(true)
+	}
+	return has, nil
+}
+
+func (s *Store) projectionReadTable(ctx context.Context) (string, error) {
+	has, err := s.hasContentReuseCached(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -196,7 +228,7 @@ func (s *Store) projectionReadTable(ctx context.Context) (string, error) {
 }
 
 func (s *Store) artifactReadTable(ctx context.Context) (string, error) {
-	has, err := s.pg.HasContentReuseSchema(ctx)
+	has, err := s.hasContentReuseCached(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -1584,42 +1616,41 @@ func (s *Store) ThreadSourceID(ctx context.Context, id string) (string, error) {
 	return source, err
 }
 
-// GetThread returns one thread plus its Layer-E session artifacts (ordered by step).
+// GetThread returns one thread plus its Layer-E session artifacts (ordered by step)
+// verified inside a single REPEATABLE READ READ ONLY snapshot.
 func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgstore.HGArtifact, error) {
-	var t Thread
-	var meta []byte
-	err := s.db.QueryRow(ctx, `
-		SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path,
-			turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata
-		FROM sm_threads t WHERE scope=$1 AND thread_id=$2
-		  AND EXISTS (SELECT 1 FROM pm_sources s WHERE s.scope=t.scope AND s.source_id=t.source_id AND NOT s.withdrawn)`, s.scope, threadID).Scan(
-		&t.ThreadID, &t.SourceKind, &t.SourceID, &t.SessionID, &t.Title, &t.Workspace,
-		&t.SourcePath, &t.TurnCount, &t.ArtifactCount, &t.Favorite, &t.StartedAt, &t.UpdatedAt, &t.ImportedAt, &meta)
+	artTbl, err := s.artifactReadTable(ctx)
 	if err != nil {
 		return Thread{}, nil, err
 	}
-	_ = json.Unmarshal(meta, &t.Metadata)
-	t.Title = CleanInlineSkillTitle(t.Title)
+	hasReuse := artTbl == "pm_hg_artifacts_effective"
 
-	artTbl, err := s.artifactReadTable(ctx)
+	tx, err := s.beginReadOnlySnapshot(ctx)
 	if err != nil {
-		return t, nil, err
+		return Thread{}, nil, err
 	}
-	rows, err := s.db.Query(ctx, `
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	t, sessStats, err := s.verifyThreadSessionTx(ctx, tx, threadID, hasReuse)
+	if err != nil {
+		return Thread{}, nil, err
+	}
+
+	rows, err := tx.Query(ctx, `
 		SELECT artifact_id, kind, step_idx, body, entities, COALESCE(projection_id, '')
 		FROM `+artTbl+` WHERE scope=$1 AND session_id=$2
 		ORDER BY step_idx ASC, artifact_id ASC`, s.scope, t.SessionID)
 	if err != nil {
-		return t, nil, err
+		return Thread{}, nil, err
 	}
-	defer rows.Close()
-	var arts []pgstore.HGArtifact
+	arts := make([]pgstore.HGArtifact, 0, sessStats.totalSteps)
 	var fallbackBody string
 	for rows.Next() {
 		var a pgstore.HGArtifact
 		var kind string
 		if err := rows.Scan(&a.ID, &kind, &a.Step, &a.Body, &a.Entities, &a.ProjectionID); err != nil {
-			return t, nil, err
+			rows.Close()
+			return Thread{}, nil, err
 		}
 		a.Kind = pgstore.HGKind(kind)
 		if fallbackBody == "" && a.Kind == pgstore.HGMessage && strings.TrimSpace(a.Body) != "" {
@@ -1629,29 +1660,15 @@ func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgsto
 		}
 		arts = append(arts, a)
 	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return Thread{}, nil, err
+	}
 	if fallbackBody == "" && len(arts) > 0 {
 		fallbackBody = arts[0].Body
 	}
 	t.Title = FormatSessionDisplayTitle(t.Title, t.Workspace, t.SourceKind, AgentNameFromMetadata(t.Metadata), fallbackBody)
-	if err := rows.Err(); err != nil {
-		return Thread{}, nil, err
-	}
-	ids := make([]string, len(arts))
-	for i, a := range arts {
-		ids[i] = a.ProjectionID
-	}
-	allowed, err := s.admittedProjections(ctx, ids)
-	if err != nil {
-		return Thread{}, nil, err
-	}
-	for _, id := range ids {
-		if !allowed[id] {
-			return Thread{}, nil, ErrThreadWithheld
-		}
-	}
-	single := []Thread{t}
-	s.populateThreadSmashCounts(ctx, single)
-	t = single[0]
+	s.populateSingleThreadSmashCountWithKnownSteps(ctx, tx, &t, sessStats.smashStepCount)
 	return t, arts, nil
 }
 

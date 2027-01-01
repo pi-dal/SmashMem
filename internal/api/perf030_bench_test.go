@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -993,6 +994,7 @@ func TestPerf030Realistic30kAndGuard8585Profile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.ThreadActivity: %v", err)
 	}
+	warmProf := fix.store.LastSessionStageProfile()
 
 	t0 = time.Now()
 	_, err = fix.store.ThreadStepsPage(ctx, fix.megaThreadID, store.ThreadStepsPageOptions{
@@ -1014,6 +1016,89 @@ func TestPerf030Realistic30kAndGuard8585Profile(t *testing.T) {
 		t.Fatalf("store.EvaluateWriteGuard: %v", err)
 	}
 
+	// 4. Concurrent 4-way request overlap benchmark (Desktop opening/scrolling + 3.5s /activity poll + step expand simultaneously).
+	overlapPaths := []string{
+		fmt.Sprintf("/api/v1/threads/%s/steps?offset=0&limit=60&preview_bytes=4096&include_thread=1", fix.megaThreadID),
+		fmt.Sprintf("/api/v1/threads/%s/activity?since_token=%s", fix.megaThreadID, revTok),
+		fmt.Sprintf("/api/v1/threads/%s/steps?offset=1200&limit=60&preview_bytes=4096", fix.megaThreadID),
+		fmt.Sprintf("/api/v1/threads/%s/steps/%s", fix.megaThreadID, fix.longToolStepID),
+	}
+	const overlapRounds = 10
+	overlapWallDurs := make([]time.Duration, overlapRounds)
+	overlapIndivDurs := make([]time.Duration, 0, overlapRounds*len(overlapPaths))
+	httpClient := &http.Client{Timeout: 30 * time.Second}
+	for r := 0; r < overlapRounds; r++ {
+		var wg sync.WaitGroup
+		indiv := make([]time.Duration, len(overlapPaths))
+		errs := make([]error, len(overlapPaths))
+		burstStart := time.Now()
+		for pi, p := range overlapPaths {
+			wg.Add(1)
+			go func(idx int, urlPath string) {
+				defer wg.Done()
+				reqStart := time.Now()
+				resp, reqErr := httpClient.Get(fix.ts.URL + urlPath)
+				if reqErr != nil {
+					errs[idx] = reqErr
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != 200 {
+					errs[idx] = fmt.Errorf("status %d on %s", resp.StatusCode, urlPath)
+					return
+				}
+				indiv[idx] = time.Since(reqStart)
+			}(pi, p)
+		}
+		wg.Wait()
+		overlapWallDurs[r] = time.Since(burstStart)
+		for idx, e := range errs {
+			if e != nil {
+				t.Fatalf("overlap round %d req %d: %v", r, idx, e)
+			}
+			overlapIndivDurs = append(overlapIndivDurs, indiv[idx])
+		}
+	}
+	poolStat := fix.pool.Stat()
+
+	explainReport.WriteString(runExplainAnalyze(ctx, t, fix.pool,
+		"Optimized exact per-row MVCC tuple scan on pm_projections (12 backing sources, 30k projs, zero aggregate hash)",
+		`SELECT xmin, cmin, ctid
+		FROM pm_projections
+		WHERE scope = $1 AND source_id = ANY($2)`,
+		scope, fix.megaSources,
+	))
+
+	explainReport.WriteString(runExplainAnalyze(ctx, t, fix.pool,
+		"Optimized live W^up_T citing active head entries query (12 backing sources across 8,585 D heads)",
+		`WITH colliding_real_sources AS MATERIALIZED (
+			SELECT sc.source_id
+			FROM pm_sources sc
+			WHERE sc.scope = $1
+			  AND EXISTS (
+			      SELECT 1 FROM pm_hg_artifacts ax
+			      WHERE ax.scope = sc.scope AND ax.session_id = $3 AND ax.projection_id = sc.source_id
+			  )
+		)
+		SELECT DISTINCT e.doc_id, e.revision, e.eid
+		FROM pm_documents d
+		JOIN pm_entries e ON e.scope = d.scope AND e.doc_id = d.doc_id AND e.revision = d.head_revision AND e.status = 'active'
+		JOIN pm_entry_manifest em ON em.scope = e.scope AND em.doc_id = e.doc_id AND em.revision = e.revision AND em.eid = e.eid
+		JOIN pm_projections p ON p.scope = em.scope AND p.projection_id = em.projection_id
+		WHERE d.scope = $1
+		  AND (
+		      p.source_id = ANY($2)
+		      OR p.projection_id = ANY($2)
+		      OR p.source_id IN (SELECT source_id FROM colliding_real_sources)
+		      OR (
+		          NOT EXISTS (SELECT 1 FROM pm_sources s0 WHERE s0.scope = p.scope AND s0.source_id = p.source_id)
+		          AND EXISTS (SELECT 1 FROM pm_hg_artifacts ax WHERE ax.scope = p.scope AND ax.session_id = $3 AND ax.projection_id = p.source_id)
+		      )
+		  )`,
+		scope, fix.megaSources, fix.megaSessionID,
+	))
+
 	// Format report and optionally save to SMASHMEM_PERF030_OUT if set.
 	var rep strings.Builder
 	fmt.Fprintf(&rep, "=== PERF-030 BENCHMARK REPORT (30,000 steps / 12 chunked inc sources / shared+inline / 8,585 D heads / 600 links) ===\n")
@@ -1025,13 +1110,29 @@ func TestPerf030Realistic30kAndGuard8585Profile(t *testing.T) {
 		fmt.Fprintf(&rep, "%-66s | %9.2f | %9.2f | %9.2f | %9.2f | %9d | %9d | %10d\n",
 			r.Name, r.ColdMs, r.P50Ms, r.P95Ms, r.MaxMs, r.RespBytes, r.AllocsOp, r.BytesOp)
 	}
-	fmt.Fprintf(&rep, "\nDirect Store Warm Timings (no HTTP): ThreadActivity=%.2fms  ThreadStepsPage(60)=%.2fms  EvaluateWriteGuard(8585)=%.2fms\n\n",
+	fmt.Fprintf(&rep, "\nDirect Store Warm Timings (no HTTP): ThreadActivity=%.2fms  ThreadStepsPage(60)=%.2fms  EvaluateWriteGuard(8585)=%.2fms\n",
 		warmStoreActMs, warmStoreStepsMs, warmStoreGuardMs)
+	fmt.Fprintf(&rep, "Warm Session Verify Stage Profile: WarmHit=%v Header=%.2fms ArtStats=%.2fms BackingStamp=%.2fms ColdVerify=%.2fms HeadCite=%.2fms CitedClosure=%.2fms\n",
+		warmProf.WarmHit,
+		float64(warmProf.HeaderUs)/1000.0,
+		float64(warmProf.ArtStatsUs)/1000.0,
+		float64(warmProf.BackingStampUs)/1000.0,
+		float64(warmProf.ColdVerifyUs)/1000.0,
+		float64(warmProf.HeadCiteUs)/1000.0,
+		float64(warmProf.CitedClosureUs)/1000.0,
+	)
+	fmt.Fprintf(&rep, "Concurrent 4-Way Request Overlap (%d bursts x 4 endpoints): BurstWallP50=%.2fms BurstWallP95=%.2fms PerReqP50=%.2fms PerReqP95=%.2fms PoolTotalConns=%d PoolAcquireCount=%d\n\n",
+		overlapRounds,
+		percentileMs(overlapWallDurs, 50), percentileMs(overlapWallDurs, 95),
+		percentileMs(overlapIndivDurs, 50), percentileMs(overlapIndivDurs, 95),
+		poolStat.TotalConns(), poolStat.AcquireCount(),
+	)
 	rep.WriteString(explainReport.String())
 
 	// Also test index ASC/ASC vs DESC/ASC comparison inside an isolated rolled-back tx so we measure exact index difference without mutating schema!
 	idxTx, err := fix.pool.Begin(ctx)
 	if err == nil {
+		defer func() { _ = idxTx.Rollback(context.Background()) }()
 		_, _ = idxTx.Exec(ctx, `CREATE INDEX perf030_tmp_asc_idx ON pm_hg_artifacts (scope, session_id, step_idx ASC, artifact_id ASC)`)
 		var ascPlan strings.Builder
 		ascPlan.WriteString("=== EXPLAIN (ANALYZE, BUFFERS): Hypothetical (step_idx ASC, artifact_id ASC) index (page 1 & deep page 15000, rolled back) ===\n")

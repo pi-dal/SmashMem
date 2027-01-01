@@ -26,9 +26,11 @@ type verifiedProjKey struct {
 	scope        string
 	projectionID string
 	projXmin     string
+	projCmin     string
 	projCtid     string
 	sourceID     string
 	sourceXmin   string
+	sourceCmin   string
 	sourceCtid   string
 	storageMode  string
 	chunkStamp   string
@@ -105,38 +107,36 @@ func hasSourceChunkSchemaWithRunner(ctx context.Context, q queryRunner) (bool, e
 	return ok, rows.Err()
 }
 
-// projectionReasonsBatch evaluates pm_projection_reason(s.scope, pid) for every
-// unique projection ID in projIDs without repeatedly detoasting pm_sources.body
-// or pm_source_chunks.data. Root projections whose MVCC tuple stamps were already
-// verified against SHA-256 reuse the cryptographic proof after checking live
-// s.withdrawn; uncached root projections load each unique source/chunk once and
-// verify SHA-256 in Go; nested parent_projection_id chains delegate to live
-// pm_projection_reason.
-func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projIDs []string) (map[string]string, error) {
+type fetchedProjMeta struct {
+	pid         string
+	srcID       string
+	start       int
+	end         int
+	digest      []byte
+	pXmin       string
+	pCmin       string
+	pCtid       string
+	hasSrc      bool
+	withdrawn   bool
+	sXmin       string
+	sCmin       string
+	sCtid       string
+	storageMode string
+	bodyBytes   int
+	bodyIsNull  bool
+	bodySHA     []byte
+}
+
+// verifyFetchedRootProjections verifies pre-fetched depth-0 projection + source metadata
+// rows inside snapshot q, deduplicating per-source full-chunk MVCC stamps on cache hits
+// while preserving exact overlapping-chunk fallback and SHA-256 verification on cache misses.
+func (s *Store) verifyFetchedRootProjections(ctx context.Context, q queryRunner, metaRows []fetchedProjMeta) (map[string]string, error) {
 	if q == nil {
 		q = s.db
 	}
-	reasons := make(map[string]string, len(projIDs))
-	unique := make([]string, 0, len(projIDs))
-	seen := make(map[string]struct{}, len(projIDs))
-	for _, id := range projIDs {
-		if id == "" {
-			continue
-		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		unique = append(unique, id)
-		reasons[id] = "missing"
-	}
-	if len(unique) == 0 {
+	reasons := make(map[string]string, len(metaRows))
+	if len(metaRows) == 0 {
 		return reasons, nil
-	}
-
-	hasChunkSchema, err := hasSourceChunkSchemaWithRunner(ctx, q)
-	if err != nil {
-		return nil, err
 	}
 
 	type uncachedProj struct {
@@ -147,17 +147,6 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 		digest   []byte
 		key      verifiedProjKey
 	}
-	type chunkRefMeta struct {
-		idx       int
-		sha       []byte
-		byteStart int
-		byteEnd   int
-		rXmin     string
-		rCtid     string
-		cByteLen  int
-		cXmin     string
-		cCtid     string
-	}
 	type chunkedProj struct {
 		id       string
 		sourceID string
@@ -167,132 +156,85 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 		baseKey  verifiedProjKey
 		refs     []chunkRefMeta
 		key      verifiedProjKey
+		fullKey  verifiedProjKey
+		hasFull  bool
 	}
 
-	var nestedIDs []string
 	var uncachedInline []uncachedProj
 	needInlineSources := map[string]struct{}{}
 	var chunkedList []chunkedProj
-	needChunkedSources := map[string]struct{}{}
+	needChunkedSources := map[string]int{}
 
-	var rows pgx.Rows
-	if hasChunkSchema {
-		rows, err = q.Query(ctx, `
-			SELECT p.projection_id, p.source_id, COALESCE(p.parent_projection_id, ''),
-				p.byte_start, p.byte_end, p.digest, p.xmin::text, p.ctid::text,
-				(s.source_id IS NOT NULL) AS has_src,
-				COALESCE(s.withdrawn, true) AS withdrawn,
-				COALESCE(s.xmin::text, '') AS s_xmin,
-				COALESCE(s.ctid::text, '') AS s_ctid,
-				COALESCE(s.storage_mode, 'inline') AS storage_mode,
-				COALESCE(s.body_bytes, -1) AS body_bytes,
-				(s.body IS NULL) AS body_is_null,
-				COALESCE(s.body_sha256, ''::bytea) AS body_sha256
-			FROM pm_projections p
-			LEFT JOIN pm_sources s ON s.scope=p.scope AND s.source_id=p.source_id
-			WHERE p.scope=$1 AND p.projection_id = ANY($2)`, s.scope, unique)
-	} else {
-		rows, err = q.Query(ctx, `
-			SELECT p.projection_id, p.source_id, COALESCE(p.parent_projection_id, ''),
-				p.byte_start, p.byte_end, p.digest, p.xmin::text, p.ctid::text,
-				(s.source_id IS NOT NULL) AS has_src,
-				COALESCE(s.withdrawn, true) AS withdrawn,
-				COALESCE(s.xmin::text, '') AS s_xmin,
-				COALESCE(s.ctid::text, '') AS s_ctid,
-				'inline'::text AS storage_mode,
-				-1::int AS body_bytes,
-				(s.body IS NULL) AS body_is_null,
-				''::bytea AS body_sha256
-			FROM pm_projections p
-			LEFT JOIN pm_sources s ON s.scope=p.scope AND s.source_id=p.source_id
-			WHERE p.scope=$1 AND p.projection_id = ANY($2)`, s.scope, unique)
-	}
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var pid, srcID, parentID, pXmin, pCtid, sXmin, sCtid, storageMode string
-		var start, end, bodyBytes int
-		var digest, bodySHA []byte
-		var hasSrc, withdrawn, bodyIsNull bool
-		if err := rows.Scan(&pid, &srcID, &parentID, &start, &end, &digest, &pXmin, &pCtid, &hasSrc, &withdrawn, &sXmin, &sCtid, &storageMode, &bodyBytes, &bodyIsNull, &bodySHA); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if parentID != "" {
-			nestedIDs = append(nestedIDs, pid)
+	for _, mr := range metaRows {
+		if !mr.hasSrc {
+			reasons[mr.pid] = "missing"
 			continue
 		}
-		if !hasSrc {
-			reasons[pid] = "missing"
+		if mr.withdrawn {
+			reasons[mr.pid] = "withdrawn"
 			continue
 		}
-		if withdrawn {
-			reasons[pid] = "withdrawn"
-			continue
-		}
-		switch storageMode {
+		switch mr.storageMode {
 		case pgstore.SourceStorageInline:
-			if bodyIsNull {
-				reasons[pid] = "drift"
+			if mr.bodyIsNull {
+				reasons[mr.pid] = "drift"
 				continue
 			}
 			key := verifiedProjKey{
 				scope:        s.scope,
-				projectionID: pid,
-				projXmin:     pXmin,
-				projCtid:     pCtid,
-				sourceID:     srcID,
-				sourceXmin:   sXmin,
-				sourceCtid:   sCtid,
+				projectionID: mr.pid,
+				projXmin:     mr.pXmin,
+				projCmin:     mr.pCmin,
+				projCtid:     mr.pCtid,
+				sourceID:     mr.srcID,
+				sourceXmin:   mr.sXmin,
+				sourceCmin:   mr.sCmin,
+				sourceCtid:   mr.sCtid,
 				storageMode:  pgstore.SourceStorageInline,
 			}
 			if cached, ok := s.projCache.get(key); ok {
-				reasons[pid] = cached
+				reasons[mr.pid] = cached
 				continue
 			}
 			uncachedInline = append(uncachedInline, uncachedProj{
-				id:       pid,
-				sourceID: srcID,
-				start:    start,
-				end:      end,
-				digest:   digest,
+				id:       mr.pid,
+				sourceID: mr.srcID,
+				start:    mr.start,
+				end:      mr.end,
+				digest:   mr.digest,
 				key:      key,
 			})
-			needInlineSources[srcID] = struct{}{}
+			needInlineSources[mr.srcID] = struct{}{}
 		case pgstore.SourceStorageChunked:
-			if !bodyIsNull || bodyBytes < 0 || len(bodySHA) != 32 || start < 0 || end <= start || end > bodyBytes {
-				reasons[pid] = "drift"
+			if !mr.bodyIsNull || mr.bodyBytes < 0 || len(mr.bodySHA) != 32 || mr.start < 0 || mr.end <= mr.start || mr.end > mr.bodyBytes {
+				reasons[mr.pid] = "drift"
 				continue
 			}
 			chunkedList = append(chunkedList, chunkedProj{
-				id:       pid,
-				sourceID: srcID,
-				start:    start,
-				end:      end,
-				digest:   digest,
+				id:       mr.pid,
+				sourceID: mr.srcID,
+				start:    mr.start,
+				end:      mr.end,
+				digest:   mr.digest,
 				baseKey: verifiedProjKey{
 					scope:        s.scope,
-					projectionID: pid,
-					projXmin:     pXmin,
-					projCtid:     pCtid,
-					sourceID:     srcID,
-					sourceXmin:   sXmin,
-					sourceCtid:   sCtid,
+					projectionID: mr.pid,
+					projXmin:     mr.pXmin,
+					projCmin:     mr.pCmin,
+					projCtid:     mr.pCtid,
+					sourceID:     mr.srcID,
+					sourceXmin:   mr.sXmin,
+					sourceCmin:   mr.sCmin,
+					sourceCtid:   mr.sCtid,
 					storageMode:  pgstore.SourceStorageChunked,
 				},
 			})
-			needChunkedSources[srcID] = struct{}{}
+			needChunkedSources[mr.srcID] = mr.bodyBytes
 		default:
-			reasons[pid] = "drift"
+			reasons[mr.pid] = "drift"
 		}
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
 
-	// Verify uncached inline root projections by fetching each unique source body once.
 	if len(uncachedInline) > 0 {
 		bySource := make(map[string][]uncachedProj, len(needInlineSources))
 		srcList := make([]string, 0, len(needInlineSources))
@@ -343,115 +285,246 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 		}
 	}
 
-	// Verify chunked root projections using live MVCC stamps over overlapping refs + chunks
-	// without detoasting c.data on cache hits; fetch each unique chunk once on cache misses.
 	if len(chunkedList) > 0 {
-		srcList := make([]string, 0, len(needChunkedSources))
-		for sid := range needChunkedSources {
-			srcList = append(srcList, sid)
-		}
-		refsBySource := make(map[string][]chunkRefMeta, len(srcList))
-		rrows, err := q.Query(ctx, `
-			SELECT r.source_id, r.chunk_idx, r.chunk_sha256, r.byte_start, r.byte_end,
-				r.xmin::text, r.ctid::text,
-				COALESCE(c.byte_length, -1),
-				COALESCE(c.xmin::text, ''), COALESCE(c.ctid::text, '')
-			FROM pm_source_chunk_refs r
-			LEFT JOIN pm_source_chunks c ON c.scope = r.scope AND c.chunk_sha256 = r.chunk_sha256
-			WHERE r.scope = $1 AND r.source_id = ANY($2)
-			ORDER BY r.source_id ASC, r.chunk_idx ASC`, s.scope, srcList)
-		if err != nil {
-			return nil, err
-		}
-		for rrows.Next() {
-			var sid string
-			var rm chunkRefMeta
-			if err := rrows.Scan(&sid, &rm.idx, &rm.sha, &rm.byteStart, &rm.byteEnd, &rm.rXmin, &rm.rCtid, &rm.cByteLen, &rm.cXmin, &rm.cCtid); err != nil {
-				rrows.Close()
-				return nil, err
-			}
-			refsBySource[sid] = append(refsBySource[sid], rm)
-		}
-		rrows.Close()
-		if err := rrows.Err(); err != nil {
-			return nil, err
-		}
-
-		refsMonotonic := make(map[string]bool, len(refsBySource))
-		for sid, list := range refsBySource {
-			mono := true
-			for j := 1; j < len(list); j++ {
-				if list[j].byteStart < list[j-1].byteStart || list[j].byteEnd < list[j-1].byteEnd {
-					mono = false
-					break
-				}
-			}
-			refsMonotonic[sid] = mono
-		}
-
 		var uncachedChunked []chunkedProj
 		neededHashesMap := map[string][]byte{}
-		for i := range chunkedList {
-			cp := chunkedList[i]
-			allRefs := refsBySource[cp.sourceID]
-			mono := refsMonotonic[cp.sourceID]
-			startIdx := 0
-			if mono && len(allRefs) > 0 {
-				startIdx = sort.Search(len(allRefs), func(k int) bool {
-					return allRefs[k].byteEnd > cp.start
-				})
+
+		if len(chunkedList) <= 64 {
+			// Small batch fast path (e.g. CitedClosure / page checks): fetch ONLY overlapping
+			// chunk refs via pm_source_chunk_refs_range instead of pulling thousands of refs
+			// across multi-MB chunked sources.
+			ords := make([]int, len(chunkedList))
+			sids := make([]string, len(chunkedList))
+			starts := make([]int, len(chunkedList))
+			ends := make([]int, len(chunkedList))
+			for i, cp := range chunkedList {
+				ords[i] = i
+				sids[i] = cp.sourceID
+				starts[i] = cp.start
+				ends[i] = cp.end
 			}
-			var overlap []chunkRefMeta
-			cursor := cp.start
-			prevIdx := -1
-			metaOK := true
-			stampHash := sha256.New()
-			for j := startIdx; j < len(allRefs); j++ {
-				rm := allRefs[j]
-				if rm.byteEnd <= cp.start {
-					continue
+			refsByOrd := make([][]chunkRefMeta, len(chunkedList))
+			rrows, err := q.Query(ctx, `
+				SELECT req.ord, r.chunk_idx, r.chunk_sha256, r.byte_start, r.byte_end,
+					r.xmin::text, r.cmin::text, r.ctid::text,
+					COALESCE(c.byte_length, -1),
+					COALESCE(c.xmin::text, ''), COALESCE(c.cmin::text, ''), COALESCE(c.ctid::text, '')
+				FROM unnest($2::int[], $3::text[], $4::int[], $5::int[]) AS req(ord, sid, p_start, p_end)
+				JOIN pm_source_chunk_refs r
+				  ON r.scope = $1 AND r.source_id = req.sid AND r.byte_end > req.p_start AND r.byte_start < req.p_end
+				LEFT JOIN pm_source_chunks c
+				  ON c.scope = r.scope AND c.chunk_sha256 = r.chunk_sha256
+				ORDER BY req.ord ASC, r.chunk_idx ASC`, s.scope, ords, sids, starts, ends)
+			if err != nil {
+				return nil, err
+			}
+			for rrows.Next() {
+				var ord int
+				var rm chunkRefMeta
+				if err := rrows.Scan(&ord, &rm.idx, &rm.sha, &rm.byteStart, &rm.byteEnd, &rm.rXmin, &rm.rCmin, &rm.rCtid, &rm.cByteLen, &rm.cXmin, &rm.cCmin, &rm.cCtid); err != nil {
+					rrows.Close()
+					return nil, err
 				}
-				if rm.byteStart >= cp.end {
-					if mono {
+				if ord >= 0 && ord < len(refsByOrd) {
+					refsByOrd[ord] = append(refsByOrd[ord], rm)
+				}
+			}
+			rrows.Close()
+			if err := rrows.Err(); err != nil {
+				return nil, err
+			}
+
+			for i := range chunkedList {
+				cp := chunkedList[i]
+				overlap := refsByOrd[i]
+				cursor := cp.start
+				prevIdx := -1
+				metaOK := true
+				stampHash := sha256.New()
+				for _, rm := range overlap {
+					if prevIdx >= 0 && rm.idx != prevIdx+1 {
+						metaOK = false
 						break
 					}
+					if rm.byteStart > cursor || rm.byteEnd <= cursor {
+						metaOK = false
+						break
+					}
+					if rm.cXmin == "" || rm.cByteLen != (rm.byteEnd-rm.byteStart) {
+						metaOK = false
+						break
+					}
+					writeChunkRefStamp(stampHash, rm)
+					cursor = min(cp.end, rm.byteEnd)
+					prevIdx = rm.idx
+				}
+				if !metaOK || cursor != cp.end || len(overlap) == 0 {
+					reasons[cp.id] = "drift"
 					continue
 				}
-				if prevIdx >= 0 && rm.idx != prevIdx+1 {
-					metaOK = false
-					break
+				var sum [32]byte
+				stampHash.Sum(sum[:0])
+				key := cp.baseKey
+				key.chunkStamp = hex.EncodeToString(sum[:])
+				if cached, ok := s.projCache.get(key); ok {
+					reasons[cp.id] = cached
+					continue
 				}
-				if rm.byteStart > cursor || rm.byteEnd <= cursor {
-					metaOK = false
-					break
+				cp.refs = overlap
+				cp.key = key
+				uncachedChunked = append(uncachedChunked, cp)
+				for _, rm := range overlap {
+					k := string(rm.sha)
+					if _, exists := neededHashesMap[k]; !exists {
+						neededHashesMap[k] = rm.sha
+					}
 				}
-				if rm.cXmin == "" || rm.cByteLen != (rm.byteEnd-rm.byteStart) {
-					metaOK = false
-					break
+			}
+		} else {
+			srcList := make([]string, 0, len(needChunkedSources))
+			for sid := range needChunkedSources {
+				srcList = append(srcList, sid)
+			}
+			refsBySource := make(map[string][]chunkRefMeta, len(srcList))
+			rrows, err := q.Query(ctx, `
+				SELECT r.source_id, r.chunk_idx, r.chunk_sha256, r.byte_start, r.byte_end,
+					r.xmin::text, r.cmin::text, r.ctid::text,
+					COALESCE(c.byte_length, -1),
+					COALESCE(c.xmin::text, ''), COALESCE(c.cmin::text, ''), COALESCE(c.ctid::text, '')
+				FROM pm_source_chunk_refs r
+				LEFT JOIN pm_source_chunks c ON c.scope = r.scope AND c.chunk_sha256 = r.chunk_sha256
+				WHERE r.scope = $1 AND r.source_id = ANY($2)
+				ORDER BY r.source_id ASC, r.chunk_idx ASC`, s.scope, srcList)
+			if err != nil {
+				return nil, err
+			}
+			for rrows.Next() {
+				var sid string
+				var rm chunkRefMeta
+				if err := rrows.Scan(&sid, &rm.idx, &rm.sha, &rm.byteStart, &rm.byteEnd, &rm.rXmin, &rm.rCmin, &rm.rCtid, &rm.cByteLen, &rm.cXmin, &rm.cCmin, &rm.cCtid); err != nil {
+					rrows.Close()
+					return nil, err
 				}
-				_, _ = fmt.Fprintf(stampHash, "%d:%d:%d:%x:%s:%s:%s:%s|",
-					rm.idx, rm.byteStart, rm.byteEnd, rm.sha, rm.rXmin, rm.rCtid, rm.cXmin, rm.cCtid)
-				overlap = append(overlap, rm)
-				cursor = min(cp.end, rm.byteEnd)
-				prevIdx = rm.idx
+				refsBySource[sid] = append(refsBySource[sid], rm)
 			}
-			if !metaOK || cursor != cp.end || len(overlap) == 0 {
-				reasons[cp.id] = "drift"
-				continue
+			rrows.Close()
+			if err := rrows.Err(); err != nil {
+				return nil, err
 			}
-			key := cp.baseKey
-			key.chunkStamp = hex.EncodeToString(stampHash.Sum(nil))
-			if cached, ok := s.projCache.get(key); ok {
-				reasons[cp.id] = cached
-				continue
+
+			refsMonotonic := make(map[string]bool, len(refsBySource))
+			fullSourceStamp := make(map[string]string, len(refsBySource))
+			for sid, list := range refsBySource {
+				mono := true
+				wantBytes := needChunkedSources[sid]
+				fullOK := wantBytes > 0 && len(list) > 0
+				fullCursor := 0
+				fullHasher := sha256.New()
+				for j, rm := range list {
+					if j > 0 && (rm.byteStart < list[j-1].byteStart || rm.byteEnd < list[j-1].byteEnd) {
+						mono = false
+					}
+					if fullOK {
+						if rm.idx != j || rm.byteStart != fullCursor || rm.byteEnd <= fullCursor || rm.cXmin == "" || rm.cByteLen != (rm.byteEnd-rm.byteStart) {
+							fullOK = false
+						} else {
+							writeChunkRefStamp(fullHasher, rm)
+							fullCursor = rm.byteEnd
+						}
+					}
+				}
+				refsMonotonic[sid] = mono
+				if fullOK && fullCursor == wantBytes {
+					var sum [32]byte
+					fullHasher.Sum(sum[:0])
+					fullSourceStamp[sid] = "full:" + hex.EncodeToString(sum[:])
+				}
 			}
-			cp.refs = overlap
-			cp.key = key
-			uncachedChunked = append(uncachedChunked, cp)
-			for _, rm := range overlap {
-				k := string(rm.sha)
-				if _, exists := neededHashesMap[k]; !exists {
-					neededHashesMap[k] = rm.sha
+
+			for i := range chunkedList {
+				cp := chunkedList[i]
+				if fStamp := fullSourceStamp[cp.sourceID]; fStamp != "" {
+					fKey := cp.baseKey
+					fKey.chunkStamp = fStamp
+					if cached, ok := s.projCache.get(fKey); ok {
+						reasons[cp.id] = cached
+						continue
+					}
+					cp.fullKey = fKey
+					cp.hasFull = true
+				}
+
+				allRefs := refsBySource[cp.sourceID]
+				mono := refsMonotonic[cp.sourceID]
+				startIdx := 0
+				if mono && len(allRefs) > 0 {
+					startIdx = sort.Search(len(allRefs), func(k int) bool {
+						return allRefs[k].byteEnd > cp.start
+					})
+				}
+				var overlap []chunkRefMeta
+				cursor := cp.start
+				prevIdx := -1
+				metaOK := true
+				var stampHash = sha256.New()
+				if cp.hasFull {
+					stampHash = nil
+				}
+				for j := startIdx; j < len(allRefs); j++ {
+					rm := allRefs[j]
+					if rm.byteEnd <= cp.start {
+						continue
+					}
+					if rm.byteStart >= cp.end {
+						if mono {
+							break
+						}
+						continue
+					}
+					if prevIdx >= 0 && rm.idx != prevIdx+1 {
+						metaOK = false
+						break
+					}
+					if rm.byteStart > cursor || rm.byteEnd <= cursor {
+						metaOK = false
+						break
+					}
+					if rm.cXmin == "" || rm.cByteLen != (rm.byteEnd-rm.byteStart) {
+						metaOK = false
+						break
+					}
+					if stampHash != nil {
+						writeChunkRefStamp(stampHash, rm)
+					}
+					overlap = append(overlap, rm)
+					cursor = min(cp.end, rm.byteEnd)
+					prevIdx = rm.idx
+				}
+				if !metaOK || cursor != cp.end || len(overlap) == 0 {
+					reasons[cp.id] = "drift"
+					continue
+				}
+				if cp.hasFull {
+					cp.key = cp.fullKey
+					cp.hasFull = false
+				} else {
+					var sum [32]byte
+					stampHash.Sum(sum[:0])
+					key := cp.baseKey
+					key.chunkStamp = hex.EncodeToString(sum[:])
+					if cached, ok := s.projCache.get(key); ok {
+						reasons[cp.id] = cached
+						continue
+					}
+					cp.key = key
+				}
+				cp.refs = overlap
+				uncachedChunked = append(uncachedChunked, cp)
+				for _, rm := range overlap {
+					k := string(rm.sha)
+					if _, exists := neededHashesMap[k]; !exists {
+						neededHashesMap[k] = rm.sha
+					}
 				}
 			}
 		}
@@ -489,30 +562,155 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 				}
 			}
 
+			multiHasher := sha256.New()
 			for _, cp := range uncachedChunked {
-				win := make([]byte, 0, cp.end-cp.start)
-				ok := true
-				for _, rm := range cp.refs {
+				reason := "drift"
+				if len(cp.refs) == 1 {
+					rm := cp.refs[0]
 					data, exists := verifiedChunks[string(rm.sha)]
-					if !exists || len(data) != (rm.byteEnd-rm.byteStart) {
-						ok = false
-						break
-					}
 					sStart := max(cp.start, rm.byteStart)
 					sEnd := min(cp.end, rm.byteEnd)
-					win = append(win, data[sStart-rm.byteStart:sEnd-rm.byteStart]...)
-				}
-				reason := "drift"
-				if ok && len(win) == cp.end-cp.start {
-					sum := sha256.Sum256(win)
-					if bytes.Equal(sum[:], cp.digest) {
-						reason = ""
+					if exists && len(data) == (rm.byteEnd-rm.byteStart) && (sEnd-sStart) == (cp.end-cp.start) {
+						sum := sha256.Sum256(data[sStart-rm.byteStart : sEnd-rm.byteStart])
+						if bytes.Equal(sum[:], cp.digest) {
+							reason = ""
+						}
+					}
+				} else {
+					multiHasher.Reset()
+					written := 0
+					ok := true
+					for _, rm := range cp.refs {
+						data, exists := verifiedChunks[string(rm.sha)]
+						if !exists || len(data) != (rm.byteEnd-rm.byteStart) {
+							ok = false
+							break
+						}
+						sStart := max(cp.start, rm.byteStart)
+						sEnd := min(cp.end, rm.byteEnd)
+						slice := data[sStart-rm.byteStart : sEnd-rm.byteStart]
+						_, _ = multiHasher.Write(slice)
+						written += len(slice)
+					}
+					if ok && written == (cp.end-cp.start) {
+						var sum [32]byte
+						multiHasher.Sum(sum[:0])
+						if bytes.Equal(sum[:], cp.digest) {
+							reason = ""
+						}
 					}
 				}
 				reasons[cp.id] = reason
 				s.projCache.set(cp.key, reason)
+				if cp.hasFull {
+					s.projCache.set(cp.fullKey, reason)
+				}
 			}
 		}
+	}
+
+	return reasons, nil
+}
+
+// projectionReasonsBatch evaluates pm_projection_reason(s.scope, pid) for every
+// unique projection ID in projIDs without repeatedly detoasting pm_sources.body
+// or pm_source_chunks.data. Root projections whose MVCC tuple stamps were already
+// verified against SHA-256 reuse the cryptographic proof after checking live
+// s.withdrawn; uncached root projections load each unique source/chunk once and
+// verify SHA-256 in Go; nested parent_projection_id chains delegate to live
+// pm_projection_reason.
+func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projIDs []string) (map[string]string, error) {
+	if q == nil {
+		q = s.db
+	}
+	reasons := make(map[string]string, len(projIDs))
+	unique := make([]string, 0, len(projIDs))
+	seen := make(map[string]struct{}, len(projIDs))
+	for _, id := range projIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+		reasons[id] = "missing"
+	}
+	if len(unique) == 0 {
+		return reasons, nil
+	}
+
+	hasChunkSchema, err := s.hasSourceChunkSchemaCached(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+
+	var nestedIDs []string
+	metaRows := make([]fetchedProjMeta, 0, len(unique))
+
+	var rows pgx.Rows
+	if hasChunkSchema {
+		rows, err = q.Query(ctx, `
+			SELECT p.projection_id, p.source_id, COALESCE(p.parent_projection_id, ''),
+				p.byte_start, p.byte_end, p.digest, p.xmin::text, p.cmin::text, p.ctid::text,
+				(s.source_id IS NOT NULL) AS has_src,
+				COALESCE(s.withdrawn, true) AS withdrawn,
+				COALESCE(s.xmin::text, '') AS s_xmin,
+				COALESCE(s.cmin::text, '') AS s_cmin,
+				COALESCE(s.ctid::text, '') AS s_ctid,
+				COALESCE(s.storage_mode, 'inline') AS storage_mode,
+				COALESCE(s.body_bytes, -1) AS body_bytes,
+				(s.body IS NULL) AS body_is_null,
+				COALESCE(s.body_sha256, ''::bytea) AS body_sha256
+			FROM pm_projections p
+			LEFT JOIN pm_sources s ON s.scope=p.scope AND s.source_id=p.source_id
+			WHERE p.scope=$1 AND p.projection_id = ANY($2)`, s.scope, unique)
+	} else {
+		rows, err = q.Query(ctx, `
+			SELECT p.projection_id, p.source_id, COALESCE(p.parent_projection_id, ''),
+				p.byte_start, p.byte_end, p.digest, p.xmin::text, p.cmin::text, p.ctid::text,
+				(s.source_id IS NOT NULL) AS has_src,
+				COALESCE(s.withdrawn, true) AS withdrawn,
+				COALESCE(s.xmin::text, '') AS s_xmin,
+				COALESCE(s.cmin::text, '') AS s_cmin,
+				COALESCE(s.ctid::text, '') AS s_ctid,
+				'inline'::text AS storage_mode,
+				-1::int AS body_bytes,
+				(s.body IS NULL) AS body_is_null,
+				''::bytea AS body_sha256
+			FROM pm_projections p
+			LEFT JOIN pm_sources s ON s.scope=p.scope AND s.source_id=p.source_id
+			WHERE p.scope=$1 AND p.projection_id = ANY($2)`, s.scope, unique)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var mr fetchedProjMeta
+		var parentID string
+		if err := rows.Scan(&mr.pid, &mr.srcID, &parentID, &mr.start, &mr.end, &mr.digest, &mr.pXmin, &mr.pCmin, &mr.pCtid,
+			&mr.hasSrc, &mr.withdrawn, &mr.sXmin, &mr.sCmin, &mr.sCtid, &mr.storageMode, &mr.bodyBytes, &mr.bodyIsNull, &mr.bodySHA); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if parentID != "" {
+			nestedIDs = append(nestedIDs, mr.pid)
+			continue
+		}
+		metaRows = append(metaRows, mr)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	rootReasons, err := s.verifyFetchedRootProjections(ctx, q, metaRows)
+	if err != nil {
+		return nil, err
+	}
+	for pid, r := range rootReasons {
+		reasons[pid] = r
 	}
 
 	// Delegate nested projection chains to live SQL pm_projection_reason so
@@ -1309,215 +1507,13 @@ func (s *Store) admittedProjectionsFast(ctx context.Context, unique []string) (m
 	}
 
 	// 4. Evaluate closure health for every unique cited entry inside the same snapshot
-	// using the exact same stage() + budgets + entryReasonsBatch rules as GateEntryAware.
-	type docEID struct {
-		doc string
-		eid string
-	}
-	type entryInfo struct {
-		status  string
-		bodyLen int
-	}
-	type edge struct {
-		kind string
-		src  pgstore.Anchor
-		dst  pgstore.Anchor
-	}
-
-	headRev := make(map[string]int, 1024)
-	drows, err := tx.Query(ctx, `SELECT doc_id, head_revision FROM pm_documents WHERE scope=$1`, s.scope)
+	// using targeted frontier BFS (when <=64 seeds) or batch scope preload.
+	entryHealthy, err := s.verifyCitedClosuresTx(ctx, tx, citedSet)
 	if err != nil {
 		return nil, err
-	}
-	for drows.Next() {
-		var doc string
-		var rev int
-		if err := drows.Scan(&doc, &rev); err != nil {
-			drows.Close()
-			return nil, err
-		}
-		headRev[doc] = rev
-	}
-	drows.Close()
-	if err := drows.Err(); err != nil {
-		return nil, err
-	}
-
-	entries := make(map[pgstore.Anchor]entryInfo, len(headRev)*2)
-	headStatus := make(map[docEID]string, len(headRev))
-	erows, err := tx.Query(ctx, `SELECT doc_id, revision, eid, status, octet_length(body) FROM pm_entries WHERE scope=$1`, s.scope)
-	if err != nil {
-		return nil, err
-	}
-	for erows.Next() {
-		var a pgstore.Anchor
-		var info entryInfo
-		if err := erows.Scan(&a.Doc, &a.Revision, &a.EID, &info.status, &info.bodyLen); err != nil {
-			erows.Close()
-			return nil, err
-		}
-		entries[a] = info
-		if hr, exists := headRev[a.Doc]; exists && hr == a.Revision {
-			headStatus[docEID{a.Doc, a.EID}] = info.status
-		}
-	}
-	erows.Close()
-	if err := erows.Err(); err != nil {
-		return nil, err
-	}
-
-	localEdges := make(map[pgstore.Anchor][]edge, 1024)
-	incomingHeadEdges := make(map[docEID][]edge, 1024)
-	lrows, err := tx.Query(ctx, `
-		SELECT doc_id, revision, src_eid, kind, dst_doc, dst_revision, dst_eid
-		FROM pm_links
-		WHERE scope=$1 AND kind IN ('requires', 'corrects', 'supplements', 'supersedes')`, s.scope)
-	if err != nil {
-		return nil, err
-	}
-	for lrows.Next() {
-		var doc, srcEID, kind, dstDoc, dstEID string
-		var rev, dstRev int
-		if err := lrows.Scan(&doc, &rev, &srcEID, &kind, &dstDoc, &dstRev, &dstEID); err != nil {
-			lrows.Close()
-			return nil, err
-		}
-		src := pgstore.Anchor{Doc: doc, Revision: rev, EID: srcEID}
-		dst := pgstore.Anchor{Doc: dstDoc, Revision: dstRev, EID: dstEID}
-		e := edge{kind: kind, src: src, dst: dst}
-		localEdges[src] = append(localEdges[src], e)
-		if kind != "requires" && dst.Doc == doc && dst.Revision == rev {
-			localEdges[dst] = append(localEdges[dst], e)
-		}
-		if kind != "requires" && headRev[doc] == rev {
-			incomingHeadEdges[docEID{dstDoc, dstEID}] = append(incomingHeadEdges[docEID{dstDoc, dstEID}], e)
-		}
-	}
-	lrows.Close()
-	if err := lrows.Err(); err != nil {
-		return nil, err
-	}
-
-	// Stage each cited entry first to collect ONLY the anchors actually touched
-	// by cited entries' closures, then prove them in one batch.
-	b := pgstore.DefaultGateLimits().Closure
-	stagedNodes := make(map[pgstore.Anchor][]pgstore.Anchor, len(citedSet))
-	stagedOK := make(map[pgstore.Anchor]bool, len(citedSet))
-	needBoundary := map[pgstore.Anchor]bool{}
-	proofNeedSet := map[pgstore.Anchor]struct{}{}
-
-	for seed := range citedSet {
-		queued := make(map[pgstore.Anchor]bool, 8)
-		queue := make([]pgstore.Anchor, 0, 8)
-		edgeSet := make(map[edge]struct{}, 8)
-		docBytes := 0
-		healthy := true
-		enqueue := func(a pgstore.Anchor) bool {
-			if queued[a] {
-				return true
-			}
-			if len(queued) >= b.Nodes {
-				return false
-			}
-			queued[a] = true
-			queue = append(queue, a)
-			return true
-		}
-		if !enqueue(seed) {
-			stagedOK[seed] = false
-			continue
-		}
-		for qi := 0; qi < len(queue) && healthy; qi++ {
-			u := queue[qi]
-			info, exists := entries[u]
-			if !exists {
-				healthy = false
-				break
-			}
-			if st, hasHead := headStatus[docEID{u.Doc, u.EID}]; !hasHead || st != "active" {
-				healthy = false
-				break
-			}
-			docBytes += info.bodyLen
-			if docBytes > b.DocumentBytes {
-				healthy = false
-				break
-			}
-			for _, e := range localEdges[u] {
-				if _, dup := edgeSet[e]; !dup {
-					if len(edgeSet) >= b.Edges {
-						healthy = false
-						break
-					}
-					edgeSet[e] = struct{}{}
-				}
-				if !enqueue(e.src) || !enqueue(e.dst) {
-					healthy = false
-					break
-				}
-			}
-			if !healthy {
-				break
-			}
-			for _, e := range incomingHeadEdges[docEID{u.Doc, u.EID}] {
-				if _, dup := edgeSet[e]; !dup {
-					if len(edgeSet) >= b.Edges {
-						healthy = false
-						break
-					}
-					edgeSet[e] = struct{}{}
-				}
-				if !enqueue(e.src) || !enqueue(e.dst) {
-					healthy = false
-					break
-				}
-			}
-		}
-		stagedOK[seed] = healthy
-		if healthy {
-			stagedNodes[seed] = queue
-			for _, a := range queue {
-				proofNeedSet[a] = struct{}{}
-			}
-			if docBytes+len(queue)*160+len(edgeSet)*160 > b.EncodedBytes/2 {
-				needBoundary[seed] = true
-			}
-		}
-	}
-
-	proofList := make([]pgstore.Anchor, 0, len(proofNeedSet))
-	for a := range proofNeedSet {
-		proofList = append(proofList, a)
-	}
-	entryReasons, err := s.entryReasonsBatch(ctx, tx, proofList)
-	if err != nil {
-		return nil, err
-	}
-
-	entryHealthy := make(map[pgstore.Anchor]bool, len(citedSet))
-	for seed := range citedSet {
-		if !stagedOK[seed] {
-			entryHealthy[seed] = false
-			continue
-		}
-		allValid := true
-		for _, a := range stagedNodes[seed] {
-			if entryReasons[a] != "" {
-				allValid = false
-				break
-			}
-		}
-		entryHealthy[seed] = allValid
 	}
 	if err := tx.Rollback(ctx); err != nil && err != pgx.ErrTxClosed {
 		return nil, fmt.Errorf("rollback gate snapshot: %w", err)
-	}
-	for seed := range needBoundary {
-		if entryHealthy[seed] {
-			if _, err := s.pg.ReadEntryClosure(ctx, s.scope, []pgstore.Anchor{seed}, b); err != nil {
-				entryHealthy[seed] = false
-			}
-		}
 	}
 
 	// 5. Admit each valid projection iff EVERY entry citing any of its backing keys is healthy.

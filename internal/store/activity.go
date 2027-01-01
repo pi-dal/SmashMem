@@ -802,6 +802,13 @@ func (s *Store) ListAgentHits(ctx context.Context, q AgentHitQuery) (AgentHitFee
 // ListThreadAgentHits returns live/recorded SmashMem hits correlated to a thread
 // (either explicitly by thread_id or within the thread's active workspace/agent window).
 func (s *Store) ListThreadAgentHits(ctx context.Context, t Thread, limit int) ([]AgentHit, error) {
+	return s.listThreadAgentHitsWithQuerier(ctx, s.db, t, limit)
+}
+
+func (s *Store) listThreadAgentHitsWithQuerier(ctx context.Context, q dbQuerier, t Thread, limit int) ([]AgentHit, error) {
+	if q == nil {
+		q = s.db
+	}
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
@@ -817,7 +824,7 @@ func (s *Store) ListThreadAgentHits(ctx context.Context, t Thread, limit int) ([
 		windowEnd = time.Now().UTC().Add(time.Minute)
 	}
 	rawSessKey := strings.TrimPrefix(t.ThreadID, t.SourceKind+":")
-	rows, err := s.db.Query(ctx, `
+	rows, err := q.Query(ctx, `
 		SELECT id, agent, transport, action, lane, outcome,
 		       workspace, session_id, thread_id, query,
 		       matched_docs, withheld_docs, payload_bytes, duration_ms, created_at
