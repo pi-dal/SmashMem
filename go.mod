@@ -4,8 +4,8 @@ go 1.27.5
 
 require (
 	github.com/AstraFoundry/design/packages/mygo v0.2.0
-	github.com/buildsense-ai/pledge-mem/core v0.0.0-20261231150506-1966f3c41bef
-	github.com/buildsense-ai/pledge-mem/pgstore v0.0.0-20261231150506-1966f3c41bef
+	github.com/buildsense-ai/pledge-mem/core v0.0.0-20270101021127-5c7d6d7af091
+	github.com/buildsense-ai/pledge-mem/pgstore v0.0.0-20270101021127-5c7d6d7af091
 	github.com/charmbracelet/bubbles v0.21.0
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.1
