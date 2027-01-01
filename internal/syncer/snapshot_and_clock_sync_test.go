@@ -602,3 +602,215 @@ func TestSyncerExportConsistentSnapshotSingleConnAndTornBundleRejection(t *testi
 		}
 	})
 }
+
+func TestSyncerV4PrefixSourceMappingCompletenessAndAtomicity(t *testing.T) {
+	srv, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	defer srv.Stop()
+
+	ctx := context.Background()
+	makePeer := func(t *testing.T, devID string) (*store.Store, *importers.Manager, *syncer.Service, func([]string, time.Time)) {
+		t.Helper()
+		pool, clean, err := srv.Schema(ctx)
+		if err != nil {
+			t.Fatalf("Schema %s: %v", devID, err)
+		}
+		t.Cleanup(clean)
+		s := store.New(pool, "sync-prefix-map")
+		if err := s.Migrate(ctx); err != nil {
+			t.Fatalf("Migrate %s: %v", devID, err)
+		}
+		dir := t.TempDir()
+		f := filepath.Join(dir, "pi-prefix-map.jsonl")
+		mgr := importers.NewManager(s, config.SourcesConfig{PiDir: dir})
+		svc := syncer.New(s, config.SyncConfig{DeviceID: devID})
+		ingest := func(rows []string, mt time.Time) {
+			t.Helper()
+			if err := os.WriteFile(f, []byte(strings.Join(rows, "\n")+"\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			if err := os.Chtimes(f, mt, mt); err != nil {
+				t.Fatalf("Chtimes: %v", err)
+			}
+			rep, err := mgr.Import(ctx, "pi", 10)
+			if err != nil || rep.Errors != 0 || rep.Imported != 1 {
+				t.Fatalf("Import %s: rep=%+v err=%v", devID, rep, err)
+			}
+		}
+		return s, mgr, svc, ingest
+	}
+
+	const tid = "pi:pi-prefix-map"
+	const wsA = "/tmp/ws-prefix-map-a"
+	const wsB = "/tmp/ws-prefix-map-b"
+	linesA := buildSyncPiLines("pi-prefix-map", wsA, 7)
+	t0 := time.Now().Add(-time.Hour).Truncate(time.Second)
+
+	_, _, sender, ingestSender := makePeer(t, "v4-sender")
+	ingestSender(linesA[:5], t0)
+	ingestSender(linesA[:8], t0.Add(time.Minute))
+	fullV4, err := sender.ExportBundle(ctx)
+	if err != nil {
+		t.Fatalf("ExportBundle v4: %v", err)
+	}
+	if fullV4.Version != syncer.BundleVersionIncrementalSources || len(fullV4.Threads) != 1 || len(fullV4.ThreadSources) != 2 {
+		t.Fatalf("expected v4 bundle with 1 thread and 2 thread_sources, got v%d threads=%d ts=%d",
+			fullV4.Version, len(fullV4.Threads), len(fullV4.ThreadSources))
+	}
+
+	// 1. Valid complete v4 bundle succeeds and preserves both prefix & suffix workspace search.
+	t.Run("CompleteV4PreservesPrefixAndSuffixWorkspaceSearch", func(t *testing.T) {
+		dst, _, recv, _ := makePeer(t, "v4-full-dst")
+		if _, err := recv.ApplyBundle(ctx, fullV4); err != nil {
+			t.Fatalf("ApplyBundle full v4: %v", err)
+		}
+		_, _, steps, err := dst.ThreadDetail(ctx, tid)
+		if err != nil || len(steps) != 7 {
+			t.Fatalf("ThreadDetail expected 7 steps, got %d err=%v", len(steps), err)
+		}
+		for _, needle := range []string{"sync_marker_0002", "sync_marker_0007"} {
+			res, err := dst.SearchM0Paged(ctx, store.M0SearchRequest{Query: needle, Workspace: wsA, Limit: 10})
+			if err != nil || len(res.Hits) != 1 {
+				t.Fatalf("workspace search %s expected 1 hit, got %d err=%v", needle, len(res.Hits), err)
+			}
+		}
+	})
+
+	// 2. Incomplete or inconsistent ThreadSources on v4/multi-source bundles MUST be refused
+	//    atomically before writing a single row (0 partial writes).
+	badCases := []struct {
+		name   string
+		mutate func(syncer.Bundle) syncer.Bundle
+	}{
+		{
+			name: "MissingNonHeadPrefixMapping",
+			mutate: func(b syncer.Bundle) syncer.Bundle {
+				headSrc := b.Threads[0].SourceID
+				b.ThreadSources = nil
+				for _, r := range fullV4.ThreadSources {
+					if r.SourceID == headSrc {
+						b.ThreadSources = append(b.ThreadSources, r)
+					}
+				}
+				return b
+			},
+		},
+		{
+			name: "ClearedAllThreadSourcesOnV4",
+			mutate: func(b syncer.Bundle) syncer.Bundle {
+				b.ThreadSources = nil
+				return b
+			},
+		},
+		{
+			name: "DisguisedMultiSourceAsV3WithoutMappings",
+			mutate: func(b syncer.Bundle) syncer.Bundle {
+				b.Version = syncer.BundleVersionChunkedSources
+				b.ThreadSources = nil
+				return b
+			},
+		},
+		{
+			name: "PrefixMappingWrongWorkspace",
+			mutate: func(b syncer.Bundle) syncer.Bundle {
+				headSrc := b.Threads[0].SourceID
+				b.ThreadSources = append([]syncer.ThreadSourceRow(nil), fullV4.ThreadSources...)
+				for i := range b.ThreadSources {
+					if b.ThreadSources[i].SourceID != headSrc {
+						b.ThreadSources[i].Workspace = wsB
+					}
+				}
+				return b
+			},
+		},
+		{
+			name: "PrefixMappingEmptyWorkspace",
+			mutate: func(b syncer.Bundle) syncer.Bundle {
+				headSrc := b.Threads[0].SourceID
+				b.ThreadSources = append([]syncer.ThreadSourceRow(nil), fullV4.ThreadSources...)
+				for i := range b.ThreadSources {
+					if b.ThreadSources[i].SourceID != headSrc {
+						b.ThreadSources[i].Workspace = ""
+					}
+				}
+				return b
+			},
+		},
+		{
+			name: "HeadMappingWrongWorkspace",
+			mutate: func(b syncer.Bundle) syncer.Bundle {
+				headSrc := b.Threads[0].SourceID
+				b.ThreadSources = append([]syncer.ThreadSourceRow(nil), fullV4.ThreadSources...)
+				for i := range b.ThreadSources {
+					if b.ThreadSources[i].SourceID == headSrc {
+						b.ThreadSources[i].Workspace = wsB
+					}
+				}
+				return b
+			},
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst, _, recv, _ := makePeer(t, "v4-bad-dst")
+			bad := tc.mutate(fullV4)
+			if _, err := recv.ApplyBundle(ctx, bad); !errors.Is(err, syncer.ErrIncompleteBundle) {
+				t.Fatalf("expected ErrIncompleteBundle for %s, got %v", tc.name, err)
+			}
+			for _, tbl := range []string{"pm_sources", "pm_projections", "pm_hg_artifacts", "sm_threads", "sm_thread_sources"} {
+				var cnt int
+				if err := dst.DB().QueryRow(ctx, "SELECT COUNT(*) FROM "+tbl+" WHERE scope=$1", dst.Scope()).Scan(&cnt); err != nil {
+					t.Fatalf("count %s: %v", tbl, err)
+				}
+				if cnt != 0 {
+					t.Fatalf("%s leaked %d rows into %s", tc.name, cnt, tbl)
+				}
+			}
+		})
+	}
+
+	// 3. Legitimate single-source <=v3 bundle (no ThreadSources) and legitimate v4 multi-version
+	//    workspace-reassigned bundle (old session retains wsA while active session uses wsB) remain accepted.
+	t.Run("SingleSourceLegacyAndMultiVersionWorkspaceReassignmentRemainValid", func(t *testing.T) {
+		_, _, legSender, ingestLeg := makePeer(t, "leg-single-sender")
+		ingestLeg(linesA[:5], t0)
+		legBun, err := legSender.ExportBundle(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if legBun.Version >= syncer.BundleVersionIncrementalSources || len(legBun.ThreadSources) != 0 {
+			t.Fatalf("expected legacy <=v3 single-source bundle, got v%d ts=%d", legBun.Version, len(legBun.ThreadSources))
+		}
+		legDst, _, legRecv, _ := makePeer(t, "leg-single-dst")
+		if _, err := legRecv.ApplyBundle(ctx, legBun); err != nil {
+			t.Fatalf("ApplyBundle legacy single-source v%d: %v", legBun.Version, err)
+		}
+		res, err := legDst.SearchM0Paged(ctx, store.M0SearchRequest{Query: "sync_marker_0002", Workspace: wsA, Limit: 10})
+		if err != nil || len(res.Hits) != 1 {
+			t.Fatalf("legacy single-source workspace search expected 1 hit, got %d err=%v", len(res.Hits), err)
+		}
+
+		// Reassign sender from wsA -> wsB: old session retains wsA in ThreadSources while active session uses wsB.
+		linesB := buildSyncPiLines("pi-prefix-map", wsB, 5)
+		linesB[2] = strings.ReplaceAll(linesB[2], "sync_marker_0002", "wsb_marker_0002")
+		ingestSender(linesB, t0.Add(2*time.Minute))
+		reassignedV4, err := sender.ExportBundle(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mvDst, _, mvRecv, _ := makePeer(t, "mv-ws-dst")
+		if _, err := mvRecv.ApplyBundle(ctx, reassignedV4); err != nil {
+			t.Fatalf("ApplyBundle valid multi-version reassigned v4: %v", err)
+		}
+		leak, err := mvDst.SearchM0Paged(ctx, store.M0SearchRequest{Query: "sync_marker_0002", Workspace: wsB, Limit: 10})
+		if err != nil || len(leak.Hits) != 0 {
+			t.Fatalf("old wsA content leaked into wsB: hits=%d err=%v", len(leak.Hits), err)
+		}
+		okB, err := mvDst.SearchM0Paged(ctx, store.M0SearchRequest{Query: "wsb_marker_0002", Workspace: wsB, Limit: 10})
+		if err != nil || len(okB.Hits) != 1 {
+			t.Fatalf("active wsB content missing: hits=%d err=%v", len(okB.Hits), err)
+		}
+	})
+}

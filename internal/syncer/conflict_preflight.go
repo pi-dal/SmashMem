@@ -247,26 +247,26 @@ func preflightBundleConflicts(ctx context.Context, tx pgx.Tx, scope string, b Bu
 			needLocalProjsSet[r.ProjectionID] = true
 		}
 	}
-	availProjections := make(map[string]bool, len(bundleProjections)+len(needLocalProjsSet))
-	for pid := range bundleProjections {
-		availProjections[pid] = true
+	projSourceByID := make(map[string]string, len(bundleProjections)+len(needLocalProjsSet))
+	for pid, pr := range bundleProjections {
+		projSourceByID[pid] = pr.SourceID
 	}
 	if len(needLocalProjsSet) > 0 {
 		need := make([]string, 0, len(needLocalProjsSet))
 		for pid := range needLocalProjsSet {
 			need = append(need, pid)
 		}
-		rows, err := tx.Query(ctx, `SELECT projection_id FROM pm_projections WHERE scope=$1 AND projection_id = ANY($2)`, scope, need)
+		rows, err := tx.Query(ctx, `SELECT projection_id, source_id FROM pm_projections WHERE scope=$1 AND projection_id = ANY($2)`, scope, need)
 		if err != nil {
 			return res, fmt.Errorf("preflight check projection refs: %w", err)
 		}
 		for rows.Next() {
-			var pid string
-			if err := rows.Scan(&pid); err != nil {
+			var pid, srcID string
+			if err := rows.Scan(&pid, &srcID); err != nil {
 				rows.Close()
 				return res, fmt.Errorf("preflight scan projection refs: %w", err)
 			}
-			availProjections[pid] = true
+			projSourceByID[pid] = srcID
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -274,22 +274,26 @@ func preflightBundleConflicts(ctx context.Context, tx pgx.Tx, scope string, b Bu
 		}
 	}
 	for _, r := range b.Projections {
-		if p := derefStr(r.ParentID); p != "" && !availProjections[p] {
-			return res, fmt.Errorf("%w: projection %s references missing parent projection %s", ErrIncompleteBundle, r.ProjectionID, p)
+		if p := derefStr(r.ParentID); p != "" {
+			if _, ok := projSourceByID[p]; !ok {
+				return res, fmt.Errorf("%w: projection %s references missing parent projection %s", ErrIncompleteBundle, r.ProjectionID, p)
+			}
 		}
 	}
 	for _, r := range b.HGArtifacts {
-		if p := derefStr(r.ProjectionID); p != "" && !availProjections[p] {
-			return res, fmt.Errorf("%w: artifact %s/%s references missing projection %s", ErrIncompleteBundle, r.SessionID, r.ArtifactID, p)
+		if p := derefStr(r.ProjectionID); p != "" {
+			if _, ok := projSourceByID[p]; !ok {
+				return res, fmt.Errorf("%w: artifact %s/%s references missing projection %s", ErrIncompleteBundle, r.SessionID, r.ArtifactID, p)
+			}
 		}
 	}
 	for _, r := range b.Manifests {
-		if !availProjections[r.ProjectionID] {
+		if _, ok := projSourceByID[r.ProjectionID]; !ok {
 			return res, fmt.Errorf("%w: manifest %s@%d references missing projection %s", ErrIncompleteBundle, r.DocID, r.Revision, r.ProjectionID)
 		}
 	}
 	for _, r := range b.EntryManifests {
-		if !availProjections[r.ProjectionID] {
+		if _, ok := projSourceByID[r.ProjectionID]; !ok {
 			return res, fmt.Errorf("%w: entry_manifest %s@%d#%s references missing projection %s", ErrIncompleteBundle, r.DocID, r.Revision, r.EID, r.ProjectionID)
 		}
 	}
@@ -310,6 +314,7 @@ func preflightBundleConflicts(ctx context.Context, tx pgx.Tx, scope string, b Bu
 	inSessionsMap := map[string]struct{}{}
 	inArt := make(map[artKey]HGArtifactRow, len(b.HGArtifacts))
 	bundleArtIDsBySess := map[string]map[string]bool{}
+	bundleArtSourcesBySess := map[string]map[string]bool{}
 	inSessSteps := make(map[sessStepKey]bool)
 	for _, r := range b.HGArtifacts {
 		if r.SessionID == "" || r.ArtifactID == "" {
@@ -326,6 +331,14 @@ func preflightBundleConflicts(ctx context.Context, tx pgx.Tx, scope string, b Bu
 			bundleArtIDsBySess[r.SessionID] = map[string]bool{}
 		}
 		bundleArtIDsBySess[r.SessionID][r.ArtifactID] = true
+		if pid := derefStr(r.ProjectionID); pid != "" {
+			if srcID := projSourceByID[pid]; srcID != "" {
+				if bundleArtSourcesBySess[r.SessionID] == nil {
+					bundleArtSourcesBySess[r.SessionID] = map[string]bool{}
+				}
+				bundleArtSourcesBySess[r.SessionID][srcID] = true
+			}
+		}
 	}
 
 	inEdge := make(map[edgeKey]int, len(b.HGHyperedges))
@@ -361,14 +374,30 @@ func preflightBundleConflicts(ctx context.Context, tx pgx.Tx, scope string, b Bu
 		inSessionsMap[r.SessionID] = struct{}{}
 	}
 
-	// Validate b.Threads uniqueness and self-consistency against bundle artifacts & thread_sources.
+	// Validate b.Threads uniqueness and self-consistency against bundle artifacts,
+	// artifact->projection->source lineage, and v4 thread_sources workspace mappings.
+	type tsKey struct {
+		thread string
+		sess   string
+		src    string
+	}
 	inThreadByID := make(map[string]ThreadRow, len(b.Threads))
-	tsByThread := map[string]map[string]bool{} // thread_id -> "session_id\x00source_id"
+	tsByKey := make(map[tsKey]ThreadSourceRow, len(b.ThreadSources))
+	tsCountByThread := map[string]int{}
 	for _, r := range b.ThreadSources {
-		if tsByThread[r.ThreadID] == nil {
-			tsByThread[r.ThreadID] = map[string]bool{}
+		if r.ThreadID == "" || r.SourceID == "" {
+			return res, fmt.Errorf("%w: thread_sources row has empty thread_id or source_id", ErrIncompleteBundle)
 		}
-		tsByThread[r.ThreadID][r.SessionID+"\x00"+r.SourceID] = true
+		k := tsKey{thread: r.ThreadID, sess: r.SessionID, src: r.SourceID}
+		if _, dup := tsByKey[k]; dup {
+			return res, fmt.Errorf("%w: duplicate thread_sources (%s/%s/%s) in bundle", ErrIncompleteBundle, r.ThreadID, r.SessionID, r.SourceID)
+		}
+		tsByKey[k] = r
+		tsCountByThread[r.ThreadID]++
+	}
+	if b.Version >= BundleVersionIncrementalSources && len(b.Threads) > 0 && len(b.ThreadSources) == 0 {
+		return res, fmt.Errorf("%w: v%d sync bundle with %d thread(s) is missing thread_sources mappings",
+			ErrIncompleteBundle, b.Version, len(b.Threads))
 	}
 	for _, r := range b.Threads {
 		if _, dup := inThreadByID[r.ThreadID]; dup {
@@ -383,10 +412,52 @@ func preflightBundleConflicts(ctx context.Context, tx pgx.Tx, scope string, b Bu
 					ErrIncompleteBundle, r.ThreadID, r.ArtifactCount, r.SessionID, gotArts)
 			}
 		}
-		if r.SourceID != "" && len(tsByThread[r.ThreadID]) > 0 {
-			if !tsByThread[r.ThreadID][r.SessionID+"\x00"+r.SourceID] {
-				return res, fmt.Errorf("%w: thread %s head (%s/%s) missing from bundle thread_sources",
-					ErrIncompleteBundle, r.ThreadID, r.SessionID, r.SourceID)
+
+		// Verify every actual M0 source backing this thread's active session (head + all
+		// artifact->projection sources) has an explicit, workspace-consistent thread_sources
+		// mapping whenever multi-source or v4 mappings are required. Never guess or fabricate.
+		artSources := bundleArtSourcesBySess[r.SessionID]
+		hasNonHeadSource := false
+		for srcID := range artSources {
+			if srcID != r.SourceID {
+				hasNonHeadSource = true
+				break
+			}
+		}
+		if hasNonHeadSource && b.Version < BundleVersionIncrementalSources {
+			return res, fmt.Errorf("%w: thread %s session %s spans multiple M0 sources but bundle version %d lacks v%d thread_sources",
+				ErrIncompleteBundle, r.ThreadID, r.SessionID, b.Version, BundleVersionIncrementalSources)
+		}
+		requireExplicitTS := hasNonHeadSource || b.Version >= BundleVersionIncrementalSources || tsCountByThread[r.ThreadID] > 0
+		if requireExplicitTS {
+			wantWS := store.NormalizeWorkspacePath(r.Workspace)
+			reqSources := make(map[string]bool, len(artSources)+1)
+			if r.SourceID != "" {
+				reqSources[r.SourceID] = true
+			}
+			for srcID := range artSources {
+				reqSources[srcID] = true
+			}
+			for srcID := range reqSources {
+				tsRow, ok := tsByKey[tsKey{thread: r.ThreadID, sess: r.SessionID, src: srcID}]
+				if !ok {
+					return res, fmt.Errorf("%w: thread %s session %s missing thread_sources mapping for source %s",
+						ErrIncompleteBundle, r.ThreadID, r.SessionID, srcID)
+				}
+				if store.NormalizeWorkspacePath(tsRow.Workspace) != wantWS {
+					return res, fmt.Errorf("%w: thread %s session %s source %s thread_sources workspace mismatch (%q vs %q)",
+						ErrIncompleteBundle, r.ThreadID, r.SessionID, srcID, tsRow.Workspace, r.Workspace)
+				}
+			}
+		}
+	}
+	// Any thread_sources row belonging to an active thread's current session must also agree
+	// on normalized workspace (historical versions with a different session_id keep their own workspace).
+	for _, tsRow := range b.ThreadSources {
+		if r, ok := inThreadByID[tsRow.ThreadID]; ok && r.SessionID != "" && tsRow.SessionID == r.SessionID {
+			if store.NormalizeWorkspacePath(tsRow.Workspace) != store.NormalizeWorkspacePath(r.Workspace) {
+				return res, fmt.Errorf("%w: thread %s active session %s source %s has mismatched workspace (%q vs %q)",
+					ErrIncompleteBundle, tsRow.ThreadID, tsRow.SessionID, tsRow.SourceID, tsRow.Workspace, r.Workspace)
 			}
 		}
 	}
