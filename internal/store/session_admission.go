@@ -813,7 +813,7 @@ func (s *Store) coldVerifySessionTx(
 		var rows pgx.Rows
 		if hasChunkSchema {
 			rows, err = tx.Query(ctx, `
-				SELECT p.projection_id, COALESCE(p.parent_projection_id, ''),
+				SELECT p.projection_id, p.parent_projection_id,
 				       p.source_id, p.byte_start, p.byte_end, p.digest,
 				       p.xmin::text, p.cmin::text, p.ctid::text,
 				       (src.source_id IS NOT NULL) AS has_src,
@@ -830,7 +830,7 @@ func (s *Store) coldVerifySessionTx(
 				WHERE p.scope = $1 AND p.projection_id = ANY($2)`, s.scope, frontier)
 		} else {
 			rows, err = tx.Query(ctx, `
-				SELECT p.projection_id, COALESCE(p.parent_projection_id, ''),
+				SELECT p.projection_id, p.parent_projection_id,
 				       p.source_id, p.byte_start, p.byte_end, p.digest,
 				       p.xmin::text, p.cmin::text, p.ctid::text,
 				       (src.source_id IS NOT NULL) AS has_src,
@@ -858,7 +858,7 @@ func (s *Store) coldVerifySessionTx(
 
 		for rows.Next() {
 			var mr fetchedProjMeta
-			var parentID string
+			var parentID *string
 			if err := rows.Scan(
 				&mr.pid, &parentID,
 				&mr.srcID, &mr.start, &mr.end, &mr.digest,
@@ -870,7 +870,7 @@ func (s *Store) coldVerifySessionTx(
 				return sessionArtifactStats{}, err
 			}
 			foundCount++
-			if !mr.hasSrc || mr.withdrawn || (depth == 15 && parentID != "") {
+			if !mr.hasSrc || mr.withdrawn || (depth == 15 && parentID != nil) {
 				failedEarly = true
 				break
 			}
@@ -888,11 +888,11 @@ func (s *Store) coldVerifySessionTx(
 			mr.bodySHA = append([]byte(nil), mr.bodySHA...)
 			seenChainPID[mr.pid] = struct{}{}
 			metaRows = append(metaRows, mr)
-			if parentID != "" {
-				hopParents = append(hopParents, parentID)
-				ancSet[parentID] = struct{}{}
+			if parentID != nil {
+				hopParents = append(hopParents, *parentID)
+				ancSet[*parentID] = struct{}{}
 				if depth == 0 {
-					depth1Parents[parentID] = struct{}{}
+					depth1Parents[*parentID] = struct{}{}
 				}
 			}
 		}
@@ -923,16 +923,16 @@ func (s *Store) coldVerifySessionTx(
 		}
 		if err := tx.QueryRow(ctx, `
 			WITH RECURSIVE anc_chain(cur_id, parent_id, found, depth) AS (
-				SELECT a_id, COALESCE(p.parent_projection_id, ''), (p.projection_id IS NOT NULL), 1
+				SELECT a_id, p.parent_projection_id, (p.projection_id IS NOT NULL), 1
 				FROM unnest($2::text[]) AS u(a_id)
 				LEFT JOIN pm_projections p ON p.scope = $1 AND p.projection_id = u.a_id
 				UNION ALL
-				SELECT c.parent_id, COALESCE(p.parent_projection_id, ''), (p.projection_id IS NOT NULL), c.depth + 1
+				SELECT c.parent_id, p.parent_projection_id, (p.projection_id IS NOT NULL), c.depth + 1
 				FROM anc_chain c
 				LEFT JOIN pm_projections p ON p.scope = $1 AND p.projection_id = c.parent_id
-				WHERE c.found AND c.parent_id <> '' AND c.depth < 15
+				WHERE c.found AND c.parent_id IS NOT NULL AND c.depth < 15
 			)
-			SELECT COALESCE(BOOL_OR(NOT found OR (depth = 15 AND parent_id <> '')), false)
+			SELECT COALESCE(BOOL_OR(NOT found OR (depth = 15 AND parent_id IS NOT NULL)), false)
 			FROM anc_chain`, s.scope, ancCheckList).Scan(&depthExceeded); err != nil {
 			return sessionArtifactStats{}, err
 		}
@@ -1159,7 +1159,8 @@ func (s *Store) verifyCitedClosuresTx(ctx context.Context, tx pgx.Tx, citedSet m
 	localEdges := map[pgstore.Anchor][]closureEdge{}
 	incomingHeadEdges := map[docEID][]closureEdge{}
 
-	if len(citedSet) <= targetedClosureMaxSeedCount {
+	useScopePreload := len(citedSet) > targetedClosureMaxSeedCount
+	if !useScopePreload {
 		loadedRevs := map[docRev]bool{}
 		loadedInc := map[docEID]bool{}
 		frontier := make([]pgstore.Anchor, 0, len(citedSet))
@@ -1316,7 +1317,17 @@ func (s *Store) verifyCitedClosuresTx(ctx context.Context, tx pgx.Tx, citedSet m
 			}
 			frontier = nextFrontier
 		}
-	} else {
+		if len(frontier) > 0 && len(citedSet) > 1 {
+			// An oversized closure on one seed exhausted the pooled targeted budget while
+			// unexpanded frontier nodes remain; fall back to scope preload so sibling
+			// healthy seeds in the batch still get their hop-2+ entries evaluated.
+			useScopePreload = true
+			clear(entries)
+			clear(localEdges)
+			clear(incomingHeadEdges)
+		}
+	}
+	if useScopePreload {
 		headRev := make(map[string]int, 1024)
 		drows, err := tx.Query(ctx, `SELECT doc_id, head_revision FROM pm_documents WHERE scope=$1`, s.scope)
 		if err != nil {

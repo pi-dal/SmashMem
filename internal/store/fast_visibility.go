@@ -660,7 +660,7 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 	var rows pgx.Rows
 	if hasChunkSchema {
 		rows, err = q.Query(ctx, `
-			SELECT p.projection_id, p.source_id, COALESCE(p.parent_projection_id, ''),
+			SELECT p.projection_id, p.source_id, p.parent_projection_id,
 				p.byte_start, p.byte_end, p.digest, p.xmin::text, p.cmin::text, p.ctid::text,
 				(s.source_id IS NOT NULL) AS has_src,
 				COALESCE(s.withdrawn, true) AS withdrawn,
@@ -676,7 +676,7 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 			WHERE p.scope=$1 AND p.projection_id = ANY($2)`, s.scope, unique)
 	} else {
 		rows, err = q.Query(ctx, `
-			SELECT p.projection_id, p.source_id, COALESCE(p.parent_projection_id, ''),
+			SELECT p.projection_id, p.source_id, p.parent_projection_id,
 				p.byte_start, p.byte_end, p.digest, p.xmin::text, p.cmin::text, p.ctid::text,
 				(s.source_id IS NOT NULL) AS has_src,
 				COALESCE(s.withdrawn, true) AS withdrawn,
@@ -696,13 +696,13 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 	}
 	for rows.Next() {
 		var mr fetchedProjMeta
-		var parentID string
+		var parentID *string
 		if err := rows.Scan(&mr.pid, &mr.srcID, &parentID, &mr.start, &mr.end, &mr.digest, &mr.pXmin, &mr.pCmin, &mr.pCtid,
 			&mr.hasSrc, &mr.withdrawn, &mr.sXmin, &mr.sCmin, &mr.sCtid, &mr.storageMode, &mr.bodyBytes, &mr.bodyIsNull, &mr.bodySHA); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		if parentID != "" {
+		if parentID != nil {
 			nestedIDs = append(nestedIDs, mr.pid)
 			continue
 		}

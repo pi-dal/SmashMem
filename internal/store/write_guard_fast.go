@@ -933,7 +933,7 @@ func (s *Store) buildExactGuardProofTx(
 			pRows, err = tx.Query(ctx, `
 				SELECT u.pid,
 				       (p.projection_id IS NOT NULL) AS has_proj,
-				       COALESCE(p.source_id, ''), COALESCE(p.parent_projection_id, ''),
+				       COALESCE(p.source_id, ''), p.parent_projection_id,
 				       COALESCE(p.byte_start, 0)::int4, COALESCE(p.byte_end, 0)::int4, COALESCE(p.digest, ''::bytea),
 				       p.xmin, p.cmin, p.ctid,
 				       (s.source_id IS NOT NULL) AS has_src,
@@ -951,7 +951,7 @@ func (s *Store) buildExactGuardProofTx(
 			pRows, err = tx.Query(ctx, `
 				SELECT u.pid,
 				       (p.projection_id IS NOT NULL) AS has_proj,
-				       COALESCE(p.source_id, ''), COALESCE(p.parent_projection_id, ''),
+				       COALESCE(p.source_id, ''), p.parent_projection_id,
 				       COALESCE(p.byte_start, 0)::int4, COALESCE(p.byte_end, 0)::int4, COALESCE(p.digest, ''::bytea),
 				       p.xmin, p.cmin, p.ctid,
 				       (s.source_id IS NOT NULL) AS has_src,
@@ -990,6 +990,7 @@ func (s *Store) buildExactGuardProofTx(
 			chainProjSlotMap[pid] = exactProjSlotProof{exists: true, tuple: pTup}
 
 			srcID := string(rv[2])
+			hasParent := rv[3] != nil
 			parentID := string(rv[3])
 			hasSrc := len(rv[10]) == 1 && rv[10][0] != 0
 			if srcID != "" {
@@ -999,7 +1000,7 @@ func (s *Store) buildExactGuardProofTx(
 				chunkedSrcSet[srcID] = struct{}{}
 			}
 
-			if parentID != "" {
+			if hasParent {
 				if depth == 0 {
 					nestedSeedIDs = append(nestedSeedIDs, pid)
 				}

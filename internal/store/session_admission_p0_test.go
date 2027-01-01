@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buildsense-ai/pledge-mem/core/guard"
 	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/buildsense-ai/pledge-mem/pgstore/pgtest"
 	"github.com/jackc/pgx/v5"
@@ -1143,4 +1144,217 @@ func TestSessionSameTxMultiUpdateAndEvenChunkMultiplicityFailClosed(t *testing.T
 	if _, err := s.ThreadActivity(ctx, tid, act0.RevisionToken, 20); !errors.Is(err, store.ErrThreadWithheld) {
 		t.Fatalf("expected ErrThreadWithheld after cross-process prefix withdrawal, got %v", err)
 	}
+}
+
+func TestReviewFixesMultiSeedClosureBudgetAndEmptyParentParity(t *testing.T) {
+	srv, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srv.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srv.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	t.Run("multi_seed_supernode_does_not_starve_sibling_closure", func(t *testing.T) {
+		const sc = "rev-fix-multiseed"
+		s := store.New(pool, sc)
+		if err := s.Migrate(ctx); err != nil {
+			t.Fatalf("Migrate: %v", err)
+		}
+
+		putInlineProj := func(srcID, pid, text string) {
+			t.Helper()
+			if err := s.PG().PutSource(ctx, sc, srcID, []byte(text)); err != nil {
+				t.Fatalf("PutSource %s: %v", srcID, err)
+			}
+			sum := sha256.Sum256([]byte(text))
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO pm_projections (scope, projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body, is_meta, branch_state)
+				VALUES ($1, $2, $3, NULL, 0, $4, $5, $6, false, 'active')`,
+				sc, pid, srcID, len(text), sum[:], text); err != nil {
+				t.Fatalf("insert projection %s: %v", pid, err)
+			}
+		}
+
+		putInlineProj("src-super", "p-super", "SUPER_UNHEALTHY_FALLBACK_TITLE")
+		putInlineProj("src-sib", "p-sibling", "SIBLING_HEALTHY_FALLBACK_TITLE")
+		putInlineProj("src-d", "p-d-ok", "layer-d backing text")
+
+		now := time.Now().UTC()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
+
+		var docRows, revRows, entRows, emRows, manRows, linkRows [][]any
+		addDoc := func(docID, manifestPID string) {
+			docRows = append(docRows, []any{sc, docID, 1})
+			revRows = append(revRows, []any{sc, docID, 1})
+			entRows = append(entRows, []any{sc, docID, 1, "e1", "entry " + docID, "active"})
+			emRows = append(emRows, []any{sc, docID, 1, "e1", manifestPID})
+			manRows = append(manRows, []any{sc, docID, 1, manifestPID})
+		}
+
+		// Seed 1: doc-super cites p-super and fans out to > 2*(b.Nodes+2) leaves (exceeding shared targeted budget).
+		numLeaves := 2*(pgstore.DefaultGateLimits().Closure.Nodes+2) + 20
+		addDoc("doc-super", "p-super")
+		for i := 0; i < numLeaves; i++ {
+			leaf := fmt.Sprintf("doc-leaf-%04d", i)
+			addDoc(leaf, "p-d-ok")
+			linkRows = append(linkRows, []any{sc, "doc-super", 1, "e1", pgstore.Requires, leaf, 1, "e1"})
+		}
+
+		// Seed 2: doc-sib-0 cites p-sibling with a healthy 2-hop chain (3 <= 64 nodes).
+		addDoc("doc-sib-0", "p-sibling")
+		addDoc("doc-sib-1", "p-d-ok")
+		addDoc("doc-sib-2", "p-d-ok")
+		linkRows = append(linkRows,
+			[]any{sc, "doc-sib-0", 1, "e1", pgstore.Requires, "doc-sib-1", 1, "e1"},
+			[]any{sc, "doc-sib-1", 1, "e1", pgstore.Requires, "doc-sib-2", 1, "e1"},
+		)
+
+		mustCopy := func(tbl string, cols []string, rows [][]any) {
+			t.Helper()
+			if _, err := tx.CopyFrom(ctx, pgx.Identifier{tbl}, cols, pgx.CopyFromRows(rows)); err != nil {
+				t.Fatalf("CopyFrom %s: %v", tbl, err)
+			}
+		}
+		mustCopy("pm_documents", []string{"scope", "doc_id", "head_revision"}, docRows)
+		mustCopy("pm_revisions", []string{"scope", "doc_id", "revision"}, revRows)
+		mustCopy("pm_entries", []string{"scope", "doc_id", "revision", "eid", "body", "status"}, entRows)
+		mustCopy("pm_entry_manifest", []string{"scope", "doc_id", "revision", "eid", "projection_id"}, emRows)
+		mustCopy("pm_manifest", []string{"scope", "doc_id", "revision", "projection_id"}, manRows)
+		mustCopy("pm_links", []string{"scope", "doc_id", "revision", "src_eid", "kind", "dst_doc", "dst_revision", "dst_eid"}, linkRows)
+		mustCopy("pm_hg_artifacts", []string{"scope", "session_id", "artifact_id", "kind", "step_idx", "body", "projection_id"}, [][]any{
+			{sc, "sess-super", "a-super-1", "message", 1, "SUPER_UNHEALTHY_FALLBACK_TITLE", "p-super"},
+			{sc, "sess-sib", "a-sib-1", "message", 1, "SIBLING_HEALTHY_FALLBACK_TITLE", "p-sibling"},
+		})
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := s.UpsertThread(ctx, store.Thread{
+			ThreadID: "pi:t-super", SourceKind: "pi", SourceID: "src-super", SessionID: "sess-super",
+			Title: "", Workspace: "/tmp/ws-ms", TurnCount: 1, ArtifactCount: 1, StartedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpsertThread(ctx, store.Thread{
+			ThreadID: "pi:t-sib", SourceKind: "pi", SourceID: "src-sib", SessionID: "sess-sib",
+			Title: "", Workspace: "/tmp/ws-ms", TurnCount: 1, ArtifactCount: 1, StartedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		gtDec, err := s.PG().Gate(ctx, sc, []pgstore.Candidate{
+			{Projection: "p-super"},
+			{Projection: "p-sibling"},
+		}, pgstore.GateEntryAware, pgstore.DefaultGateLimits())
+		if err != nil {
+			t.Fatalf("ground-truth Gate: %v", err)
+		}
+		if len(gtDec) != 2 || gtDec[0] || !gtDec[1] {
+			t.Fatalf("expected ground-truth Gate decision [false, true], got %v", gtDec)
+		}
+
+		threads, _, err := s.ThreadPageWithOpts(ctx, store.ThreadPageOptions{Limit: 10, SummaryOnly: true})
+		if err != nil {
+			t.Fatalf("ThreadPageWithOpts: %v", err)
+		}
+		titles := map[string]string{}
+		for _, th := range threads {
+			titles[th.ThreadID] = th.Title
+		}
+		if strings.Contains(titles["pi:t-super"], "SUPER_UNHEALTHY_FALLBACK_TITLE") {
+			t.Fatalf("unhealthy supernode thread title leaked: %q", titles["pi:t-super"])
+		}
+		if !strings.Contains(titles["pi:t-sib"], "SIBLING_HEALTHY_FALLBACK_TITLE") {
+			t.Fatalf("sibling healthy thread fallback title starved by supernode in batch: got %q, want SIBLING_HEALTHY_FALLBACK_TITLE", titles["pi:t-sib"])
+		}
+	})
+
+	t.Run("non_null_empty_parent_projection_id_fails_closed", func(t *testing.T) {
+		const sc = "rev-fix-emptyparent"
+		s := store.New(pool, sc)
+		if err := s.Migrate(ctx); err != nil {
+			t.Fatalf("Migrate: %v", err)
+		}
+
+		body := "valid m0 payload with non-null empty parent_projection_id"
+		if err := s.PG().PutSource(ctx, sc, "src-ep", []byte(body)); err != nil {
+			t.Fatalf("PutSource: %v", err)
+		}
+		sum := sha256.Sum256([]byte(body))
+		// Raw SQL insert with parent_projection_id = '' (non-NULL empty string).
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO pm_projections (scope, projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body, is_meta, branch_state)
+			VALUES ($1, 'p-empty-parent', 'src-ep', '', 0, $2, $3, $4, false, 'active')`,
+			sc, len(body), sum[:], body); err != nil {
+			t.Fatalf("insert p-empty-parent: %v", err)
+		}
+
+		var sqlReason string
+		if err := pool.QueryRow(ctx, `SELECT COALESCE(pm_projection_reason($1, 'p-empty-parent'), '')`, sc).Scan(&sqlReason); err != nil {
+			t.Fatalf("pm_projection_reason: %v", err)
+		}
+		if sqlReason != "missing" {
+			t.Fatalf("expected SQL pm_projection_reason='missing' for non-NULL empty parent_projection_id, got %q", sqlReason)
+		}
+
+		now := time.Now().UTC()
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO pm_hg_artifacts (scope, session_id, artifact_id, kind, step_idx, body, projection_id)
+			VALUES ($1, 'sess-ep', 'a-ep-1', 'message', 1, 'EMPTY_PARENT_FALLBACK_TITLE', 'p-empty-parent')`, sc); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpsertThread(ctx, store.Thread{
+			ThreadID: "pi:t-ep", SourceKind: "pi", SourceID: "src-ep", SessionID: "sess-ep",
+			Title: "", Workspace: "/tmp/ws-ep", TurnCount: 1, ArtifactCount: 1, StartedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. fast_visibility.go (admittedProjections -> projectionReasonsBatch) via ThreadPageWithOpts
+		ths, _, err := s.ThreadPageWithOpts(ctx, store.ThreadPageOptions{Limit: 10, SummaryOnly: true})
+		if err != nil {
+			t.Fatalf("ThreadPageWithOpts: %v", err)
+		}
+		if len(ths) == 1 && strings.Contains(ths[0].Title, "EMPTY_PARENT_FALLBACK_TITLE") {
+			t.Errorf("fast_visibility admitted non-NULL empty parent_projection_id fallback title: %q", ths[0].Title)
+		}
+
+		// 2. session_admission.go (coldVerifySessionTx) via ThreadActivity
+		if _, err := s.ThreadActivity(ctx, "pi:t-ep", "", 10); !errors.Is(err, store.ErrThreadWithheld) {
+			t.Errorf("expected ThreadActivity ErrThreadWithheld on non-NULL empty parent_projection_id, got %v", err)
+		}
+
+		// 3. write_guard_fast.go (buildExactGuardProofTx) via EvaluateWriteGuard
+		if _, err := pool.Exec(ctx, `
+			WITH d AS (INSERT INTO pm_documents (scope, doc_id, head_revision) VALUES ($1, 'doc-ep', 1)),
+			     r AS (INSERT INTO pm_revisions (scope, doc_id, revision) VALUES ($1, 'doc-ep', 1)),
+			     e AS (INSERT INTO pm_entries (scope, doc_id, revision, eid, body, status) VALUES ($1, 'doc-ep', 1, 'e1', 'write config/ep.yaml requires empty-parent proof', 'active')),
+			     m AS (INSERT INTO pm_manifest (scope, doc_id, revision, projection_id) VALUES ($1, 'doc-ep', 1, 'p-empty-parent'))
+			INSERT INTO pm_entry_manifest (scope, doc_id, revision, eid, projection_id) VALUES ($1, 'doc-ep', 1, 'e1', 'p-empty-parent')`,
+			sc); err != nil {
+			t.Fatal(err)
+		}
+
+		gres, err := s.EvaluateWriteGuard(ctx, store.GuardCheckRequest{
+			Tools:     map[string]guard.Mode{"write": guard.Write},
+			IdentArgs: []string{"path"},
+			Calls:     []guard.Call{{Tool: "write", Args: map[string]any{"path": "config/ep.yaml"}}},
+		})
+		if err != nil {
+			t.Fatalf("EvaluateWriteGuard: %v", err)
+		}
+		if len(gres.Withheld) == 0 {
+			t.Errorf("expected EvaluateWriteGuard to withhold doc-ep#e1 on non-NULL empty parent_projection_id, got %+v", gres)
+		}
+	})
 }
