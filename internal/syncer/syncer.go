@@ -545,7 +545,18 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		}
 	}
 
-	pRows, err := db.Query(ctx, `SELECT projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body FROM pm_projections WHERE scope=$1 ORDER BY seq ASC`, scope)
+	hasContentReuse, err := svc.store.PG().HasContentReuseSchema(ctx)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("check content reuse schema: %w", err)
+	}
+	projExportTbl := "pm_projections"
+	artExportTbl := "pm_hg_artifacts"
+	if hasContentReuse {
+		projExportTbl = "pm_projections_effective"
+		artExportTbl = "pm_hg_artifacts_effective"
+	}
+
+	pRows, err := db.Query(ctx, `SELECT projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body FROM `+projExportTbl+` WHERE scope=$1 ORDER BY seq ASC`, scope)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("export pm_projections: %w", err)
 	}
@@ -563,7 +574,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	}
 
 	// E
-	aRows, err := db.Query(ctx, `SELECT session_id, artifact_id, kind, step_idx, body, entities, projection_id FROM pm_hg_artifacts WHERE scope=$1 ORDER BY session_id, step_idx`, scope)
+	aRows, err := db.Query(ctx, `SELECT session_id, artifact_id, kind, step_idx, body, entities, projection_id FROM `+artExportTbl+` WHERE scope=$1 ORDER BY session_id, step_idx`, scope)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("export pm_hg_artifacts: %w", err)
 	}
@@ -926,6 +937,12 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		return MergeStats{}, fmt.Errorf("sync bundle contains chunked M0 sources but target database lacks pm_source_chunks; run Migrate first")
 	}
 
+	hasContentReuse, err := svc.store.PG().HasContentReuseSchema(ctx)
+	if err != nil {
+		return MergeStats{}, fmt.Errorf("check content reuse schema: %w", err)
+	}
+	useSharedContent := hasContentReuse && !svc.store.PG().ContentReuseDisabled()
+
 	scope := svc.store.Scope()
 	tx, err := svc.store.DB().Begin(ctx)
 	if err != nil {
@@ -988,6 +1005,26 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		}
 	}
 	for _, r := range b.Projections {
+		if useSharedContent {
+			sum := sha256.Sum256([]byte(r.Body))
+			if _, err := tx.Exec(ctx, `INSERT INTO pm_projection_bodies (scope, body_sha256, body)
+				VALUES ($1, $2, $3)
+				ON CONFLICT (scope, body_sha256) DO NOTHING`,
+				scope, sum[:], r.Body); err != nil {
+				return st, fmt.Errorf("merge pm_projection_bodies %s: %w", r.ProjectionID, err)
+			}
+			tag, err := tx.Exec(ctx, `INSERT INTO pm_projections (scope, projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body, body_sha256)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,NULL,$8)
+				ON CONFLICT (scope, projection_id) DO NOTHING`,
+				scope, r.ProjectionID, r.SourceID, r.ParentID, r.ByteStart, r.ByteEnd, r.Digest, sum[:])
+			if err != nil {
+				return st, fmt.Errorf("merge pm_projections %s: %w", r.ProjectionID, err)
+			}
+			if tag.RowsAffected() > 0 {
+				st.ProjectionsAdded++
+			}
+			continue
+		}
 		tag, err := tx.Exec(ctx, `INSERT INTO pm_projections (scope, projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 			ON CONFLICT (scope, projection_id) DO NOTHING`,
@@ -1005,6 +1042,26 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		ents := r.Entities
 		if ents == nil {
 			ents = []string{}
+		}
+		if useSharedContent {
+			sum := sha256.Sum256([]byte(r.Body))
+			if _, err := tx.Exec(ctx, `INSERT INTO pm_artifact_bodies (scope, body_sha256, body)
+				VALUES ($1, $2, $3)
+				ON CONFLICT (scope, body_sha256) DO NOTHING`,
+				scope, sum[:], r.Body); err != nil {
+				return st, fmt.Errorf("merge pm_artifact_bodies %s: %w", r.ArtifactID, err)
+			}
+			tag, err := tx.Exec(ctx, `INSERT INTO pm_hg_artifacts (scope, session_id, artifact_id, kind, step_idx, body, body_sha256, entities, projection_id)
+				VALUES ($1,$2,$3,$4,$5,NULL,$6,$7,$8)
+				ON CONFLICT (scope, session_id, artifact_id) DO NOTHING`,
+				scope, r.SessionID, r.ArtifactID, r.Kind, r.StepIdx, sum[:], ents, r.ProjectionID)
+			if err != nil {
+				return st, fmt.Errorf("merge pm_hg_artifacts %s: %w", r.ArtifactID, err)
+			}
+			if tag.RowsAffected() > 0 {
+				st.ArtifactsAdded++
+			}
+			continue
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO pm_hg_artifacts (scope, session_id, artifact_id, kind, step_idx, body, entities, projection_id)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)

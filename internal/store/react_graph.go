@@ -263,14 +263,22 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		step, bStart, bEnd                                    int
 		isMeta                                                bool
 	}
+	artTbl, err := s.artifactReadTable(ctx)
+	if err != nil {
+		return out, err
+	}
+	projTbl, err := s.projectionReadTable(ctx)
+	if err != nil {
+		return out, err
+	}
 	artRows, err := s.db.Query(ctx, `
 		SELECT a.artifact_id, a.kind, a.step_idx, a.body,
 		       COALESCE(a.projection_id, ''), COALESCE(p.body, ''),
 		       COALESCE(p.byte_start, 0), COALESCE(p.byte_end, 0),
 		       COALESCE(encode(p.digest, 'hex'), ''),
 		       COALESCE(p.is_meta, false), COALESCE(p.branch_state, 'active')
-		FROM pm_hg_artifacts a
-		LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
+		FROM `+artTbl+` a
+		LEFT JOIN `+projTbl+` p ON p.scope=a.scope AND p.projection_id=a.projection_id
 		WHERE a.scope=$1 AND a.session_id=$2
 		ORDER BY a.step_idx ASC, a.artifact_id ASC
 		OFFSET $3 LIMIT $4`, s.scope, sessID, offset, limit)
@@ -1000,6 +1008,14 @@ func (s *Store) buildMergedReActGraphBatched(ctx context.Context, mode string, t
 	var allArtIDs []string
 
 	// 1. Sample earliest + latest non-meta artifacts per session in ONE query using (scope, session_id, step_idx DESC).
+	artTblMulti, err := s.artifactReadTable(ctx)
+	if err != nil {
+		return out, err
+	}
+	projTblMulti, err := s.projectionReadTable(ctx)
+	if err != nil {
+		return out, err
+	}
 	arows, err := s.db.Query(ctx, `
 		WITH sess AS (
 			SELECT unnest($2::text[]) AS session_id
@@ -1010,13 +1026,13 @@ func (s *Store) buildMergedReActGraphBatched(ctx context.Context, mode string, t
 			FROM sess s
 			JOIN LATERAL (
 				(SELECT artifact_id, kind, step_idx, body, projection_id
-				 FROM pm_hg_artifacts
+				 FROM `+artTblMulti+`
 				 WHERE scope=$1 AND session_id=s.session_id
 				 ORDER BY step_idx ASC, artifact_id ASC
 				 LIMIT 1)
 				UNION
 				(SELECT artifact_id, kind, step_idx, body, projection_id
-				 FROM pm_hg_artifacts
+				 FROM `+artTblMulti+`
 				 WHERE scope=$1 AND session_id=s.session_id
 				 ORDER BY step_idx DESC, artifact_id DESC
 				 LIMIT $3)
@@ -1027,7 +1043,7 @@ func (s *Store) buildMergedReActGraphBatched(ctx context.Context, mode string, t
 			COALESCE(p.branch_state, 'active'),
 			COALESCE(p.is_meta, false)
 		FROM picked pk
-		LEFT JOIN pm_projections p ON p.scope=$1 AND p.projection_id=pk.projection_id
+		LEFT JOIN `+projTblMulti+` p ON p.scope=$1 AND p.projection_id=pk.projection_id
 		ORDER BY pk.session_id, pk.step_idx ASC, pk.artifact_id ASC`,
 		s.scope, sessionIDs, max(1, perSess-1))
 	if err != nil {

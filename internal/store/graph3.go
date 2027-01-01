@@ -117,6 +117,10 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 	if opt.IncludeD {
 		res.Layers = append(res.Layers, "D")
 	}
+	artTbl, err := s.artifactReadTable(ctx)
+	if err != nil {
+		return res, err
+	}
 	if opt.IncludeE {
 		res.Layers = append(res.Layers, "E")
 	}
@@ -395,6 +399,10 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 	// artifact tables load in tens of milliseconds instead of timing out.
 	eProjToArt := map[string][]string{}
 	eAliases := map[string]string{}
+	artTbl, artTblErr := s.artifactReadTable(ctx)
+	if artTblErr != nil {
+		return res, artTblErr
+	}
 	if opt.IncludeE {
 		diversify := opt.Focus == "" && !opt.IncludeD
 		type rawERow struct {
@@ -451,7 +459,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 					FROM candidate_sessions cs
 					JOIN LATERAL (
 						SELECT a.artifact_id, a.kind, a.step_idx, a.body, a.projection_id
-						FROM pm_hg_artifacts a
+						FROM `+artTbl+` a
 						WHERE a.scope=$1 AND a.session_id=cs.session_id
 						ORDER BY a.step_idx DESC, a.artifact_id ASC
 						LIMIT $4
@@ -484,7 +492,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				LEFT JOIN LATERAL (
 					SELECT c.body, c.projection_id
 					FROM pm_hg_fn_edges fn
-					JOIN pm_hg_artifacts c ON c.scope=fn.scope AND c.session_id=fn.session_id AND c.artifact_id=fn.call_id
+					JOIN `+artTbl+` c ON c.scope=fn.scope AND c.session_id=fn.session_id AND c.artifact_id=fn.call_id
 					WHERE fn.scope=$1 AND fn.session_id=pe.session_id AND fn.return_id=pe.artifact_id
 					ORDER BY fn.call_id ASC
 					LIMIT 1
@@ -527,7 +535,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 						COALESCE(p.byte_end, 0) AS byte_end,
 						COALESCE(encode(p.digest, 'hex'), '') AS digest,
 						(a.projection_id IN (SELECT projection_id FROM focus_projs)) AS in_focus_doc
-					FROM pm_hg_artifacts a
+					FROM `+artTbl+` a
 					LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
 					LEFT JOIN sm_threads t ON t.scope=a.scope AND t.session_id=a.session_id AND t.source_id=p.source_id
 					WHERE a.scope=$1
@@ -555,7 +563,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				LEFT JOIN LATERAL (
 					SELECT c.body, c.projection_id
 					FROM pm_hg_fn_edges fn
-					JOIN pm_hg_artifacts c ON c.scope=fn.scope AND c.session_id=fn.session_id AND c.artifact_id=fn.call_id
+					JOIN `+artTbl+` c ON c.scope=fn.scope AND c.session_id=fn.session_id AND c.artifact_id=fn.call_id
 					WHERE fn.scope=$1 AND fn.session_id=pe.session_id AND fn.return_id=pe.artifact_id
 					ORDER BY fn.call_id ASC
 					LIMIT 1
@@ -745,7 +753,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			JOIN pm_sources s ON s.scope=$1 AND s.source_id=pg.source_id
 			LEFT JOIN LATERAL (
 				SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
-				FROM pm_hg_artifacts a
+				FROM `+artTbl+` a
 				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
 				WHERE pg.session_id <> ''
 					AND (btrim(pg.title) = '' OR length(btrim(pg.title)) = 36 OR pg.title LIKE 'src-%')
@@ -1218,6 +1226,10 @@ func (s *Store) SessionDirectoryGraph(ctx context.Context, query string, limit i
 	if err != nil {
 		return res, err
 	}
+	artTblSess, err := s.artifactReadTable(ctx)
+	if err != nil {
+		return res, err
+	}
 	lenExpr := `COALESCE(octet_length(s.body), 0)`
 	if hasChunkSchema {
 		lenExpr = `CASE WHEN s.storage_mode = 'chunked' THEN COALESCE(s.body_bytes, 0) ELSE COALESCE(s.body_bytes, octet_length(s.body), 0) END`
@@ -1242,7 +1254,7 @@ func (s *Store) SessionDirectoryGraph(ctx context.Context, query string, limit i
 		JOIN pm_sources s ON s.scope=$1 AND s.source_id=pg.source_id
 		LEFT JOIN LATERAL (
 			SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
-			FROM pm_hg_artifacts a
+			FROM `+artTblSess+` a
 			LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
 			WHERE pg.session_id <> ''
 				AND (btrim(COALESCE(pg.title, '')) = '' OR length(btrim(pg.title)) = 36 OR pg.title LIKE 'src-%')

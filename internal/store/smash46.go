@@ -417,10 +417,14 @@ func (s *Store) ThreadRewoundContrasts(ctx context.Context, threadID string) ([]
 	}
 	arts := map[string]artSnap{}
 	if len(artSet) > 0 {
+		artTbl, err := s.artifactReadTable(ctx)
+		if err != nil {
+			return nil, err
+		}
 		aRows, err := s.db.Query(ctx, `
 			SELECT a.artifact_id, a.kind, a.body,
 			       COALESCE(p.byte_start, 0), COALESCE(p.byte_end, 0), COALESCE(encode(p.digest, 'hex'), '')
-			FROM pm_hg_artifacts a
+			FROM `+artTbl+` a
 			LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
 			WHERE a.scope=$1 AND a.session_id=$2 AND a.artifact_id=ANY($3)`,
 			s.scope, sessionID, sortedKeys(artSet))

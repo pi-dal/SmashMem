@@ -884,7 +884,7 @@ func TestPiImportChunkedProjectionsUseAuthenticByteSpansAndPreserveUIRoles(t *te
 	rows, err := s.DB().Query(ctx, `
 		SELECT projection_id, COALESCE(parent_projection_id, ''), byte_start, byte_end, body,
 		       pm_projection_reason($1, projection_id)
-		FROM pm_projections
+		FROM pm_projections_effective
 		WHERE scope=$1 AND source_id=$2
 		ORDER BY projection_id ASC`, s.Scope(), th.SourceID)
 	if err != nil {

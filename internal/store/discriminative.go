@@ -613,19 +613,53 @@ func (s *Store) findConjunctiveHitEpisodes(ctx context.Context, rawQuery string,
 		return nil, nil
 	}
 
+	hasReuse, err := s.pg.HasContentReuseSchema(ctx)
+	if err != nil {
+		return nil, err
+	}
+	projTbl := "pm_projections"
+	if hasReuse {
+		projTbl = "pm_projections_effective"
+	}
+
 	// Each session's M0 source satisfies the conjunctive query iff every extracted ASCII term AND every extracted CJK term
 	// appears across that session's Visible_T projections!
 	asciiMatchedSources := map[string]bool{}
 	if tsQuery != "" {
-		rows, err := s.db.Query(ctx, `
-			SELECT DISTINCT p.source_id
-			FROM pm_projections p
-			WHERE p.scope=$1
-			  AND NOT p.is_meta
-			  AND p.branch_state = 'active'
-			  AND p.body_tsv @@ websearch_to_tsquery('simple', $2)
-			  AND pm_projection_reason($1, p.projection_id) IS NULL`,
-			s.scope, tsQuery)
+		var asciiSQL string
+		if hasReuse {
+			asciiSQL = `
+				WITH matched AS (
+					SELECT p.source_id, p.projection_id
+					FROM pm_projection_bodies pb
+					JOIN pm_projections p ON p.scope=pb.scope AND p.body_sha256=pb.body_sha256
+					WHERE pb.scope=$1
+					  AND NOT p.is_meta
+					  AND p.branch_state = 'active'
+					  AND pb.body_tsv @@ websearch_to_tsquery('simple', $2)
+					UNION ALL
+					SELECT p.source_id, p.projection_id
+					FROM pm_projections p
+					WHERE p.scope=$1
+					  AND p.body_sha256 IS NULL
+					  AND NOT p.is_meta
+					  AND p.branch_state = 'active'
+					  AND p.body_tsv @@ websearch_to_tsquery('simple', $2)
+				)
+				SELECT DISTINCT source_id
+				FROM matched
+				WHERE pm_projection_reason($1, projection_id) IS NULL`
+		} else {
+			asciiSQL = `
+				SELECT DISTINCT p.source_id
+				FROM pm_projections p
+				WHERE p.scope=$1
+				  AND NOT p.is_meta
+				  AND p.branch_state = 'active'
+				  AND p.body_tsv @@ websearch_to_tsquery('simple', $2)
+				  AND pm_projection_reason($1, p.projection_id) IS NULL`
+		}
+		rows, err := s.db.Query(ctx, asciiSQL, s.scope, tsQuery)
 		if err != nil {
 			return nil, err
 		}
@@ -647,7 +681,7 @@ func (s *Store) findConjunctiveHitEpisodes(ctx context.Context, rawQuery string,
 	for _, term := range cjkTerms {
 		rows, err := s.db.Query(ctx, `
 			SELECT DISTINCT p.source_id
-			FROM pm_projections p
+			FROM `+projTbl+` p
 			WHERE p.scope=$1
 			  AND NOT p.is_meta
 			  AND p.branch_state = 'active'

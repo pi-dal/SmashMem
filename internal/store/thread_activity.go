@@ -210,9 +210,13 @@ func truncateStepPreviewUTF8(s string, maxBytes int) (string, bool) {
 }
 
 func (s *Store) resolveThreadFallbackTitle(ctx context.Context, t Thread) Thread {
+	artTbl, err := s.artifactReadTable(ctx)
+	if err != nil {
+		artTbl = "pm_hg_artifacts"
+	}
 	rows, err := s.db.Query(ctx, `
 		SELECT left(body, 2048)
-		FROM pm_hg_artifacts
+		FROM `+artTbl+`
 		WHERE scope=$1 AND session_id=$2 AND kind='message' AND btrim(body) <> ''
 		ORDER BY step_idx ASC, artifact_id ASC
 		LIMIT 6`, s.scope, t.SessionID)
@@ -333,9 +337,18 @@ func (s *Store) ThreadStepsPage(ctx context.Context, threadID string, opts Threa
 		return ThreadStepsPageResult{}, err
 	}
 
+	artTbl, err := s.artifactReadTable(ctx)
+	if err != nil {
+		return ThreadStepsPageResult{}, err
+	}
+	projTbl, err := s.projectionReadTable(ctx)
+	if err != nil {
+		return ThreadStepsPageResult{}, err
+	}
+
 	// Count Layer-E SmashMem tool calls precisely without reading non-matching bodies.
 	if srows, err := s.db.Query(ctx, `
-		SELECT body FROM pm_hg_artifacts
+		SELECT body FROM `+artTbl+`
 		WHERE scope=$1 AND session_id=$2 AND kind='tool_call'
 		  AND (body ILIKE '%smash_%' OR body ILIKE '%smashmem%')`, s.scope, t.SessionID); err == nil {
 		for srows.Next() {
@@ -375,7 +388,7 @@ func (s *Store) ThreadStepsPage(ctx context.Context, threadID string, opts Threa
 					ELSE body
 				END AS body_text,
 				(row_number() OVER (ORDER BY step_idx ASC, artifact_id ASC) - 1)::int AS global_idx
-			FROM pm_hg_artifacts
+			FROM `+artTbl+`
 			WHERE scope=$1 AND session_id=$2
 		),
 		filtered AS (
@@ -384,7 +397,7 @@ func (s *Store) ThreadStepsPage(ctx context.Context, threadID string, opts Threa
 			WHERE ($3::bool OR kind NOT IN ('tool_call', 'tool_return'))
 			  AND ($4 = '' OR body_text ILIKE $5 OR kind ILIKE $5
 			       OR ($6 > 0 AND kind IN ('tool_call', 'tool_return') AND body_bytes > $6 AND EXISTS (
-			           SELECT 1 FROM pm_hg_artifacts af
+			           SELECT 1 FROM `+artTbl+` af
 			           WHERE af.scope=$1 AND af.session_id=$2 AND af.artifact_id=ordered.artifact_id
 			             AND af.body ILIKE $5
 			       )))
@@ -449,7 +462,7 @@ func (s *Store) ThreadStepsPage(ctx context.Context, threadID string, opts Threa
 	if len(pageRows) == 0 && opts.Offset > 0 {
 		_ = s.db.QueryRow(ctx, `
 			SELECT COUNT(*)
-			FROM pm_hg_artifacts
+			FROM `+artTbl+`
 			WHERE scope=$1 AND session_id=$2
 			  AND ($3::bool OR kind NOT IN ('tool_call', 'tool_return'))
 			  AND ($4 = '' OR body ILIKE $5 OR kind ILIKE $5)`,
@@ -469,7 +482,7 @@ func (s *Store) ThreadStepsPage(ctx context.Context, threadID string, opts Threa
 		prows, err := s.db.Query(ctx, `
 			SELECT projection_id, byte_start, byte_end, encode(digest, 'hex'),
 			       CASE WHEN projection_id = ANY($3) THEN body ELSE left(body, 256) END
-			FROM pm_projections
+			FROM `+projTbl+`
 			WHERE scope=$1 AND projection_id = ANY($2)`, s.scope, projIDs, msgProjIDs)
 		if err != nil {
 			return ThreadStepsPageResult{}, err
@@ -536,6 +549,14 @@ func (s *Store) ThreadStepDetail(ctx context.Context, threadID, stepID, expected
 	if err != nil {
 		return ThreadStepDetailResult{}, err
 	}
+	artTbl, err := s.artifactReadTable(ctx)
+	if err != nil {
+		return ThreadStepDetailResult{}, err
+	}
+	projTbl, err := s.projectionReadTable(ctx)
+	if err != nil {
+		return ThreadStepDetailResult{}, err
+	}
 	var art pgstore.HGArtifact
 	var kind string
 	var bodyBytes, bodyLines int
@@ -543,7 +564,7 @@ func (s *Store) ThreadStepDetail(ctx context.Context, threadID, stepID, expected
 		SELECT artifact_id, kind, step_idx, body, COALESCE(projection_id, ''),
 		       octet_length(body),
 		       CASE WHEN body = '' THEN 0 ELSE length(body) - length(replace(body, E'\n', '')) + 1 END
-		FROM pm_hg_artifacts
+		FROM `+artTbl+`
 		WHERE scope=$1 AND session_id=$2 AND artifact_id=$3`,
 		s.scope, t.SessionID, stepID).Scan(
 		&art.ID, &kind, &art.Step, &art.Body, &art.ProjectionID, &bodyBytes, &bodyLines)
@@ -557,7 +578,7 @@ func (s *Store) ThreadStepDetail(ctx context.Context, threadID, stepID, expected
 	if art.ProjectionID != "" {
 		err = s.db.QueryRow(ctx, `
 			SELECT byte_start, byte_end, encode(digest, 'hex'), body
-			FROM pm_projections
+			FROM `+projTbl+`
 			WHERE scope=$1 AND projection_id=$2`,
 			s.scope, art.ProjectionID).Scan(&pStart, &pEnd, &pDig, &pBody)
 		if err != nil && err != pgx.ErrNoRows {

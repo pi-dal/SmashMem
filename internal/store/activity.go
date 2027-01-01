@@ -896,9 +896,13 @@ func (s *Store) populateThreadSmashCounts(ctx context.Context, threads []Thread)
 	// Also count Layer-E tool_call artifacts invoking SmashMem in imported transcripts
 	// (taking max so a call logged both in sm_agent_hits and Layer E is not double-counted).
 	if len(sids) > 0 {
+		artTbl, aErr := s.artifactReadTable(ctx)
+		if aErr != nil {
+			artTbl = "pm_hg_artifacts"
+		}
 		arows, err := s.db.Query(ctx, `
 			SELECT session_id, body
-			FROM pm_hg_artifacts
+			FROM `+artTbl+`
 			WHERE scope=$1 AND session_id = ANY($2) AND kind='tool_call'
 			  AND (body ILIKE '%smash_%' OR body ILIKE '%smashmem%')`, s.scope, sids)
 		if err == nil {
@@ -967,9 +971,13 @@ func (s *Store) syncThreadAgentHits(ctx context.Context, t Thread) {
 		return
 	}
 
+	artTbl, aErr := s.artifactReadTable(ctx)
+	if aErr != nil {
+		artTbl = "pm_hg_artifacts"
+	}
 	rows, err := s.db.Query(ctx, `
 		SELECT step_idx, kind, body
-		FROM pm_hg_artifacts
+		FROM `+artTbl+`
 		WHERE scope = $1 AND session_id = $2
 		  AND kind IN ('tool_call', 'tool_return')
 		ORDER BY step_idx ASC, artifact_id ASC`,
@@ -1059,6 +1067,10 @@ func (s *Store) BackfillTranscriptAgentHits(ctx context.Context, days int) (int,
 		days = 30
 	}
 	since := time.Now().UTC().AddDate(0, 0, -days)
+	artTbl, aErr := s.artifactReadTable(ctx)
+	if aErr != nil {
+		artTbl = "pm_hg_artifacts"
+	}
 	rows, err := s.db.Query(ctx, `
 		SELECT t.thread_id, t.source_kind, t.session_id, t.workspace, t.started_at, t.updated_at
 		FROM sm_threads t
@@ -1073,7 +1085,7 @@ func (s *Store) BackfillTranscriptAgentHits(ctx context.Context, days int) (int,
 		        AND NOT (h.transport = 'gateway' AND h.outcome = 'empty')
 		  )
 		  AND EXISTS (
-		      SELECT 1 FROM pm_hg_artifacts a
+		      SELECT 1 FROM `+artTbl+` a
 		      WHERE a.scope = t.scope AND a.session_id = t.session_id
 		        AND a.kind = 'tool_call'
 		        AND (a.body ILIKE '%smashmem%' OR a.body ILIKE '%smash_%')

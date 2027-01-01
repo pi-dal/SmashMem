@@ -34,6 +34,8 @@ func TestMigrateUpgradesPre46PMSchemaIdempotently(t *testing.T) {
 		t.Fatalf("pg.Migrate: %v", err)
 	}
 	pre46 := `
+		DROP VIEW IF EXISTS pm_projections_effective;
+		DROP VIEW IF EXISTS pm_hg_artifacts_effective;
 		DROP TABLE pm_hg_delegations;
 		ALTER TABLE pm_projections DROP COLUMN is_meta;
 		ALTER TABLE pm_projections DROP COLUMN branch_state;

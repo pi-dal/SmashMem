@@ -93,6 +93,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := s.pg.UpgradeSourceChunkSchema(ctx); err != nil {
 			return fmt.Errorf("upgrade pm_* schema for chunked sources: %w", err)
 		}
+		if err := s.pg.UpgradeContentReuseSchema(ctx); err != nil {
+			return fmt.Errorf("upgrade pm_* schema for content reuse: %w", err)
+		}
 	}
 	if _, err := s.db.Exec(ctx, smSchemaSQL); err != nil {
 		return fmt.Errorf("migrate sm_* schema: %w", err)
@@ -177,6 +180,28 @@ func (s *Store) seedBuiltinExtensions(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (s *Store) projectionReadTable(ctx context.Context) (string, error) {
+	has, err := s.pg.HasContentReuseSchema(ctx)
+	if err != nil {
+		return "", err
+	}
+	if has {
+		return "pm_projections_effective", nil
+	}
+	return "pm_projections", nil
+}
+
+func (s *Store) artifactReadTable(ctx context.Context) (string, error) {
+	has, err := s.pg.HasContentReuseSchema(ctx)
+	if err != nil {
+		return "", err
+	}
+	if has {
+		return "pm_hg_artifacts_effective", nil
+	}
+	return "pm_hg_artifacts", nil
 }
 
 // NewID generates a short URL-safe random hex ID with prefix.
@@ -1157,6 +1182,10 @@ func (s *Store) ThreadPageWithOpts(ctx context.Context, opts ThreadPageOptions) 
 
 	var rows pgx.Rows
 	var err error
+	artTbl, err := s.artifactReadTable(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
 	if opts.SummaryOnly {
 		rows, err = s.db.Query(ctx, `
 			WITH matched AS (
@@ -1177,7 +1206,7 @@ func (s *Store) ThreadPageWithOpts(ctx context.Context, opts ThreadPageOptions) 
 			FROM matched m
 			LEFT JOIN LATERAL (
 				SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
-				FROM pm_hg_artifacts a
+				FROM `+artTbl+` a
 				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
 				WHERE (btrim(COALESCE(m.title, '')) = '' OR length(btrim(m.title)) = 36 OR m.title LIKE 'src-%')
 					AND m.session_id <> ''
@@ -1206,7 +1235,7 @@ func (s *Store) ThreadPageWithOpts(ctx context.Context, opts ThreadPageOptions) 
 			FROM matched m
 			LEFT JOIN LATERAL (
 				SELECT COALESCE(a.projection_id, '') AS projection_id, left(a.body, 280) AS body
-				FROM pm_hg_artifacts a
+				FROM `+artTbl+` a
 				LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
 				WHERE (btrim(COALESCE(m.title, '')) = '' OR length(btrim(m.title)) = 36 OR m.title LIKE 'src-%')
 					AND m.session_id <> ''
@@ -1310,9 +1339,13 @@ func (s *Store) GetThread(ctx context.Context, threadID string) (Thread, []pgsto
 	_ = json.Unmarshal(meta, &t.Metadata)
 	t.Title = CleanInlineSkillTitle(t.Title)
 
+	artTbl, err := s.artifactReadTable(ctx)
+	if err != nil {
+		return t, nil, err
+	}
 	rows, err := s.db.Query(ctx, `
 		SELECT artifact_id, kind, step_idx, body, entities, COALESCE(projection_id, '')
-		FROM pm_hg_artifacts WHERE scope=$1 AND session_id=$2
+		FROM `+artTbl+` WHERE scope=$1 AND session_id=$2
 		ORDER BY step_idx ASC, artifact_id ASC`, s.scope, t.SessionID)
 	if err != nil {
 		return t, nil, err
@@ -1447,10 +1480,14 @@ func (s *Store) threadSteps(ctx context.Context, t Thread, arts []pgstore.HGArti
 		projIDs = append(projIDs, a.ProjectionID)
 	}
 	if len(projIDs) > 0 {
+		projTbl, err := s.projectionReadTable(ctx)
+		if err != nil {
+			return Thread{}, nil, err
+		}
 		// Look up by primary key (scope, projection_id) instead of scanning pm_projections by source_id.
 		prows, err := s.db.Query(ctx, `
 			SELECT projection_id, byte_start, byte_end, encode(digest, 'hex'), body
-			FROM pm_projections
+			FROM `+projTbl+`
 			WHERE scope=$1 AND projection_id = ANY($2)`, s.scope, projIDs)
 		if err != nil {
 			return Thread{}, nil, err
@@ -1724,9 +1761,13 @@ func (s *Store) ThreadProjections(ctx context.Context, sourceID string) (map[str
 	if sourceID == "" {
 		return out, nil
 	}
+	projTbl, err := s.projectionReadTable(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.db.Query(ctx, `
 		SELECT projection_id, source_id, byte_start, byte_end, encode(digest, 'hex'), body
-		FROM pm_projections
+		FROM `+projTbl+`
 		WHERE scope=$1 AND source_id=$2`, s.scope, sourceID)
 	if err != nil {
 		return nil, err

@@ -171,4 +171,69 @@ func TestDBMaintenanceCommandsLifecycle(t *testing.T) {
 	if srcReh.RehydratedSources != 2 || !srcReh.VerifiedExact || srcReh.OrphansPruned == 0 {
 		t.Fatalf("unexpected rehydrate-sources report: %+v", srcReh)
 	}
+
+	// 8. compact-content / rehydrate-content CLI safety guards, dry-run, apply, and rollback!
+	s.PG().SetContentReuseDisabled(true)
+	if err := s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{
+		ID: "p-cli-inline-1", Source: "src-cli-v1", Start: 0, End: 64, Body: "shared inline projection content",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{
+		ID: "p-cli-inline-2", Source: "src-cli-v2", Start: 0, End: 64, Body: "shared inline projection content",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PG().PutArtifact(ctx, s.Scope(), "sess-cli-inline", pgstore.HGArtifact{
+		ID: "a-cli-1", Kind: pgstore.HGMessage, Step: 1, Body: "shared inline artifact content", ProjectionID: "p-cli-inline-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PG().PutArtifact(ctx, s.Scope(), "sess-cli-inline", pgstore.HGArtifact{
+		ID: "a-cli-2", Kind: pgstore.HGMessage, Step: 2, Body: "shared inline artifact content", ProjectionID: "p-cli-inline-2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.PG().SetContentReuseDisabled(false)
+
+	for _, badArgs := range [][]string{
+		{"--prune-orphans"},
+		{"--vacuum-full"},
+		{"--apply", "--vacuum-full", "--scope", s.Scope()},
+		{"--apply", "--vacuum-full", "--max-rows", "10"},
+	} {
+		if _, err := executeDBCommand(ctx, s, "compact-content", badArgs); err == nil {
+			t.Fatalf("expected compact-content %v to be rejected", badArgs)
+		}
+	}
+	if _, err := executeDBCommand(ctx, s, "rehydrate-content", []string{"--prune-orphans"}); err == nil {
+		t.Fatal("expected rehydrate-content --prune-orphans without --apply to fail")
+	}
+
+	cDryOut, err := executeDBCommand(ctx, s, "compact-content", []string{"--scope", s.Scope()})
+	if err != nil {
+		t.Fatalf("compact-content dry-run: %v", err)
+	}
+	cDry := cDryOut.(pgstore.CompactContentReport)
+	if !cDry.DryRun || cDry.CandidateProjections < 2 || cDry.CandidateArtifacts < 2 || cDry.CompactedProjections != 0 {
+		t.Fatalf("unexpected compact-content dry-run report: %+v", cDry)
+	}
+
+	cApplyOut, err := executeDBCommand(ctx, s, "compact-content", []string{"--apply", "--vacuum-full"})
+	if err != nil {
+		t.Fatalf("compact-content --apply --vacuum-full: %v", err)
+	}
+	cApply := cApplyOut.(pgstore.CompactContentReport)
+	if cApply.CompactedProjections < 2 || cApply.CompactedArtifacts < 2 || !cApply.VacuumedFull || !cApply.VerifiedExact {
+		t.Fatalf("unexpected compact-content apply report: %+v", cApply)
+	}
+
+	cRehOut, err := executeDBCommand(ctx, s, "rehydrate-content", []string{"--apply", "--scope", s.Scope(), "--prune-orphans"})
+	if err != nil {
+		t.Fatalf("rehydrate-content --apply: %v", err)
+	}
+	cReh := cRehOut.(pgstore.RehydrateContentReport)
+	if cReh.RehydratedProjections < 2 || cReh.RehydratedArtifacts < 2 || !cReh.VerifiedExact {
+		t.Fatalf("unexpected rehydrate-content report: %+v", cReh)
+	}
 }

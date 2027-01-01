@@ -59,7 +59,7 @@ Commands:
   working-memory    Daily Working Memory briefing (show|refresh|set)
   llm               Hybrid LLM operations (status|magpie|use-magpie|distill|suggest-links|feynman)
   sync              Cross-device memory sync (status|now|export|import)
-  db                Database storage maintenance (compact-vis|rehydrate-vis|restore-vis-backup|compact-sources|rehydrate-sources)
+  db                Database storage maintenance (compact-vis|rehydrate-vis|restore-vis-backup|compact-sources|rehydrate-sources|compact-content|rehydrate-content)
   config            Show or initialize ~/.smashmem/config.json (show|init|path)
   api               Inspect HTTP API (routes|spec|logs)
   mcp               Serve MCP JSON-RPC 2.0 over stdio (4-tool Lite default; --full for all tools)
@@ -740,7 +740,7 @@ func runSync(ctx context.Context, cfg config.Config, opts cliOpts, args []string
 
 func runDB(ctx context.Context, cfg config.Config, opts cliOpts, args []string) {
 	if len(args) == 0 {
-		fatalf("usage: smashmem db <compact-vis|rehydrate-vis|restore-vis-backup|compact-sources|rehydrate-sources> [flags]")
+		fatalf("usage: smashmem db <compact-vis|rehydrate-vis|restore-vis-backup|compact-sources|rehydrate-sources|compact-content|rehydrate-content> [flags]")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -891,8 +891,59 @@ func executeDBCommand(ctx context.Context, s *store.Store, sub string, rest []st
 			DryRun:            !*apply,
 			PruneOrphanChunks: *apply && *pruneOrphans,
 		})
+	case "compact-content":
+		fs := flag.NewFlagSet("db compact-content", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		apply := fs.Bool("apply", false, "Apply per-scope shared content compaction for projections and/or artifacts (default is read-only dry-run)")
+		scope := fs.String("scope", "", "Optional scope filter (empty = all scopes)")
+		target := fs.String("target", pgstore.ContentTargetAll, "Target tables: all|projections|artifacts")
+		batchSize := fs.Int("batch-size", 5000, "Rows per verified transactional batch")
+		maxRows := fs.Int("max-rows", 0, "Optional per-table cap per run (0 = all candidates)")
+		pruneOrphans := fs.Bool("prune-orphans", false, "Prune unreferenced shared body rows after compaction")
+		vacuumFull := fs.Bool("vacuum-full", false, "Run VACUUM FULL on compacted tables after compaction to reclaim OS disk space")
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		if (*pruneOrphans || *vacuumFull) && !*apply {
+			return nil, errors.New("--prune-orphans and --vacuum-full require --apply")
+		}
+		if *vacuumFull && (strings.TrimSpace(*scope) != "" || *maxRows > 0) {
+			return nil, errors.New("--vacuum-full rewrites whole tables and cannot be combined with --scope or --max-rows")
+		}
+		return s.PG().CompactHistoricalContent(ctx, pgstore.CompactContentOptions{
+			Scope:             *scope,
+			Target:            *target,
+			BatchSize:         *batchSize,
+			MaxRows:           *maxRows,
+			DryRun:            !*apply,
+			PruneOrphanBodies: *apply && *pruneOrphans,
+			VacuumFull:        *apply && *vacuumFull,
+		})
+	case "rehydrate-content":
+		fs := flag.NewFlagSet("db rehydrate-content", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		apply := fs.Bool("apply", false, "Apply verified rollback from shared content back into inline pm_projections.body / pm_hg_artifacts.body (default is dry-run)")
+		scope := fs.String("scope", "", "Optional scope filter (empty = all scopes)")
+		target := fs.String("target", pgstore.ContentTargetAll, "Target tables: all|projections|artifacts")
+		batchSize := fs.Int("batch-size", 5000, "Rows per verified transactional batch")
+		maxRows := fs.Int("max-rows", 0, "Optional per-table cap per run (0 = all candidates)")
+		pruneOrphans := fs.Bool("prune-orphans", false, "Prune unreferenced shared body rows after rehydration")
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		if *pruneOrphans && !*apply {
+			return nil, errors.New("--prune-orphans requires --apply")
+		}
+		return s.PG().RehydrateHistoricalContent(ctx, pgstore.RehydrateContentOptions{
+			Scope:             *scope,
+			Target:            *target,
+			BatchSize:         *batchSize,
+			MaxRows:           *maxRows,
+			DryRun:            !*apply,
+			PruneOrphanBodies: *apply && *pruneOrphans,
+		})
 	default:
-		return nil, fmt.Errorf("unknown db subcommand %q (expected compact-vis|rehydrate-vis|restore-vis-backup|compact-sources|rehydrate-sources)", sub)
+		return nil, fmt.Errorf("unknown db subcommand %q (expected compact-vis|rehydrate-vis|restore-vis-backup|compact-sources|rehydrate-sources|compact-content|rehydrate-content)", sub)
 	}
 }
 
