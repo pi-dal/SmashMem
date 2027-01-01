@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -49,6 +50,38 @@ type reactSessionOrbit struct {
 	members     []int
 }
 
+type reactTraceRowMeta struct {
+	rawIdx  int
+	subline string
+	isErr   bool
+}
+
+type reactInspectorCache struct {
+	key          string
+	byArtifact   map[string]int
+	byNodeID     map[string]int
+	pairedReturn map[string]string
+	pairedCall   map[string]string
+	traceRows    []reactTraceRowMeta
+}
+
+type reactLayerKey struct {
+	topoKey  string
+	styleKey string
+	zoom     float64
+	panX     float64
+	panY     float64
+	yaw      float64
+	pitch    float64
+	hovered  int
+	pw, ph   int
+	scale    float32
+	rect     ui.Rect
+	is3D     bool
+	dark     bool
+	palette  deskColors
+}
+
 type reactCanvasState struct {
 	initialized bool
 	topoKey     string
@@ -60,22 +93,32 @@ type reactCanvasState struct {
 	edges         []reactSimEdge
 	orbits        []reactSessionOrbit
 	screenPts     []projectedPoint
+	projCam       projCameraState
+	projValid     bool
 	paintMask     []uint64
 	focusedThread string
+	inspector     reactInspectorCache
 
-	panX, panY           float64
-	zoom, targetZoom     float64
-	fitZoom              float64
-	targetPanX           float64
-	targetPanY           float64
-	yaw, pitch           float64
-	targetYaw            float64
-	targetPitch          float64
-	width, height        float64
-	ready                bool
-	userInteracted       bool
-	reduceMotion         bool
-	lastFrame, lastAdv   time.Time
+	buildSeq          uint64
+	layerCanvas       *ui.Canvas
+	layerValid        bool
+	layerKey          reactLayerKey
+	layerPaintedBuild uint64
+	layerPaintedNow   time.Time
+
+	panX, panY         float64
+	zoom, targetZoom   float64
+	fitZoom            float64
+	targetPanX         float64
+	targetPanY         float64
+	yaw, pitch         float64
+	targetYaw          float64
+	targetPitch        float64
+	width, height      float64
+	ready              bool
+	userInteracted     bool
+	reduceMotion       bool
+	lastFrame, lastAdv time.Time
 
 	hovered     int
 	gesture     geGesture
@@ -129,6 +172,7 @@ func (s *reactCanvasState) sync(
 	preserveViewport bool,
 ) {
 	s.init()
+	s.buildSeq++
 	s.reduceMotion = c.Preferences().ReduceMotion || c.Instant()
 	s.dark = dark
 	focusChanged := s.focusedThread != focusedThread
@@ -137,12 +181,15 @@ func (s *reactCanvasState) sync(
 	s.is3D = is3D
 
 	hidePruned := memoryMode && !showPruned
-	key := fmt.Sprintf("%v:%s:%d:%d:%v:%d", rg.Merged, rg.Thread.ThreadID, len(rg.Sessions), len(rg.Nodes), hidePruned, len(rg.Edges))
+	key := fmt.Sprintf("%v:%s:%d:%d:%d:%d:%v:%d", rg.Merged, rg.Thread.ThreadID, rg.WindowStart, rg.WindowEnd, len(rg.Sessions), len(rg.Nodes), hidePruned, len(rg.Edges))
 	if key != s.topoKey {
 		keepCamera := preserveViewport && s.ready && s.userInteracted
 		s.rebuild(p, rg, hidePruned)
+		s.ensureInspectorCache(rg)
 		s.topoKey = key
 		s.styleKey = ""
+		s.projValid = false
+		s.layerValid = false
 		if !keepCamera {
 			s.ready = false
 			s.userInteracted = false
@@ -196,7 +243,7 @@ func (s *reactCanvasState) sync(
 	}
 
 	multi := len(s.orbits) > 1
-	eagerNodeMeasure := len(s.nodes) <= 250
+	eagerNodeMeasure := len(s.nodes) <= 120
 	for i := range s.nodes {
 		nd := &s.nodes[i]
 		nd.muted = memoryMode && !nd.data.Retained
@@ -223,13 +270,81 @@ func (s *reactCanvasState) sync(
 			nd.radius = 9.5 * scale
 		}
 
-		if eagerNodeMeasure || nd.selected || nd.hovered || (focusedThread != "" && nd.data.ThreadID == focusedThread) {
+		focusedSmallOrbit := multi && focusedThread != "" && nd.data.ThreadID == focusedThread &&
+			nd.sessionIdx >= 0 && nd.sessionIdx < len(s.orbits) && len(s.orbits[nd.sessionIdx].members) <= 80
+		singleLandmark := !multi && (nd.data.Kind == "query" || nd.data.Kind == "checkpoint" || len(nd.data.DiaryDocs) > 0)
+		if eagerNodeMeasure || nd.selected || nd.hovered || focusedSmallOrbit || singleLandmark {
 			lbl := reactShortCanvasLabel(nd.data)
 			if nd.measuredFor != lbl {
 				nd.shortLabel, nd.labelWidth = fitGraphLabel(c, lbl, 140, 12, 500)
 				nd.measuredFor = lbl
 			}
 		}
+	}
+	s.layerValid = false
+}
+
+func (s *reactCanvasState) ensureInspectorCache(rg store.ReActGraph) {
+	ikey := fmt.Sprintf("%v:%s:%d:%d:%d:%d", rg.Merged, rg.Thread.ThreadID, rg.WindowStart, rg.WindowEnd, len(rg.Nodes), len(rg.Edges))
+	if s.inspector.key == ikey {
+		return
+	}
+	byArt := make(map[string]int, len(rg.Nodes))
+	byID := make(map[string]int, len(rg.Nodes))
+	rows := make([]reactTraceRowMeta, 0, len(rg.Nodes))
+	for i := range rg.Nodes {
+		nd := &rg.Nodes[i]
+		byID[nd.ID] = i
+		if nd.ArtifactID != "" {
+			byArt[nd.ArtifactID] = i
+		}
+		if nd.Kind == "hyperedge" {
+			continue
+		}
+		isErr := false
+		if nd.Kind == "turn_result" {
+			_, _, isErr = summarizeOutput(nd.Body, 40)
+		}
+		sub := reactTraceSubline(*nd)
+		var flags []string
+		if nd.BranchState == "inactive" {
+			flags = append(flags, "Rewound branch")
+		}
+		if nd.IsMeta {
+			flags = append(flags, "Control-plane meta")
+		}
+		if nd.ChildSessionID != "" {
+			flags = append(flags, "Subagent")
+		}
+		if len(flags) > 0 {
+			prefix := strings.Join(flags, " · ")
+			if sub != "" {
+				sub = prefix + " · " + sub
+			} else {
+				sub = prefix
+			}
+		}
+		rows = append(rows, reactTraceRowMeta{
+			rawIdx:  i,
+			subline: sub,
+			isErr:   isErr,
+		})
+	}
+	pairedRet := make(map[string]string, rg.Stats.FnEdges)
+	pairedCall := make(map[string]string, rg.Stats.FnEdges)
+	for _, e := range rg.Edges {
+		if e.Kind == "function" {
+			pairedRet[e.Source] = e.Target
+			pairedCall[e.Target] = e.Source
+		}
+	}
+	s.inspector = reactInspectorCache{
+		key:          ikey,
+		byArtifact:   byArt,
+		byNodeID:     byID,
+		pairedReturn: pairedRet,
+		pairedCall:   pairedCall,
+		traceRows:    rows,
 	}
 }
 
@@ -390,9 +505,9 @@ func (s *reactCanvasState) rebuild(p deskColors, rg store.ReActGraph, hidePruned
 			memberSet[idx] = true
 		}
 
-		// Local longest-path rank within this session.
+		// Local longest-path rank within this session (allow enough passes for long sequential chains).
 		localE := orbitEdges[oi]
-		maxPasses := min(len(ob.members)+2, 32)
+		maxPasses := min(len(ob.members)+2, 512)
 		for pass := 0; pass < maxPasses; pass++ {
 			changed := false
 			for _, ei := range localE {
@@ -404,6 +519,24 @@ func (s *reactCanvasState) rebuild(p deskColors, rg store.ReActGraph, hidePruned
 			}
 			if !changed {
 				break
+			}
+		}
+		// Pull in-degree-0 prompts (e.g. later user queries) adjacent to the first step they feed
+		// so subsequent user turns sit chronologically along the arc instead of clustering at rank 0.
+		inDeg := make(map[int]int, len(ob.members))
+		minOutRank := make(map[int]int, len(ob.members))
+		for _, ei := range localE {
+			e := edges[ei]
+			inDeg[e.dstIdx]++
+			if cur, ok := minOutRank[e.srcIdx]; !ok || nodes[e.dstIdx].rank < cur {
+				minOutRank[e.srcIdx] = nodes[e.dstIdx].rank
+			}
+		}
+		for _, idx := range ob.members {
+			if inDeg[idx] == 0 {
+				if mr, ok := minOutRank[idx]; ok && mr > 1 {
+					nodes[idx].rank = mr - 1
+				}
 			}
 		}
 
@@ -435,7 +568,8 @@ func (s *reactCanvasState) rebuild(p deskColors, rg store.ReActGraph, hidePruned
 			trackGap = 24.0
 		} else {
 			span = clampF(1.75+float64(maxRank)*0.40, 2.35, 5.58)
-			innerR = clampF(92+float64(maxRank)*7.5, 108, 172)
+			maxInner := clampF(22.0*math.Sqrt(float64(len(ob.members))), 172, 380)
+			innerR = clampF(92+float64(maxRank)*7.5, 108, maxInner)
 			outerR = innerR + 58
 			trackGap = 38.0
 		}
@@ -466,9 +600,17 @@ func (s *reactCanvasState) rebuild(p deskColors, rg store.ReActGraph, hidePruned
 				case fnParent[idx] >= 0 && memberSet[fnParent[idx]]:
 					rad = radialTrack[fnParent[idx]]
 				case len(row) > 1:
-					offset := (float64(j) - float64(len(row)-1)/2) * trackGap
-					rad = outerR + offset
-					ang += (float64(j) - float64(len(row)-1)/2) * 0.06
+					center := float64(j) - float64(len(row)-1)/2
+					stepGap := trackGap
+					if float64(len(row)-1)*stepGap > 112 {
+						stepGap = 112 / float64(len(row)-1)
+					}
+					rad = outerR + center*stepGap
+					angSpan := 0.06
+					if float64(len(row)-1)*angSpan > 0.36 {
+						angSpan = 0.36 / float64(len(row)-1)
+					}
+					ang += center * angSpan
 				}
 				radialTrack[idx] = rad
 				nd.angle = ang
@@ -642,13 +784,32 @@ func (s *reactCanvasState) advance(now time.Time, w, h float64) bool {
 		}
 	}
 
+	s.ensureProjected()
+	return moving
+}
+
+func (s *reactCanvasState) ensureProjected() {
+	cam := projCameraState{
+		width:  s.width,
+		height: s.height,
+		panX:   s.panX,
+		panY:   s.panY,
+		zoom:   s.zoom,
+		yaw:    s.yaw,
+		pitch:  s.pitch,
+		is3D:   s.is3D,
+	}
+	if s.projValid && s.projCam == cam && len(s.screenPts) == len(s.nodes) {
+		return
+	}
 	if len(s.screenPts) != len(s.nodes) {
 		s.screenPts = make([]projectedPoint, len(s.nodes))
 	}
 	for i, nd := range s.nodes {
 		s.screenPts[i] = s.projectPoint(nd.x, nd.y, nd.z)
 	}
-	return moving
+	s.projCam = cam
+	s.projValid = true
 }
 
 func (s *reactCanvasState) screenRadius(i int) float64 {
@@ -671,6 +832,7 @@ func (s *reactCanvasState) screenRadius(i int) float64 {
 }
 
 func (s *reactCanvasState) hitTest(x, y float64) int {
+	s.ensureProjected()
 	best := -1
 	bestDist := math.Inf(1)
 	for i := range s.nodes {
@@ -830,7 +992,7 @@ func (s *reactCanvasState) handleInput(ev ui.InputEvent, onSelect func(nodeID, t
 
 func (s *reactCanvasState) draw(pt *ui.Painter, r ui.Rect, p deskColors) {
 	now := pt.Now()
-	if now != s.lastAdv {
+	if now != s.lastAdv || !s.ready || s.width != float64(r.W) || s.height != float64(r.H) {
 		s.lastAdv = now
 		if s.advance(now, float64(r.W), float64(r.H)) {
 			pt.AnimationFrame()
@@ -839,19 +1001,69 @@ func (s *reactCanvasState) draw(pt *ui.Painter, r ui.Rect, p deskColors) {
 	if len(s.nodes) == 0 || !s.ready {
 		return
 	}
-	if len(s.screenPts) != len(s.nodes) {
-		s.screenPts = make([]projectedPoint, len(s.nodes))
+	s.ensureProjected()
+
+	sc := pt.Scale()
+	if sc <= 0 {
+		sc = 1
 	}
-	for i, nd := range s.nodes {
-		s.screenPts[i] = s.projectPoint(nd.x, nd.y, nd.z)
+	x0 := math.Round(float64(r.X * sc))
+	y0 := math.Round(float64(r.Y * sc))
+	x1 := math.Round(float64((r.X + r.W) * sc))
+	y1 := math.Round(float64((r.Y + r.H) * sc))
+	pw := int(x1 - x0)
+	ph := int(y1 - y0)
+	if pw <= 0 || ph <= 0 {
+		return
 	}
-	pt.Clip(r, 0, func() {
-		s.paint(pt, r, p)
-	})
+
+	cw, ch := 0, 0
+	if s.layerCanvas != nil {
+		cw, ch = s.layerCanvas.Size()
+	}
+	if s.layerCanvas == nil || cw != pw || ch != ph {
+		s.layerCanvas = ui.NewCanvas(pw, ph)
+		s.layerValid = false
+	}
+
+	key := reactLayerKey{
+		topoKey:  s.topoKey,
+		styleKey: s.styleKey,
+		zoom:     s.zoom,
+		panX:     s.panX,
+		panY:     s.panY,
+		yaw:      s.yaw,
+		pitch:    s.pitch,
+		hovered:  s.hovered,
+		pw:       pw,
+		ph:       ph,
+		scale:    sc,
+		rect:     r,
+		is3D:     s.is3D,
+		dark:     s.dark,
+		palette:  p,
+	}
+	makeRoomRetry := s.layerValid && s.layerPaintedBuild == s.buildSeq && now.Equal(s.layerPaintedNow)
+	if !s.layerValid || s.layerKey != key || makeRoomRetry {
+		s.layerCanvas.Draw(pt, func(cp *ui.Painter) {
+			cp.Transform(ui.Translation(-float32(x0), -float32(y0)), 0, 0, func() {
+				sp := scaledPainter{pt: cp, sc: sc}
+				sp.Clip(r, 0, func() {
+					s.paint(sp, r, p)
+				})
+			})
+		})
+		s.layerKey = key
+		s.layerValid = true
+		s.layerPaintedBuild = s.buildSeq
+		s.layerPaintedNow = now
+	}
+	pt.Image(s.layerCanvas.Bitmap(), r, ui.FillBox)
 }
 
-func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
+func (s *reactCanvasState) paint(pt scaledPainter, r ui.Rect, p deskColors) {
 	ox, oy := float64(r.X), float64(r.Y)
+	sc := float64(pt.sc)
 	canvasBg := p.Canvas.Mix(p.Sidebar, 0.55)
 	multi := len(s.orbits) > 1
 
@@ -904,10 +1116,10 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			t := float64(i) / 4.0
 			a := s.projectPoint(midX+t*extent, midY-extent, groundZ)
 			b := s.projectPoint(midX+t*extent, midY+extent, groundZ)
-			drawSegment(pt, a.sx+ox, a.sy+oy, b.sx+ox, b.sy+oy, 0.75, gridCol)
+			drawSegmentScaled(pt, a.sx+ox, a.sy+oy, b.sx+ox, b.sy+oy, 0.75, gridCol)
 			c := s.projectPoint(midX-extent, midY+t*extent, groundZ)
 			d := s.projectPoint(midX+extent, midY+t*extent, groundZ)
-			drawSegment(pt, c.sx+ox, c.sy+oy, d.sx+ox, d.sy+oy, 0.75, gridCol)
+			drawSegmentScaled(pt, c.sx+ox, c.sy+oy, d.sx+ox, d.sy+oy, 0.75, gridCol)
 		}
 	}
 
@@ -959,9 +1171,9 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 					topX = px
 				}
 				if i == 0 {
-					halo.MoveTo(float32(px), float32(py))
+					halo.MoveTo(float32(px*sc), float32(py*sc))
 				} else {
-					halo.LineTo(float32(px), float32(py))
+					halo.LineTo(float32(px*sc), float32(py*sc))
 				}
 			}
 			halo.Close()
@@ -1028,9 +1240,9 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			}
 			gp := s.projectPoint(ob.cx+math.Cos(ang)*ob.innerRingR, ob.cy+math.Sin(ang)*ob.innerRingR, z)
 			if i == 0 {
-				guide.MoveTo(float32(gp.sx+ox), float32(gp.sy+oy))
+				guide.MoveTo(float32((gp.sx+ox)*sc), float32((gp.sy+oy)*sc))
 			} else {
-				guide.LineTo(float32(gp.sx+ox), float32(gp.sy+oy))
+				guide.LineTo(float32((gp.sx+ox)*sc), float32((gp.sy+oy)*sc))
 			}
 		}
 		pt.StrokePath(guide, 1.0, p.Border.Alpha(arcAlpha))
@@ -1066,7 +1278,7 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			} else if e.data.Kind == "function" {
 				col = p.Warn.Alpha(0.38)
 			}
-			drawSegment(pt, x0, y0, x1, y1, 0.9, col)
+			drawSegmentScaled(pt, x0, y0, x1, y1, 0.9, col)
 			continue
 		}
 
@@ -1128,9 +1340,9 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		}
 
 		path := new(ui.Path)
-		path.MoveTo(float32(x0), float32(y0))
+		path.MoveTo(float32(x0*sc), float32(y0*sc))
 		if e.data.Dashed {
-			path.Dash(0, 5, 4)
+			path.Dash(0, float32(5*sc), float32(4*sc))
 		}
 
 		switch e.data.Kind {
@@ -1139,7 +1351,7 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			midR := (src.orbitR + dst.orbitR) / 2
 			ctrlPt := s.projectPoint(ob.cx+math.Cos(midAng)*midR*1.04, ob.cy+math.Sin(midAng)*midR*1.04, (src.z+dst.z)/2)
 			cx, cy := ctrlPt.sx+ox, ctrlPt.sy+oy
-			path.QuadTo(float32(cx), float32(cy), float32(x1), float32(y1))
+			path.QuadTo(float32(cx*sc), float32(cy*sc), float32(x1*sc), float32(y1*sc))
 			pt.StrokePath(path, width, col)
 
 			if !otherSessionBlurred {
@@ -1150,9 +1362,9 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 					radB := s.screenRadius(e.dstIdx) + 3.5
 					tipX, tipY := x1-ux*radB, y1-uy*radB
 					arrow := new(ui.Path)
-					arrow.MoveTo(float32(tipX-ux*5.5-uy*3), float32(tipY-uy*5.5+ux*3))
-					arrow.LineTo(float32(tipX), float32(tipY))
-					arrow.LineTo(float32(tipX-ux*5.5+uy*3), float32(tipY-uy*5.5-ux*3))
+					arrow.MoveTo(float32((tipX-ux*5.5-uy*3)*sc), float32((tipY-uy*5.5+ux*3)*sc))
+					arrow.LineTo(float32(tipX*sc), float32(tipY*sc))
+					arrow.LineTo(float32((tipX-ux*5.5+uy*3)*sc), float32((tipY-uy*5.5-ux*3)*sc))
 					pt.StrokePath(arrow, width, col)
 				}
 			}
@@ -1165,19 +1377,19 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			mx, my := (x0+x1)/2, (y0+y1)/2
 			cx := mx + (centerX-mx)*pull
 			cy := my + (centerY-my)*pull
-			path.QuadTo(float32(cx), float32(cy), float32(x1), float32(y1))
+			path.QuadTo(float32(cx*sc), float32(cy*sc), float32(x1*sc), float32(y1*sc))
 			pt.StrokePath(path, width, col)
 
 		case "generated_output":
 			midAng := (src.angle + dst.angle) / 2
 			midR := (src.orbitR + dst.orbitR) / 2
 			ctrlPt := s.projectPoint(ob.cx+math.Cos(midAng)*midR*0.95, ob.cy+math.Sin(midAng)*midR*0.95, (src.z+dst.z)/2)
-			path.QuadTo(float32(ctrlPt.sx+ox), float32(ctrlPt.sy+oy), float32(x1), float32(y1))
+			path.QuadTo(float32((ctrlPt.sx+ox)*sc), float32((ctrlPt.sy+oy)*sc), float32(x1*sc), float32(y1*sc))
 			pt.StrokePath(path, width, col)
 
 		default:
 			mx, my := (x0+x1)/2, (y0+y1)/2
-			path.QuadTo(float32(mx), float32(my), float32(x1), float32(y1))
+			path.QuadTo(float32(mx*sc), float32(my*sc), float32(x1*sc), float32(y1*sc))
 			pt.StrokePath(path, width, col)
 		}
 	}
@@ -1271,7 +1483,7 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		if s.is3D && !nd.selected && !nd.hovered {
 			soften = float32(clampF((sp.camZ+60)/520.0*0.24, 0, 0.25))
 		}
-		drawSunbeamNode(pt, cx, cy, rad, fill, p.Ink, canvasBg, nd.selected, nd.hovered, soften)
+		drawSunbeamNodeScaled(pt, cx, cy, rad, fill, p.Ink, canvasBg, nd.selected, nd.hovered, soften)
 	}
 
 	// 3. Collision-free node thumbnail labels:
@@ -1284,37 +1496,105 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		return
 	}
 
-	placed := append([]ui.Rect(nil), orbitTitleBoxes...)
-	labelOrder := make([]int, len(s.nodes))
-	for i := range labelOrder {
-		labelOrder[i] = i
+	placed := make([]ui.Rect, 0, len(orbitTitleBoxes)+len(s.nodes)+24)
+	placed = append(placed, orbitTitleBoxes...)
+	if len(s.nodes) <= 600 {
+		for i := range s.nodes {
+			if multi && s.nodes[i].data.ThreadID != activeThread {
+				continue
+			}
+			sp := s.screenPts[i]
+			rad := float32(s.screenRadius(i)) + 1
+			placed = append(placed, ui.Rect{
+				X: float32(sp.sx+ox) - rad,
+				Y: float32(sp.sy+oy) - rad,
+				W: 2 * rad,
+				H: 2 * rad,
+			})
+		}
+	}
+	maxNodeLabelsDrawn := 48
+	if len(s.nodes) > 80 {
+		maxNodeLabelsDrawn = 12
+	}
+	drawnNodeLabels := 0
+	labelOrder := make([]int, 0, len(s.nodes))
+	for i := range s.nodes {
+		if s.nodes[i].shortLabel != "" {
+			labelOrder = append(labelOrder, i)
+		}
+	}
+	labelPriority := func(nd reactSimNode) int {
+		if nd.selected {
+			return 100
+		}
+		if nd.hovered {
+			return 80
+		}
+		if len(nd.data.DiaryDocs) > 0 || nd.data.Kind == "checkpoint" {
+			return 30
+		}
+		if nd.data.Kind == "query" {
+			return 20
+		}
+		if nd.data.Kind == "hyperedge" {
+			return 3
+		}
+		return 10
 	}
 	sort.Slice(labelOrder, func(a, b int) bool {
 		na, nb := s.nodes[labelOrder[a]], s.nodes[labelOrder[b]]
-		pa, pb := 10, 10
-		if na.selected {
-			pa = 100
-		} else if na.hovered {
-			pa = 80
-		} else if na.data.Kind == "hyperedge" {
-			pa = 3
-		}
-		if nb.selected {
-			pb = 100
-		} else if nb.hovered {
-			pb = 80
-		} else if nb.data.Kind == "hyperedge" {
-			pb = 3
-		}
+		pa, pb := labelPriority(na), labelPriority(nb)
 		if pa != pb {
 			return pa > pb
 		}
 		return na.data.Step < nb.data.Step
 	})
+	// Within each equal-priority tier, visit start, end, midpoint, quartiles, etc.
+	// so dense orbital rings get evenly distributed milestone labels around all 360°
+	// instead of clustering exclusively at the start of the arc.
+	spreadKey := func(pos, n int) uint32 {
+		if pos == 0 {
+			return 0
+		}
+		if pos == n-1 {
+			return 1
+		}
+		q := uint16(uint64(pos) * 65535 / uint64(max(1, n-1)))
+		var rev uint16
+		for b := 0; b < 16; b++ {
+			rev = (rev << 1) | (q & 1)
+			q >>= 1
+		}
+		return 2 + uint32(rev)
+	}
+	for start := 0; start < len(labelOrder); {
+		p0 := labelPriority(s.nodes[labelOrder[start]])
+		end := start + 1
+		for end < len(labelOrder) && labelPriority(s.nodes[labelOrder[end]]) == p0 {
+			end++
+		}
+		if tierLen := end - start; tierLen > 4 {
+			tier := append([]int(nil), labelOrder[start:end]...)
+			type keyed struct {
+				idx int
+				key uint32
+			}
+			ks := make([]keyed, tierLen)
+			for k, idx := range tier {
+				ks[k] = keyed{idx: idx, key: spreadKey(k, tierLen)}
+			}
+			sort.Slice(ks, func(a, b int) bool { return ks[a].key < ks[b].key })
+			for k, item := range ks {
+				labelOrder[start+k] = item.idx
+			}
+		}
+		start = end
+	}
 
 	for _, i := range labelOrder {
 		nd := s.nodes[i]
-		if nd.shortLabel == "" {
+		if !nd.selected && !nd.hovered && drawnNodeLabels >= maxNodeLabelsDrawn {
 			continue
 		}
 		if multi && nd.data.ThreadID != activeThread && !nd.hovered {
@@ -1339,19 +1619,23 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 		if nd.data.Kind == "hyperedge" {
 			lx = float32(cx-ux*(rad+18)) - nd.labelWidth/2
 			ly = float32(cy-uy*(rad+18)) - 6
-		} else if math.Abs(ux) > 0.72 && math.Abs(uy) < 0.25 {
-			if ux > 0 {
-				lx = float32(cx + rad + 8)
-			} else {
-				lx = float32(cx-rad-8) - nd.labelWidth
-			}
-			ly = float32(cy - 6.5)
 		} else {
-			lx = float32(cx) - nd.labelWidth/2
-			if uy < 0 {
-				ly = float32(cy - rad - 18)
+			clearR := rad + 10 + max(0, (ob.outerRingR-nd.orbitR)*sp.scale)
+			ax := cx + ux*clearR
+			ay := cy + uy*clearR
+			if ux >= 0.25 {
+				lx = float32(ax)
+			} else if ux <= -0.25 {
+				lx = float32(ax) - nd.labelWidth
 			} else {
-				ly = float32(cy + rad + 7)
+				lx = float32(ax) - nd.labelWidth/2
+			}
+			if uy <= -0.18 {
+				ly = float32(ay - 13)
+			} else if uy >= 0.18 {
+				ly = float32(ay)
+			} else {
+				ly = float32(ay - 6.5)
 			}
 		}
 		minLX := float32(ox + 12)
@@ -1374,6 +1658,7 @@ func (s *reactCanvasState) paint(pt *ui.Painter, r ui.Rect, p deskColors) {
 			}
 		}
 		placed = append(placed, box)
+		drawnNodeLabels++
 
 		col := p.Ink
 		weight := 500

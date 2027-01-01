@@ -32,6 +32,7 @@ type ReActNode struct {
 	ByteStart       int      `json:"byte_start,omitempty"`
 	ByteEnd         int      `json:"byte_end,omitempty"`
 	Digest          string   `json:"digest,omitempty"`
+	VisCount        int      `json:"vis_count,omitempty"`
 	VisIDs          []string `json:"vis_ids,omitempty"`
 	OutIDs          []string `json:"out_ids,omitempty"`
 	CoveredCount    int      `json:"covered_count,omitempty"`
@@ -51,6 +52,15 @@ type ReActNode struct {
 //   - function:        Tool Call -> Turn Result (F_E)
 //   - consumes_checkpoint / history_anchor: compaction checkpoint links
 //   - continues:       cross-session bridge inside the same workspace
+//
+// EffectiveVisCount returns the full |Vis(m)| cardinality even when VisIDs is bounded to a preview slice.
+func (n ReActNode) EffectiveVisCount() int {
+	if n.VisCount > len(n.VisIDs) {
+		return n.VisCount
+	}
+	return len(n.VisIDs)
+}
+
 type ReActEdge struct {
 	ID       string `json:"id"`
 	ThreadID string `json:"thread_id,omitempty"`
@@ -557,6 +567,10 @@ func (s *Store) BuildReActGraphFocused(ctx context.Context, threadID, focusProjI
 		if err == nil && callerOffset <= 0 && (ord < offset || ord >= offset+limit) {
 			offset = max(0, min(ord-limit/2, max(0, out.TotalSteps-limit)))
 		}
+	} else if callerOffset < 0 && out.TotalSteps > limit {
+		// Unfocused long-session lookup (e.g. View source on M0:<source_id> with offset=-1)
+		// defaults to the latest conclusion window rather than turn-1 boilerplate.
+		offset = out.TotalSteps - limit
 	}
 
 	if offset >= out.TotalSteps {
@@ -1024,11 +1038,17 @@ func (s *Store) BuildReActGraphFocused(ctx context.Context, threadID, focusProjI
 	out.Stats.Checkpoints = len(checkpoints)
 
 	// Build LLM Hyperedge junctions H_m: Vis(m) -> Out(m).
-	// Faithfully emit EVERY Vis(m) -> H_m hyperedge arrow in the window
-	// (matching SMASH Def. 2 and Catslog blog §04: Q -> H2, C1 -> H2, C2 -> H2, R1 -> H2, R2 -> H2).
-	// Newly visible inputs use "submitted_input"; carried-over earlier visible inputs
-	// use "context_input" so all hyperedges are shown while primary step flow stays legible.
+	// On compact sessions (<= 64 artifacts in window), emit both newly arrived
+	// "submitted_input" edges and carried-over "context_input" chords plus full VisIDs.
+	// On larger windows (> 64 artifacts), omit O(N^2) carry-over chords and bound
+	// VisIDs to the 16 most-recent inputs (recording exact cardinality in VisCount)
+	// so wire size and frame rendering stay strictly O(N).
+	compactLargeWindow := len(arts) > 64
+	const maxPreviewVisIDs = 16
 	seenInEarlierVis := map[string]bool{}
+	seenInRetainedHE := map[string]bool{}
+	prevAnyOut := ""
+	prevRetainedOut := ""
 	for idx, he := range hyperedges {
 		hid := "H:" + he.edgeID
 		nodeSet[hid] = true
@@ -1044,13 +1064,18 @@ func (s *Store) BuildReActGraphFocused(ctx context.Context, threadID, focusProjI
 				}
 			}
 		}
+		visPreview := he.vis
+		if compactLargeWindow && len(visPreview) > maxPreviewVisIDs {
+			visPreview = append([]string(nil), visPreview[len(visPreview)-maxPreviewVisIDs:]...)
+		}
 		out.Nodes = append(out.Nodes, ReActNode{
 			ID:          hid,
 			Kind:        "hyperedge",
 			Step:        he.step,
 			Title:       fmt.Sprintf("LLM %d", llmNum),
 			Subtitle:    fmt.Sprintf("Vis(%d) → Out(%d)", len(he.vis), len(he.outs)),
-			VisIDs:      he.vis,
+			VisCount:    len(he.vis),
+			VisIDs:      visPreview,
 			OutIDs:      he.outs,
 			BranchState: he.branchState,
 			Retained:    heRetained,
@@ -1073,22 +1098,47 @@ func (s *Store) BuildReActGraphFocused(ctx context.Context, threadID, focusProjI
 		for _, vid := range visInWindow {
 			if cpID, ok := cpBySummary[vid]; ok {
 				addEdge(cpID, hid, "consumes_checkpoint", "summary", false)
+				seenInEarlierVis[vid] = true
+				if heRetained {
+					seenInRetainedHE[vid] = true
+				}
 				continue
 			}
-			edgeKind := "submitted_input"
-			if seenInEarlierVis[vid] {
-				edgeKind = "context_input"
+			if !seenInEarlierVis[vid] {
+				addEdge("A:"+vid, hid, "submitted_input", "", false)
+			} else if !compactLargeWindow {
+				addEdge("A:"+vid, hid, "context_input", "", false)
+			} else if heRetained && retainedArt[vid] && !seenInRetainedHE[vid] {
+				// First retained hyperedge consuming a retained input (e.g. a user query
+				// whose initial read-only tool step was pruned in Memory mode).
+				addEdge("A:"+vid, hid, "context_input", "", false)
 			}
-			addEdge("A:"+vid, hid, edgeKind, "", false)
+		}
+		if compactLargeWindow {
+			// Chain consecutive turns in O(1) edges per hyperedge so both Session and
+			// Memory DAGs progress chronologically without O(N^2) carry-over chords.
+			if prevAnyOut != "" && nodeSet["A:"+prevAnyOut] {
+				addEdge("A:"+prevAnyOut, hid, "context_input", "", false)
+			}
+			if heRetained && prevRetainedOut != "" && prevRetainedOut != prevAnyOut && nodeSet["A:"+prevRetainedOut] {
+				addEdge("A:"+prevRetainedOut, hid, "context_input", "", false)
+			}
 		}
 		for _, vid := range visInWindow {
 			seenInEarlierVis[vid] = true
+			if heRetained {
+				seenInRetainedHE[vid] = true
+			}
 		}
 
 		// Fan out H_m to all parallel outputs Out(m) simultaneously (sibling isolation!).
 		for _, oid := range he.outs {
 			if nodeSet["A:"+oid] {
 				addEdge(hid, "A:"+oid, "generated_output", "", false)
+				prevAnyOut = oid
+				if heRetained && retainedArt[oid] {
+					prevRetainedOut = oid
+				}
 			}
 		}
 	}

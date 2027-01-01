@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -971,4 +972,192 @@ func TestSourceAndProvenanceRoutesRenderReActHypergraph(t *testing.T) {
 		t.Fatalf("manual M0 fallback unexpected: failed=%v react=%d data=%+v",
 			a.graphFailed, len(a.reactGraph.Nodes), a.graphData.Nodes)
 	}
+}
+
+func TestViewSourceDefaultsToMemoryGraphTailWindowSupportsPagingAndPrunedStepFallback(t *testing.T) {
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "view-source-memory-perf")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	const totalSteps = 600
+	var rawBuf strings.Builder
+	type span struct {
+		start, end int
+		line, body string
+	}
+	spans := make([]span, totalSteps)
+	for i := 0; i < totalSteps; i++ {
+		step := i + 1
+		var role, body string
+		switch step % 4 {
+		case 1:
+			role = "user"
+			body = fmt.Sprintf("Investigate latency on step %d.", step)
+		case 2:
+			role = "tool_call"
+			body = fmt.Sprintf("read_file {\"path\":\"internal/store/file_%d.go\"}", step)
+		case 3:
+			role = "tool_return"
+			body = fmt.Sprintf("package store // lines for step %d", step)
+		default:
+			role = "assistant"
+			body = fmt.Sprintf("Verified conclusion for turn %d.", step)
+		}
+		line := fmt.Sprintf("[%s step=%d] %s\n", role, step, body)
+		st := rawBuf.Len()
+		rawBuf.WriteString(line)
+		spans[i] = span{start: st, end: rawBuf.Len(), line: line, body: body}
+	}
+	if err := s.PG().PutSource(ctx, s.Scope(), "src-600", []byte(rawBuf.String())); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < totalSteps; i++ {
+		step := i + 1
+		pid := fmt.Sprintf("p600-%04d", step)
+		aid := fmt.Sprintf("a600-%04d", step)
+		kind := pgstore.HGMessage
+		if step%4 == 2 {
+			kind = pgstore.HGToolCall
+		} else if step%4 == 3 {
+			kind = pgstore.HGToolReturn
+		}
+		if err := s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{
+			ID: pid, Source: "src-600", Start: spans[i].start, End: spans[i].end, Body: spans[i].line,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PG().PutArtifact(ctx, s.Scope(), "sess-600", pgstore.HGArtifact{
+			ID: aid, Kind: kind, Step: step, Body: spans[i].body, ProjectionID: pid,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var vis []string
+	for i := 0; i < totalSteps; i++ {
+		step := i + 1
+		aid := fmt.Sprintf("a600-%04d", step)
+		switch step % 4 {
+		case 1, 3:
+			vis = append(vis, aid)
+		case 2:
+			retID := fmt.Sprintf("a600-%04d", step+1)
+			if err := s.PG().AppendHyperedge(ctx, s.Scope(), "sess-600", pgstore.Hyperedge{
+				ID: fmt.Sprintf("he600-%04d", step), Step: step, Vis: append([]string(nil), vis...), Out: []string{aid},
+				FnEdges: []pgstore.FnEdge{{CallID: aid, ReturnID: retID}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			vis = append(vis, aid)
+		default:
+			if err := s.PG().AppendHyperedge(ctx, s.Scope(), "sess-600", pgstore.Hyperedge{
+				ID: fmt.Sprintf("he600-%04d", step), Step: step, Vis: append([]string(nil), vis...), Out: []string{aid},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			vis = append(vis, aid)
+		}
+	}
+	if err := s.UpsertThread(ctx, store.Thread{
+		ThreadID: "pi:perf-600", SourceKind: "pi", SourceID: "src-600", SessionID: "sess-600",
+		Title: "600-step ReAct source performance test", Workspace: "/projects/SmashMem", TurnCount: totalSteps, ArtifactCount: totalSteps,
+		UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	httpSrv := api.New(cfg, s, importers.NewManager(s, cfg.Sources), llm.New(s, cfg.LLM), "16.16")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	a := newApplication(ts.URL)
+	tt := ui.NewTester(a.view, 1280, 760)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	a.refreshAll()
+	waitCondition(t, tt, func() bool { return a.online })
+
+	// 1. View source on M0:src-600 defaults to Memory Graph on the latest 240-step tail window (361..600).
+	a.openGraphNode("M0:src-600")
+	waitCondition(t, tt, func() bool { return !a.graphLoading })
+	if a.activeGraphTab() != "memory" {
+		t.Fatalf("expected View source to default to memory graph tab, got %q", a.activeGraphTab())
+	}
+	if a.reactGraph.WindowStart != 361 || a.reactGraph.WindowEnd != 600 {
+		t.Fatalf("expected 240-step tail window 361..600, got %d..%d", a.reactGraph.WindowStart, a.reactGraph.WindowEnd)
+	}
+
+	// 2. Steady-frame performance: 5 stationary frames on the 600-step session render rapidly (<180ms even with -race).
+	tStart := time.Now()
+	for range 5 {
+		tt.Frame()
+	}
+	if elapsed := time.Since(tStart); elapsed > 180*time.Millisecond {
+		t.Fatalf("5 stationary ReAct source frames took %v (want <= 180ms)", elapsed)
+	}
+	captureDir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+	savePNG(t, captureDir, "view-source-600-memory-light.png", tt)
+	checkSurface(t, tt, "view-source-600-memory-light", false)
+	tt.SetDark(true)
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+	savePNG(t, captureDir, "view-source-600-memory-dark.png", tt)
+	checkSurface(t, tt, "view-source-600-memory-dark", true)
+	tt.SetDark(false)
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+
+	// Toggling Detailed view on a 600-step session stays bounded and responsive.
+	if err := tt.Click("Detailed view"); err != nil {
+		t.Fatalf("click Detailed view on 600-step session: %v", err)
+	}
+	for range 3 {
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	savePNG(t, captureDir, "view-source-600-detailed-light.png", tt)
+	checkSurface(t, tt, "view-source-600-detailed-light", false)
+	if err := tt.Click("Detailed view"); err != nil {
+		t.Fatalf("toggle Detailed view off: %v", err)
+	}
+	tt.Advance(16 * time.Millisecond)
+	tt.Frame()
+
+	// 3. Paging backward via "Earlier steps" moves cleanly to the preceding window (121..360).
+	if err := tt.Click("Earlier steps"); err != nil {
+		t.Fatalf("click Earlier steps: %v (texts=%v)", err, tt.Texts())
+	}
+	waitCondition(t, tt, func() bool { return !a.graphLoading && a.reactGraph.WindowStart == 121 })
+	if a.reactGraph.WindowEnd != 360 || a.activeGraphTab() != "memory" {
+		t.Fatalf("expected Earlier steps to load 121..360 in memory mode, got %d..%d tab=%s",
+			a.reactGraph.WindowStart, a.reactGraph.WindowEnd, a.activeGraphTab())
+	}
+
+	// 4. Tracing a pruned read-only tool_call step (step 50 -> a600-0050, Retained=false)
+	// automatically falls back to Session mode so the traced step is immediately visible & selected.
+	a.openGraphNode(store.ExecutionNodeID("sess-600", "a600-0050"))
+	waitCondition(t, tt, func() bool { return !a.graphLoading && a.reactSelectedID == "A:a600-0050" })
+	if a.activeGraphTab() != "session" {
+		t.Fatalf("expected tracing pruned read-only step a600-0050 to auto-switch to session mode, got %q", a.activeGraphTab())
+	}
+	for range 3 {
+		tt.Advance(16 * time.Millisecond)
+		tt.Frame()
+	}
+	savePNG(t, captureDir, "view-source-600-pruned-session-light.png", tt)
+	checkSurface(t, tt, "view-source-600-pruned-session-light", false)
 }

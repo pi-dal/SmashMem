@@ -1079,7 +1079,12 @@ func (s *Server) handleReActGraph(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, g)
 		return
 	}
-	offset := queryInt(r, "offset", 0)
+	offset := 0
+	if rawOff := strings.TrimSpace(q.Get("offset")); rawOff != "" {
+		if n, err := strconv.Atoi(rawOff); err == nil {
+			offset = n
+		}
+	}
 	limit := queryInt(r, "limit", 500)
 	g, err := s.store.BuildReActGraphFocused(r.Context(), threadID, q.Get("projection_id"), mode, offset, limit)
 	if err != nil {

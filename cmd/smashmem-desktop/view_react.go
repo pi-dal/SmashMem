@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/AstraFoundry/design/packages/mygo/sunbeam"
@@ -180,7 +181,7 @@ func (a *application) renderReActCanvas(c *ui.Context, p deskColors) {
 				a.reactSelectedID = nodeID
 				if nodeID == "" {
 					a.reactFocusedThread = ""
-				} else if threadID != "" {
+				} else if threadID != "" && rg.Merged {
 					a.reactFocusedThread = threadID
 				}
 			})
@@ -287,19 +288,43 @@ func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 		targetThread = rg.Thread.ThreadID
 	}
 
-	included := make(map[string]bool, len(rg.Nodes))
-	data := flow.Data{
-		Nodes: make([]flow.Node, 0, len(rg.Nodes)),
-		Edges: make([]flow.Edge, 0, len(rg.Edges)),
-	}
-	for _, nd := range rg.Nodes {
+	const maxDetailedFlowNodes = 24
+	candIdx := make([]int, 0, len(rg.Nodes))
+	for i := range rg.Nodes {
+		nd := &rg.Nodes[i]
 		if targetThread != "" && nd.ThreadID != "" && nd.ThreadID != targetThread {
 			continue
 		}
 		if hidePruned && !nd.Retained {
 			continue
 		}
-		included[nd.ID] = true
+		candIdx = append(candIdx, i)
+	}
+	if len(candIdx) > maxDetailedFlowNodes {
+		sort.SliceStable(candIdx, func(a, b int) bool {
+			return rg.Nodes[candIdx[a]].Step < rg.Nodes[candIdx[b]].Step
+		})
+		selCandPos := -1
+		for pos, idx := range candIdx {
+			if rg.Nodes[idx].ID == a.reactSelectedID {
+				selCandPos = pos
+				break
+			}
+		}
+		start := len(candIdx) - maxDetailedFlowNodes
+		if selCandPos >= 0 {
+			start = min(max(0, selCandPos-maxDetailedFlowNodes/2), len(candIdx)-maxDetailedFlowNodes)
+		}
+		candIdx = candIdx[start : start+maxDetailedFlowNodes]
+	}
+
+	included := make(map[string]bool, len(candIdx))
+	data := flow.Data{
+		Nodes: make([]flow.Node, 0, len(candIdx)),
+		Edges: make([]flow.Edge, 0, min(len(rg.Edges), len(candIdx)*4)),
+	}
+	for _, idx := range candIdx {
+		included[rg.Nodes[idx].ID] = true
 	}
 
 	hasSel := a.reactSelectedID != "" && included[a.reactSelectedID]
@@ -341,7 +366,7 @@ func (a *application) renderDetailedReActFlow(c *ui.Context, p deskColors) {
 						Background(bg).Border(1.5, border).Children(func() {
 						components.Icon(c, lucide.Cpu()).Size(14, 14).TextColor(accent)
 						ui.Text(c, nd.Title).FontSize(12.5).FontWeight(600).TextColor(p.Ink).SingleLine()
-						ui.Text(c, fmt.Sprintf("%d→%d", len(nd.VisIDs), len(nd.OutIDs))).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine()
+						ui.Text(c, fmt.Sprintf("%d→%d", nd.EffectiveVisCount(), len(nd.OutIDs))).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine()
 					})
 					return
 				}
@@ -626,24 +651,16 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 
 	rg := a.reactGraph
 	memoryMode := a.isMemoryFilterGraph()
+	a.reactState.ensureInspectorCache(rg)
+	cache := &a.reactState.inspector
 	var sel store.ReActNode
-	byArtifact := map[string]store.ReActNode{}
-	pairedReturn := map[string]string{}
-	pairedCall := map[string]string{}
-	for _, nd := range rg.Nodes {
-		if nd.ArtifactID != "" {
-			byArtifact[nd.ArtifactID] = nd
-		}
-		if nd.ID == a.reactSelectedID {
-			sel = nd
+	if a.reactSelectedID != "" {
+		if idx, ok := cache.byNodeID[a.reactSelectedID]; ok && idx >= 0 && idx < len(rg.Nodes) {
+			sel = rg.Nodes[idx]
 		}
 	}
-	for _, e := range rg.Edges {
-		if e.Kind == "function" {
-			pairedReturn[e.Source] = e.Target
-			pairedCall[e.Target] = e.Source
-		}
-	}
+	pairedReturn := cache.pairedReturn
+	pairedCall := cache.pairedCall
 
 	if sel.ID != "" {
 		// Group 1: Selected node identity
@@ -748,18 +765,17 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 		// Group 3: Richly rendered payload / structured args / collapsible output / Vis(m)->Out(m)
 		switch {
 		case sel.Kind == "hyperedge":
+			totalVis := sel.EffectiveVisCount()
 			ui.Column(c).FillWidth().Padding(12, 14).Gap(10).Radius(12).Background(p.Well).Children(func() {
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					ui.Text(c, fmt.Sprintf("Visible context Vis(m) · %d", len(sel.VisIDs))).FontSize(12).FontWeight(500).TextColor(p.Muted)
-					for i, vid := range sel.VisIDs {
-						if i >= 12 {
-							ui.Text(c, fmt.Sprintf("+%d earlier context items", len(sel.VisIDs)-i)).FontSize(12).TextColor(p.Muted)
-							break
-						}
-						vid := vid
+					ui.Text(c, fmt.Sprintf("Visible context Vis(m) · %d", totalVis)).FontSize(12).FontWeight(500).TextColor(p.Muted)
+					shownVis := min(12, len(sel.VisIDs))
+					for i := 0; i < shownVis; i++ {
+						vid := sel.VisIDs[i]
 						label := vid
 						targetNodeID := "A:" + vid
-						if nd, ok := byArtifact[vid]; ok {
+						if idx, ok := cache.byArtifact[vid]; ok && idx >= 0 && idx < len(rg.Nodes) {
+							nd := rg.Nodes[idx]
 							label = fmt.Sprintf("#%d %s", nd.Step, reactTraceSnippet(nd))
 							targetNodeID = nd.ID
 						}
@@ -773,6 +789,9 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 							ui.Text(c, label).Font("JetBrains Mono").FontSize(12).TextColor(p.Ink).SingleLine().Ellipsis("…")
 						})
 					}
+					if totalVis > shownVis {
+						ui.Text(c, fmt.Sprintf("+%d earlier context items", totalVis-shownVis)).FontSize(12).TextColor(p.Muted)
+					}
 				})
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
 					ui.Text(c, fmt.Sprintf("Parallel outputs Out(m) · %d", len(sel.OutIDs))).FontSize(12).FontWeight(500).TextColor(p.Muted)
@@ -780,7 +799,8 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 						oid := oid
 						label := oid
 						targetNodeID := "A:" + oid
-						if nd, ok := byArtifact[oid]; ok {
+						if idx, ok := cache.byArtifact[oid]; ok && idx >= 0 && idx < len(rg.Nodes) {
+							nd := rg.Nodes[idx]
 							label = fmt.Sprintf("#%d %s", nd.Step, reactTraceSnippet(nd))
 							targetNodeID = nd.ID
 						}
@@ -1057,6 +1077,36 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 		})
 	}
 
+	if !multiMerged && rg.TotalSteps > 0 && (rg.WindowStart > 1 || rg.WindowEnd < rg.TotalSteps) {
+		winSpan := max(60, rg.WindowEnd-rg.WindowStart+1)
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+			ui.Text(c, fmt.Sprintf("Steps %d–%d of %d", rg.WindowStart, rg.WindowEnd, rg.TotalSteps)).
+				Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+			ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+				prevBtn := ui.ButtonBase(c.Key("react-win-prev")).Size(28, 28).Radius(14).Center().
+					Label("Earlier steps").Tooltip("Earlier steps").Cursor(ui.CursorPointer).
+					Disabled(rg.WindowStart <= 1).OnClick(func() { a.shiftReActWindow(-winSpan) })
+				sunbeam.Face(c, prevBtn).Children(func() {
+					col := p.Ink
+					if rg.WindowStart <= 1 {
+						col = p.Tertiary
+					}
+					ui.Icon(c, lucide.ChevronLeft()).Size(14, 14).TextColor(col)
+				})
+				nextBtn := ui.ButtonBase(c.Key("react-win-next")).Size(28, 28).Radius(14).Center().
+					Label("Later steps").Tooltip("Later steps").Cursor(ui.CursorPointer).
+					Disabled(rg.WindowEnd >= rg.TotalSteps).OnClick(func() { a.shiftReActWindow(winSpan) })
+				sunbeam.Face(c, nextBtn).Children(func() {
+					col := p.Ink
+					if rg.WindowEnd >= rg.TotalSteps {
+						col = p.Tertiary
+					}
+					ui.Icon(c, lucide.ChevronRight()).Size(14, 14).TextColor(col)
+				})
+			})
+		})
+	}
+
 	isRootView := a.graphLocation().root()
 	showSessions := isRootView && !multiMerged && (a.reactInspectorTab == "sessions" || len(rg.Nodes) == 0)
 	if isRootView && !multiMerged && len(rg.RecentThreads) > 0 {
@@ -1068,29 +1118,39 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 
 	if !showSessions {
 		hidePruned := memoryMode && !a.reactShowPruned
+		const maxInspectorTraceRows = 120
 		ui.Column(c).FillWidth().Gap(3).Children(func() {
-			for _, nd := range rg.Nodes {
-				if nd.Kind == "hyperedge" || (hidePruned && !nd.Retained) {
+			drawn := 0
+			totalMatching := 0
+			for _, tr := range cache.traceRows {
+				if tr.rawIdx < 0 || tr.rawIdx >= len(rg.Nodes) {
+					continue
+				}
+				nd := rg.Nodes[tr.rawIdx]
+				if hidePruned && !nd.Retained {
 					continue
 				}
 				if multiMerged && a.reactFocusedThread != "" && nd.ThreadID != a.reactFocusedThread {
 					continue
 				}
-				nd := nd
+				totalMatching++
+				if drawn >= maxInspectorTraceRows {
+					continue
+				}
+				drawn++
 				muted := memoryMode && !nd.Retained
 				accent := reactNodeAccent(p, nd.Kind)
-				if nd.Kind == "turn_result" {
-					if _, _, isErr := summarizeOutput(nd.Body, 40); isErr {
-						accent = p.Danger
-					}
+				if nd.Kind == "turn_result" && tr.isErr {
+					accent = p.Danger
 				}
 				if muted {
 					accent = accent.Alpha(0.35)
 				}
+				sub := tr.subline
 				row := ui.Row(c.Key("tr-"+nd.ID)).FillWidth().AlignItems(ui.Start).Padding(8, 10).Radius(10).Gap(9).
 					Focusable().Cursor(ui.CursorPointer).OnClick(func() {
 					a.reactSelectedID = nd.ID
-					if nd.ThreadID != "" {
+					if nd.ThreadID != "" && rg.Merged {
 						a.reactFocusedThread = nd.ThreadID
 					}
 				})
@@ -1110,30 +1170,15 @@ func (a *application) reactInspector(c *ui.Context, p deskColors) {
 								ui.Text(c, fmt.Sprintf("#%d", nd.Step)).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).Shrink(0)
 							}
 						})
-						sub := reactTraceSubline(nd)
-						var flags []string
-						if nd.BranchState == "inactive" {
-							flags = append(flags, "Rewound branch")
-						}
-						if nd.IsMeta {
-							flags = append(flags, "Control-plane meta")
-						}
-						if nd.ChildSessionID != "" {
-							flags = append(flags, "Subagent")
-						}
-						if len(flags) > 0 {
-							prefix := strings.Join(flags, " · ")
-							if sub != "" {
-								sub = prefix + " · " + sub
-							} else {
-								sub = prefix
-							}
-						}
 						if sub != "" {
 							ui.Text(c, sub).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine().Ellipsis("…")
 						}
 					})
 				})
+			}
+			if totalMatching > drawn {
+				ui.Text(c, fmt.Sprintf("Showing %d of %d steps in window", drawn, totalMatching)).
+					FontSize(12).TextColor(p.Muted).Padding(4, 6)
 			}
 		})
 		return

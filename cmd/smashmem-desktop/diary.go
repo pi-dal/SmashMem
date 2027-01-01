@@ -15,6 +15,7 @@ import (
 const (
 	diaryProgressiveStageLimit    = 80
 	reactProgressiveStageSessions = 16
+	reactFocusedWindowSteps       = 240
 )
 
 // Navigation keeps identifiers only. Reopening a projection must recheck both
@@ -24,9 +25,10 @@ type graphLocation struct {
 	focus, projection   string
 	selected, query     string
 	diary, anchor, step string
-	scope               string // "" (auto: Diary, fallback to Session ReAct when Diary empty), "session", "memory", or "diary"
+	scope               string // "" (auto: Diary on root, Memory on Source/Step drill-down), "session", "memory", or "diary"
 	reactThread         string
 	reactOffset         int
+	reactOffsetSet      bool
 }
 
 func (a *application) graphLocation() graphLocation {
@@ -99,10 +101,10 @@ func (a *application) activeGraphTab() string {
 	route := a.graphLocation()
 	if !route.root() {
 		if len(a.reactGraph.Nodes) > 0 {
-			if route.scope == "memory" {
-				return "memory"
+			if route.scope == "session" {
+				return "session"
 			}
-			return "session"
+			return "memory"
 		}
 		return "diary"
 	}
@@ -137,9 +139,10 @@ func (a *application) openReActSession(scope, threadID string, offset int) {
 		offset = 0
 	}
 	a.navigate(location{page: pageGraph, graph: graphLocation{
-		scope:       scope,
-		reactThread: threadID,
-		reactOffset: offset,
+		scope:          scope,
+		reactThread:    threadID,
+		reactOffset:    offset,
+		reactOffsetSet: threadID != "",
 	}})
 }
 
@@ -191,10 +194,10 @@ func resolveFocusedReActSelection(rg store.ReActGraph, route graphLocation) stri
 	return ""
 }
 
-func (a *application) loadFocusedSourceOrStep(ctx context.Context, route graphLocation) (store.ReActGraph, string, store.ThreeLayerGraph, error) {
-	mode := "session"
-	if route.scope == "memory" {
-		mode = "memory"
+func (a *application) loadFocusedSourceOrStep(ctx context.Context, route graphLocation) (store.ReActGraph, string, string, store.ThreeLayerGraph, error) {
+	mode := "memory"
+	if route.scope == "session" {
+		mode = "session"
 	}
 
 	// 1. Enforce fail-closed revision & projection admission when drilling down from a Diary/Memory entry.
@@ -204,15 +207,15 @@ func (a *application) loadFocusedSourceOrStep(ctx context.Context, route graphLo
 		if route.focus != "" {
 			m, err := a.readDiaryCtx(ctx, route.diary)
 			if err != nil {
-				return store.ReActGraph{}, "", store.ThreeLayerGraph{}, err
+				return store.ReActGraph{}, "", "", store.ThreeLayerGraph{}, err
 			}
 			if !m.Visible || m.ID != route.anchor || m.ProjectionSources[route.projection] == "" || "M0:"+m.ProjectionSources[route.projection] != route.focus {
-				return store.ReActGraph{}, "", store.ThreeLayerGraph{}, errEvidence
+				return store.ReActGraph{}, "", "", store.ThreeLayerGraph{}, errEvidence
 			}
 		} else if route.step != "" {
 			g, err := a.fetchDiaryStage(ctx, route, 200)
 			if err != nil {
-				return store.ReActGraph{}, "", store.ThreeLayerGraph{}, err
+				return store.ReActGraph{}, "", "", store.ThreeLayerGraph{}, err
 			}
 			verifiedFallback = g
 			hasVerifiedFallback = true
@@ -225,44 +228,62 @@ func (a *application) loadFocusedSourceOrStep(ctx context.Context, route graphLo
 		target = route.step
 		projID = ""
 	}
+	offset := -1
+	if route.reactOffsetSet {
+		offset = max(0, route.reactOffset)
+		projID = ""
+	}
 
-	rg, err := a.fetchReActTargetCtx(ctx, mode, target, projID, 10000)
+	rg, err := a.fetchReActWindowCtx(ctx, mode, target, projID, offset, reactFocusedWindowSteps)
 	if err != nil {
 		if isWithheldOrMissingErr(err) {
-			return store.ReActGraph{}, "", store.ThreeLayerGraph{}, errEvidence
+			return store.ReActGraph{}, "", "", store.ThreeLayerGraph{}, errEvidence
 		}
 		if isRouteNotFoundErr(err) {
 			if hasVerifiedFallback {
-				return store.ReActGraph{}, "", verifiedFallback, nil
+				return store.ReActGraph{}, "", "", verifiedFallback, nil
 			}
 			g, ferr := a.fetchDiaryStage(ctx, route, 200)
-			return store.ReActGraph{}, "", g, ferr
+			return store.ReActGraph{}, "", "", g, ferr
 		}
-		return store.ReActGraph{}, "", store.ThreeLayerGraph{}, err
+		return store.ReActGraph{}, "", "", store.ThreeLayerGraph{}, err
 	}
 
 	if len(rg.Nodes) > 0 {
-		selID := resolveFocusedReActSelection(rg, route)
-		if strings.HasPrefix(target, "E:") && selID == "" {
-			return store.ReActGraph{}, "", store.ThreeLayerGraph{}, errEvidence
+		selID := ""
+		if !route.reactOffsetSet {
+			selID = resolveFocusedReActSelection(rg, route)
+			if strings.HasPrefix(target, "E:") && selID == "" {
+				return store.ReActGraph{}, "", "", store.ThreeLayerGraph{}, errEvidence
+			}
 		}
-		return rg, selID, store.ThreeLayerGraph{}, nil
+		effectiveScope := mode
+		if route.scope == "" && selID != "" {
+			for _, nd := range rg.Nodes {
+				if nd.ID == selID && !nd.Retained {
+					effectiveScope = "session"
+					rg.Mode = "session"
+					break
+				}
+			}
+		}
+		return rg, selID, effectiveScope, store.ThreeLayerGraph{}, nil
 	}
 
 	// TotalSteps == 0: valid only for non-withdrawn standalone M0 sources without Layer-E execution artifacts.
 	if strings.HasPrefix(target, "E:") {
-		return store.ReActGraph{}, "", store.ThreeLayerGraph{}, errEvidence
+		return store.ReActGraph{}, "", "", store.ThreeLayerGraph{}, errEvidence
 	}
 	if hasVerifiedFallback {
-		return store.ReActGraph{}, "", verifiedFallback, nil
+		return store.ReActGraph{}, "", "", verifiedFallback, nil
 	}
 	g, ferr := a.fetchDiaryStage(ctx, route, 40)
-	return store.ReActGraph{}, "", g, ferr
+	return store.ReActGraph{}, "", "", g, ferr
 }
 
 func (a *application) loadDiary(ctx context.Context, request uint64, route graphLocation) {
 	if isSourceOrStepRoute(route) {
-		rg, selReActID, fallbackGraph, err := a.loadFocusedSourceOrStep(ctx, route)
+		rg, selReActID, effectiveScope, fallbackGraph, err := a.loadFocusedSourceOrStep(ctx, route)
 		a.post(func() {
 			if request != a.graphRequest || ctx.Err() != nil {
 				return
@@ -277,10 +298,13 @@ func (a *application) loadDiary(ctx context.Context, request uint64, route graph
 				return
 			}
 			if len(rg.Nodes) > 0 {
+				if a.historyIndex >= 0 && a.historyIndex < len(a.history) && a.history[a.historyIndex].graph.scope == "" {
+					a.history[a.historyIndex].graph.scope = effectiveScope
+				}
 				a.reactGraph = rg
 				a.reactState = reactCanvasState{}
 				a.reactSelectedID = selReActID
-				a.reactFocusedThread = rg.Thread.ThreadID
+				a.reactFocusedThread = ""
 				a.graphExpanding = false
 				a.graphExpandErr = ""
 				if a.booting && a.page == pageGraph {
@@ -315,7 +339,17 @@ func (a *application) loadDiary(ctx context.Context, request uint64, route graph
 		if merged {
 			stage1Sessions = reactProgressiveStageSessions
 		}
-		rg, err := a.fetchReActCtx(ctx, route.scope, route.reactThread, stage1Sessions)
+		var rg store.ReActGraph
+		var err error
+		if merged {
+			rg, err = a.fetchReActCtx(ctx, route.scope, "", stage1Sessions)
+		} else {
+			off := -1
+			if route.reactOffsetSet {
+				off = max(0, route.reactOffset)
+			}
+			rg, err = a.fetchReActWindowCtx(ctx, route.scope, route.reactThread, "", off, reactFocusedWindowSteps)
+		}
 		needsFull := err == nil && merged && (rg.HasMore || len(rg.Sessions) >= reactProgressiveStageSessions)
 		a.post(func() {
 			if request != a.graphRequest || ctx.Err() != nil {
@@ -493,27 +527,61 @@ func (a *application) expandReActFull(ctx context.Context, request uint64, mode 
 }
 
 func (a *application) fetchReActCtx(ctx context.Context, mode, threadID string, sessions int) (store.ReActGraph, error) {
-	return a.fetchReActTargetCtx(ctx, mode, threadID, "", sessions)
-}
-
-func (a *application) fetchReActTargetCtx(ctx context.Context, mode, threadID, projectionID string, sessions int) (store.ReActGraph, error) {
-	var rg store.ReActGraph
-	var path string
 	if strings.TrimSpace(threadID) == "" {
+		var rg store.ReActGraph
 		if sessions <= 0 {
 			sessions = 10000
 		}
-		path = fmt.Sprintf("/api/v1/graph/react?mode=%s&sessions=%d&per_session=12",
+		path := fmt.Sprintf("/api/v1/graph/react?mode=%s&sessions=%d&per_session=12",
 			url.QueryEscape(mode), sessions)
-	} else {
-		path = fmt.Sprintf("/api/v1/graph/react?mode=%s&limit=2000&thread_id=%s",
-			url.QueryEscape(mode), url.QueryEscape(threadID))
-		if strings.TrimSpace(projectionID) != "" {
-			path += "&projection_id=" + url.QueryEscape(strings.TrimSpace(projectionID))
-		}
+		err := a.getJSONCtx(ctx, path, &rg)
+		return rg, err
+	}
+	return a.fetchReActWindowCtx(ctx, mode, threadID, "", -1, reactFocusedWindowSteps)
+}
+
+func (a *application) fetchReActWindowCtx(ctx context.Context, mode, threadID, projectionID string, offset, limit int) (store.ReActGraph, error) {
+	var rg store.ReActGraph
+	if limit <= 0 {
+		limit = reactFocusedWindowSteps
+	}
+	path := fmt.Sprintf("/api/v1/graph/react?mode=%s&offset=%d&limit=%d&thread_id=%s",
+		url.QueryEscape(mode), offset, limit, url.QueryEscape(threadID))
+	if strings.TrimSpace(projectionID) != "" {
+		path += "&projection_id=" + url.QueryEscape(strings.TrimSpace(projectionID))
 	}
 	err := a.getJSONCtx(ctx, path, &rg)
 	return rg, err
+}
+
+func (a *application) shiftReActWindow(delta int) {
+	rg := a.reactGraph
+	if rg.Merged || rg.TotalSteps <= 0 {
+		return
+	}
+	winLen := max(1, rg.WindowEnd-rg.WindowStart+1)
+	if winLen < reactFocusedWindowSteps && rg.TotalSteps > reactFocusedWindowSteps {
+		winLen = reactFocusedWindowSteps
+	}
+	curStart := max(0, rg.WindowStart-1)
+	maxStart := max(0, rg.TotalSteps-winLen)
+	nextStart := min(max(0, curStart+delta), maxStart)
+	if nextStart == curStart {
+		return
+	}
+	h := &a.history[a.historyIndex].graph
+	h.reactOffset = nextStart
+	h.reactOffsetSet = true
+	if !h.root() {
+		if h.diary == "" && strings.HasPrefix(h.focus, "E:") && rg.Thread.SourceID != "" {
+			h.focus = "M0:" + rg.Thread.SourceID
+		}
+		if h.step != "" && rg.Thread.SourceID != "" && h.focus == "" {
+			h.focus = "M0:" + rg.Thread.SourceID
+			h.step = ""
+		}
+	}
+	a.refreshGraph()
 }
 
 func (a *application) setFocusedReActMode(scope string) {

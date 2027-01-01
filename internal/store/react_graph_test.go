@@ -1,7 +1,9 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -371,6 +373,149 @@ func TestBuildReActGraphResolvesSourceExecutionStepAndManualFallbackFailClosed(t
 	for _, target := range []string{"pi:deep", "M0:src-sess-v2", "M0:src-sess-v1", stepTarget} {
 		if _, err := s.BuildReActGraph(ctx, target, "session", 0, 20); !errors.Is(err, store.ErrSessionUnavailable) {
 			t.Fatalf("target %s should fail closed after ancestor source withdrawal, got %v", target, err)
+		}
+	}
+}
+
+func TestBuildReActGraphFocusedLargeSessionEliminatesQuadraticWireBlowupAndDefaultsTailWindow(t *testing.T) {
+	srv, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srv.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srv.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "react-large-scale")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	const totalSteps = 320
+	var rawBuf bytes.Buffer
+	type lineSpan struct {
+		start, end int
+		line       string
+	}
+	spans := make([]lineSpan, totalSteps)
+	for i := 0; i < totalSteps; i++ {
+		step := i + 1
+		role := "user"
+		if step%2 == 0 {
+			role = "assistant"
+		}
+		line := fmt.Sprintf("[%s step=%d] Step payload #%d for large session ReAct scaling check.\n", role, step, step)
+		st := rawBuf.Len()
+		rawBuf.WriteString(line)
+		spans[i] = lineSpan{start: st, end: rawBuf.Len(), line: line}
+	}
+	if err := s.PG().PutSource(ctx, s.Scope(), "src-large-320", rawBuf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+
+	var visSoFar []string
+	for i := 0; i < totalSteps; i++ {
+		step := i + 1
+		pid := fmt.Sprintf("p-lg-%04d", step)
+		aid := fmt.Sprintf("a-lg-%04d", step)
+		if err := s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{
+			ID: pid, Source: "src-large-320", Start: spans[i].start, End: spans[i].end, Body: spans[i].line,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PG().PutArtifact(ctx, s.Scope(), "sess-large-320", pgstore.HGArtifact{
+			ID: aid, Kind: pgstore.HGMessage, Step: step, Body: spans[i].line, ProjectionID: pid,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if step%2 == 1 {
+			visSoFar = append(visSoFar, aid)
+		} else {
+			visCopy := append([]string(nil), visSoFar...)
+			if err := s.PG().AppendHyperedge(ctx, s.Scope(), "sess-large-320", pgstore.Hyperedge{
+				ID: fmt.Sprintf("he-lg-%04d", step), Step: step, Vis: visCopy, Out: []string{aid},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			visSoFar = append(visSoFar, aid)
+		}
+	}
+	if err := s.UpsertThread(ctx, store.Thread{
+		ThreadID: "pi:large-320", SourceKind: "pi", SourceID: "src-large-320", SessionID: "sess-large-320",
+		Title: "Large 320-step session", Workspace: "/projects/SmashMem", TurnCount: totalSteps, ArtifactCount: totalSteps,
+		UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Auto-focus offset=-1 on unfocused M0:<source_id> lands on the latest 240 steps (81..320),
+	// records exact VisCount on every hyperedge, bounds VisIDs preview, and omits O(N^2) context_input chords.
+	rgTail, err := s.BuildReActGraphFocused(ctx, "M0:src-large-320", "", "memory", -1, 240)
+	if err != nil {
+		t.Fatalf("BuildReActGraphFocused(tail): %v", err)
+	}
+	if rgTail.WindowStart != 81 || rgTail.WindowEnd != 320 || rgTail.TotalSteps != 320 {
+		t.Fatalf("expected auto-tail window 81..320 of 320, got %d..%d of %d",
+			rgTail.WindowStart, rgTail.WindowEnd, rgTail.TotalSteps)
+	}
+	if len(rgTail.Edges) > 720 {
+		t.Fatalf("expected O(N) causal skeleton edges (<=720) for 240-step window, got %d", len(rgTail.Edges))
+	}
+	var lastHE *store.ReActNode
+	for i := range rgTail.Nodes {
+		if rgTail.Nodes[i].ID == "H:he-lg-0320" {
+			lastHE = &rgTail.Nodes[i]
+		}
+	}
+	if lastHE == nil {
+		t.Fatalf("missing final hyperedge H:he-lg-0320 in tail window")
+	}
+	if lastHE.VisCount != 319 {
+		t.Fatalf("expected exact VisCount=319 on final hyperedge, got %d", lastHE.VisCount)
+	}
+	if len(lastHE.VisIDs) > 16 || len(lastHE.VisIDs) == 0 {
+		t.Fatalf("expected bounded 1..16 VisIDs preview on large window hyperedge, got %d", len(lastHE.VisIDs))
+	}
+	rawJSON, err := json.Marshal(rgTail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rawJSON) > 350*1024 {
+		t.Fatalf("expected compact JSON (<350 KiB) for 240-step ReAct window, got %d bytes", len(rawJSON))
+	}
+
+	// 2. Providing focusProjID with offset=-1 centers around that projection (step 50 -> 1..240) instead of tail.
+	rgMid, err := s.BuildReActGraphFocused(ctx, "M0:src-large-320", "p-lg-0050", "memory", -1, 240)
+	if err != nil {
+		t.Fatalf("BuildReActGraphFocused(focusProj): %v", err)
+	}
+	if rgMid.WindowStart != 1 || rgMid.WindowEnd != 240 {
+		t.Fatalf("expected focusProj p-lg-0050 to center in 1..240, got %d..%d", rgMid.WindowStart, rgMid.WindowEnd)
+	}
+
+	// 3. Small <=64-step window preserves full VisIDs slice and context_input chords.
+	rgSmall, err := s.BuildReActGraphFocused(ctx, "M0:src-large-320", "", "session", 260, 60)
+	if err != nil {
+		t.Fatalf("BuildReActGraphFocused(small 60): %v", err)
+	}
+	hasContextInput := false
+	for _, e := range rgSmall.Edges {
+		if e.Kind == "context_input" {
+			hasContextInput = true
+			break
+		}
+	}
+	if !hasContextInput {
+		t.Fatalf("expected <=64-step window to preserve context_input chords")
+	}
+	for _, nd := range rgSmall.Nodes {
+		if nd.ID == "H:he-lg-0320" && len(nd.VisIDs) != 319 {
+			t.Fatalf("expected <=64-step window to retain full 319 VisIDs, got %d", len(nd.VisIDs))
 		}
 	}
 }
