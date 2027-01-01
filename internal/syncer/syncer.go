@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -22,10 +23,17 @@ import (
 )
 
 const (
-	BundleVersionLegacy     = 1
-	BundleVersionCompactVis = 2 // adds compact pm_hg_vis_specs / pm_hg_vis_deltas; rejected by legacy v1 readers
-	BundleVersion           = 3 // adds deduplicated M0 source chunks + manifests; rejected by v1/v2 readers
+	BundleVersionLegacy             = 1
+	BundleVersionCompactVis         = 2 // adds compact pm_hg_vis_specs / pm_hg_vis_deltas; rejected by legacy v1 readers
+	BundleVersionChunkedSources     = 3 // adds deduplicated M0 source chunks + manifests; rejected by v1/v2 readers
+	BundleVersionIncrementalSources = 4 // adds multi-source incremental sessions & versioned thread_sources; rejected by v1/v2/v3 readers
+	BundleVersion                   = BundleVersionIncrementalSources
 )
+
+// ErrSyncConflict is returned when an incoming sync bundle attempts to merge divergent
+// M0/E/D content under an existing immutable identifier. ApplyBundle refuses the bundle
+// atomically before committing so local state is never partially mixed.
+var ErrSyncConflict = errors.New("sync conflict")
 
 // Bundle is a portable, content-addressed snapshot of all three SMASH layers (M0 / E / D)
 // plus companion SmashMem tables, designed for conflict-free idempotent cross-device merging.
@@ -234,6 +242,7 @@ type ThreadSourceRow struct {
 	ThreadID  string    `json:"thread_id"`
 	SessionID string    `json:"session_id"`
 	SourceID  string    `json:"source_id"`
+	Workspace string    `json:"workspace,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -685,7 +694,9 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	if hasChunkedSources {
 		// Bump bundle version to v3 when chunked M0 sources are present so v1/v2 readers
 		// explicitly reject the bundle instead of importing empty/null pm_sources.body.
-		b.Version = BundleVersion
+		if b.Version < BundleVersionChunkedSources {
+			b.Version = BundleVersionChunkedSources
+		}
 	}
 
 	oRows, err := db.Query(ctx, `SELECT session_id, edge_id, artifact_id FROM pm_hg_out WHERE scope=$1`, scope)
@@ -810,23 +821,88 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		}
 		rows.Close()
 	}
-	if rows, err := db.Query(ctx, `SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, metadata FROM sm_threads WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r ThreadRow
-			if rows.Scan(&r.ThreadID, &r.SourceKind, &r.SourceID, &r.SessionID, &r.Title, &r.Workspace, &r.SourcePath, &r.TurnCount, &r.ArtifactCount, &r.Favorite, &r.StartedAt, &r.UpdatedAt, &r.Metadata) == nil {
-				b.Threads = append(b.Threads, r)
-			}
-		}
-		rows.Close()
+	tRows, err := db.Query(ctx, `SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, metadata FROM sm_threads WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export sm_threads: %w", err)
 	}
-	if rows, err := db.Query(ctx, `SELECT thread_id, session_id, source_id, created_at FROM sm_thread_sources WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
+	for tRows.Next() {
+		var r ThreadRow
+		if err := tRows.Scan(&r.ThreadID, &r.SourceKind, &r.SourceID, &r.SessionID, &r.Title, &r.Workspace, &r.SourcePath, &r.TurnCount, &r.ArtifactCount, &r.Favorite, &r.StartedAt, &r.UpdatedAt, &r.Metadata); err != nil {
+			tRows.Close()
+			return Bundle{}, fmt.Errorf("scan sm_threads: %w", err)
+		}
+		b.Threads = append(b.Threads, r)
+	}
+	tRows.Close()
+	if err := tRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows sm_threads: %w", err)
+	}
+	var hasThreadSourcesTbl bool
+	if err := db.QueryRow(ctx, `SELECT to_regclass('sm_thread_sources') IS NOT NULL`).Scan(&hasThreadSourcesTbl); err != nil {
+		return Bundle{}, fmt.Errorf("check sm_thread_sources table: %w", err)
+	}
+	if hasThreadSourcesTbl {
+		var hasTSWorkspace bool
+		if err := db.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_attribute
+				WHERE attrelid = 'sm_thread_sources'::regclass AND attname = 'workspace' AND NOT attisdropped
+			)`).Scan(&hasTSWorkspace); err != nil {
+			return Bundle{}, fmt.Errorf("check sm_thread_sources.workspace: %w", err)
+		}
+		tsQuery := `SELECT thread_id, session_id, source_id, ''::text, created_at FROM sm_thread_sources WHERE scope=$1 ORDER BY thread_id, session_id, source_id`
+		if hasTSWorkspace {
+			tsQuery = `SELECT thread_id, session_id, source_id, COALESCE(workspace, ''), created_at FROM sm_thread_sources WHERE scope=$1 ORDER BY thread_id, session_id, source_id`
+		}
+		tsRows, err := db.Query(ctx, tsQuery, scope)
+		if err != nil {
+			return Bundle{}, fmt.Errorf("export sm_thread_sources: %w", err)
+		}
+		var exportedTS []ThreadSourceRow
+		for tsRows.Next() {
 			var r ThreadSourceRow
-			if rows.Scan(&r.ThreadID, &r.SessionID, &r.SourceID, &r.CreatedAt) == nil {
-				b.ThreadSources = append(b.ThreadSources, r)
+			if err := tsRows.Scan(&r.ThreadID, &r.SessionID, &r.SourceID, &r.Workspace, &r.CreatedAt); err != nil {
+				tsRows.Close()
+				return Bundle{}, fmt.Errorf("scan sm_thread_sources: %w", err)
+			}
+			exportedTS = append(exportedTS, r)
+		}
+		tsRows.Close()
+		if err := tsRows.Err(); err != nil {
+			return Bundle{}, fmt.Errorf("rows sm_thread_sources: %w", err)
+		}
+
+		// Only require v4 (and carry explicit thread_sources) when multi-source incremental sessions
+		// or multi-version thread source histories exist beyond 1:1 sm_threads mirrors, keeping
+		// single-source v1/v2/v3 bundles wire-compatible with older readers.
+		threadHeadSrc := make(map[string]ThreadRow, len(b.Threads))
+		for _, tr := range b.Threads {
+			threadHeadSrc[tr.ThreadID] = tr
+		}
+		sourcesPerSession := map[string]map[string]bool{}
+		needsV4 := false
+		for _, ts := range exportedTS {
+			if ts.SessionID != "" {
+				if sourcesPerSession[ts.SessionID] == nil {
+					sourcesPerSession[ts.SessionID] = map[string]bool{}
+				}
+				sourcesPerSession[ts.SessionID][ts.SourceID] = true
+				if len(sourcesPerSession[ts.SessionID]) > 1 {
+					needsV4 = true
+				}
+			}
+			head, ok := threadHeadSrc[ts.ThreadID]
+			if !ok || head.SessionID != ts.SessionID || head.SourceID != ts.SourceID ||
+				store.NormalizeWorkspacePath(head.Workspace) != store.NormalizeWorkspacePath(ts.Workspace) {
+				needsV4 = true
 			}
 		}
-		rows.Close()
+		if needsV4 {
+			b.ThreadSources = exportedTS
+			if b.Version < BundleVersionIncrementalSources {
+				b.Version = BundleVersionIncrementalSources
+			}
+		}
 	}
 	if rows, err := db.Query(ctx, `SELECT overlay_id, name, kind, description, enabled, color FROM sm_overlays WHERE scope=$1`, scope); err == nil {
 		for rows.Next() {
@@ -887,7 +963,8 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 
 // ApplyBundle idempotently merges a peer Bundle into local PostgreSQL while preserving all SMASH immutability invariants.
 func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, error) {
-	if b.Version != BundleVersionLegacy && b.Version != BundleVersionCompactVis && b.Version != BundleVersion {
+	if b.Version != BundleVersionLegacy && b.Version != BundleVersionCompactVis &&
+		b.Version != BundleVersionChunkedSources && b.Version != BundleVersionIncrementalSources {
 		return MergeStats{}, fmt.Errorf("unsupported sync bundle version %d", b.Version)
 	}
 	if b.Version == BundleVersionLegacy && (len(b.HGVisSpecs) > 0 || len(b.HGVisDeltas) > 0) {
@@ -900,8 +977,11 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 			break
 		}
 	}
-	if b.Version < BundleVersion && hasChunkedPayload {
-		return MergeStats{}, fmt.Errorf("invalid v%d sync bundle carrying chunked M0 sources (expected version %d)", b.Version, BundleVersion)
+	if b.Version < BundleVersionChunkedSources && hasChunkedPayload {
+		return MergeStats{}, fmt.Errorf("invalid v%d sync bundle carrying chunked M0 sources (expected version >= %d)", b.Version, BundleVersionChunkedSources)
+	}
+	if b.Version < BundleVersionIncrementalSources && len(b.ThreadSources) > 0 {
+		return MergeStats{}, fmt.Errorf("invalid v%d sync bundle carrying versioned thread_sources (expected version >= %d)", b.Version, BundleVersionIncrementalSources)
 	}
 
 	// Pre-verify every chunk and every chunked source manifest before beginning DB writes.
@@ -966,6 +1046,38 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		return MergeStats{}, err
 	}
 	defer tx.Rollback(ctx)
+
+	// Acquire per-thread advisory locks in deterministic sorted order before preflighting
+	// so concurrent imports/captures and sync merges on the same thread serialize cleanly.
+	lockThreadSet := map[string]struct{}{}
+	for _, r := range b.Threads {
+		if r.ThreadID != "" {
+			lockThreadSet[r.ThreadID] = struct{}{}
+		}
+	}
+	for _, r := range b.ThreadSources {
+		if r.ThreadID != "" {
+			lockThreadSet[r.ThreadID] = struct{}{}
+		}
+	}
+	if len(lockThreadSet) > 0 {
+		lockThreads := make([]string, 0, len(lockThreadSet))
+		for tid := range lockThreadSet {
+			lockThreads = append(lockThreads, tid)
+		}
+		sort.Strings(lockThreads)
+		for _, tid := range lockThreads {
+			if err := svc.store.LockThreadTx(ctx, tx, tid); err != nil {
+				return MergeStats{}, fmt.Errorf("lock thread %s: %w", tid, err)
+			}
+		}
+	}
+
+	// Pre-write divergence verification: reject any conflicting M0/E/D records atomically
+	// BEFORE performing any writes so divergent peers never silently mix partial sessions.
+	if err := preflightBundleConflicts(ctx, tx, scope, b, hasChunkSchema, hasContentReuse); err != nil {
+		return MergeStats{}, err
+	}
 
 	var st MergeStats
 
@@ -1129,12 +1241,16 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		}
 	}
 	for _, r := range b.HGOut {
-		_, _ = tx.Exec(ctx, `INSERT INTO pm_hg_out (scope, session_id, edge_id, artifact_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
-			scope, r.SessionID, r.EdgeID, r.ArtifactID)
+		if _, err := tx.Exec(ctx, `INSERT INTO pm_hg_out (scope, session_id, edge_id, artifact_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+			scope, r.SessionID, r.EdgeID, r.ArtifactID); err != nil {
+			return st, fmt.Errorf("merge pm_hg_out %s/%s/%s: %w", r.SessionID, r.EdgeID, r.ArtifactID, err)
+		}
 	}
 	for _, r := range b.HGFnEdges {
-		_, _ = tx.Exec(ctx, `INSERT INTO pm_hg_fn_edges (scope, session_id, call_id, return_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
-			scope, r.SessionID, r.CallID, r.ReturnID)
+		if _, err := tx.Exec(ctx, `INSERT INTO pm_hg_fn_edges (scope, session_id, call_id, return_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+			scope, r.SessionID, r.CallID, r.ReturnID); err != nil {
+			return st, fmt.Errorf("merge pm_hg_fn_edges %s/%s->%s: %w", r.SessionID, r.CallID, r.ReturnID, err)
+		}
 	}
 	for _, r := range b.HGCheckpoints {
 		fr := r.FrontierRefs
@@ -1173,7 +1289,7 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 			scope, r.DocID, r.Revision, r.EID).Scan(&existingBody, &existingStatus)
 		if checkErr == nil {
 			if existingBody != r.Body || existingStatus != r.Status {
-				return st, fmt.Errorf("sync conflict on %s@%d#%s: different content for same revision", r.DocID, r.Revision, r.EID)
+				return st, fmt.Errorf("%w: pm_entries %s@%d#%s has different content for same revision", ErrSyncConflict, r.DocID, r.Revision, r.EID)
 			}
 			continue
 		}
@@ -1224,6 +1340,18 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 			ON CONFLICT (scope, doc, revision, eid) DO NOTHING`,
 			scope, r.Doc, r.Revision, r.EID, r.Title, r.UnitType, r.Importance, lbls, r.Origin, r.Favorite, r.ThreadID, r.Workspace, r.CreatedAt)
 	}
+	var hasThreadSourcesTbl bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('sm_thread_sources') IS NOT NULL`).Scan(&hasThreadSourcesTbl); err != nil {
+		return st, fmt.Errorf("check sm_thread_sources table: %w", err)
+	}
+	if len(b.ThreadSources) > 0 && !hasThreadSourcesTbl {
+		return st, fmt.Errorf("sync bundle contains %d versioned thread_sources but target database lacks sm_thread_sources; run Migrate first", len(b.ThreadSources))
+	}
+	var hasCheckpointsTbl bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('sm_ingest_checkpoints') IS NOT NULL`).Scan(&hasCheckpointsTbl); err != nil {
+		return st, fmt.Errorf("check sm_ingest_checkpoints table: %w", err)
+	}
+
 	for _, r := range b.Threads {
 		meta := r.Metadata
 		if len(meta) == 0 {
@@ -1232,22 +1360,40 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		tag, err := tx.Exec(ctx, `INSERT INTO sm_threads (scope, thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),$14)
 			ON CONFLICT (scope, thread_id) DO UPDATE SET
-				source_id=EXCLUDED.source_id, session_id=EXCLUDED.session_id, title=EXCLUDED.title, turn_count=GREATEST(sm_threads.turn_count, EXCLUDED.turn_count),
-				artifact_count=GREATEST(sm_threads.artifact_count, EXCLUDED.artifact_count), updated_at=EXCLUDED.updated_at, metadata=EXCLUDED.metadata
+				source_id=EXCLUDED.source_id, session_id=EXCLUDED.session_id, title=EXCLUDED.title,
+				workspace=EXCLUDED.workspace, source_path=EXCLUDED.source_path,
+				turn_count=EXCLUDED.turn_count, artifact_count=EXCLUDED.artifact_count,
+				updated_at=EXCLUDED.updated_at, metadata=EXCLUDED.metadata
 			WHERE EXCLUDED.updated_at > sm_threads.updated_at`,
 			scope, r.ThreadID, r.SourceKind, r.SourceID, r.SessionID, r.Title, r.Workspace, r.SourcePath,
 			r.TurnCount, r.ArtifactCount, r.Favorite, r.StartedAt, r.UpdatedAt, meta)
-		if err == nil && tag.RowsAffected() > 0 {
-			st.ThreadsMerged++
+		if err != nil {
+			return st, fmt.Errorf("merge sm_threads %s: %w", r.ThreadID, err)
 		}
-		_, _ = tx.Exec(ctx, `INSERT INTO sm_thread_sources (scope, thread_id, session_id, source_id, created_at)
-			VALUES ($1,$2,$3,$4,$5) ON CONFLICT (scope, thread_id, source_id) DO NOTHING`,
-			scope, r.ThreadID, r.SessionID, r.SourceID, r.UpdatedAt)
+		if tag.RowsAffected() > 0 {
+			st.ThreadsMerged++
+			if hasCheckpointsTbl {
+				if _, err := tx.Exec(ctx, `DELETE FROM sm_ingest_checkpoints WHERE scope=$1 AND thread_id=$2`, scope, r.ThreadID); err != nil {
+					return st, fmt.Errorf("invalidate sm_ingest_checkpoints %s: %w", r.ThreadID, err)
+				}
+			}
+		}
+		if hasThreadSourcesTbl && len(b.ThreadSources) == 0 && r.SourceID != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO sm_thread_sources (scope, thread_id, session_id, source_id, workspace, created_at)
+				VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (scope, thread_id, session_id, source_id) DO NOTHING`,
+				scope, r.ThreadID, r.SessionID, r.SourceID, store.NormalizeWorkspacePath(r.Workspace), r.UpdatedAt); err != nil {
+				return st, fmt.Errorf("merge sm_thread_sources %s/%s: %w", r.ThreadID, r.SourceID, err)
+			}
+		}
 	}
 	for _, r := range b.ThreadSources {
-		_, _ = tx.Exec(ctx, `INSERT INTO sm_thread_sources (scope, thread_id, session_id, source_id, created_at)
-			VALUES ($1,$2,$3,$4,$5) ON CONFLICT (scope, thread_id, source_id) DO NOTHING`,
-			scope, r.ThreadID, r.SessionID, r.SourceID, r.CreatedAt)
+		if _, err := tx.Exec(ctx, `INSERT INTO sm_thread_sources (scope, thread_id, session_id, source_id, workspace, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6)
+			ON CONFLICT (scope, thread_id, session_id, source_id) DO UPDATE SET
+				workspace = CASE WHEN sm_thread_sources.workspace = '' THEN EXCLUDED.workspace ELSE sm_thread_sources.workspace END`,
+			scope, r.ThreadID, r.SessionID, r.SourceID, store.NormalizeWorkspacePath(r.Workspace), r.CreatedAt); err != nil {
+			return st, fmt.Errorf("merge sm_thread_sources %s/%s/%s: %w", r.ThreadID, r.SessionID, r.SourceID, err)
+		}
 	}
 	for _, r := range b.Overlays {
 		tag, _ := tx.Exec(ctx, `INSERT INTO sm_overlays (scope, overlay_id, name, kind, description, enabled, color)

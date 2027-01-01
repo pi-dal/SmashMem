@@ -77,8 +77,8 @@ func TestSyncChunkedSourcesBundleV3RoundTripAndLegacyRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportBundle(chunked): %v", err)
 	}
-	if bundle.Version != syncer.BundleVersion {
-		t.Fatalf("expected BundleVersion %d for chunked sources, got %d", syncer.BundleVersion, bundle.Version)
+	if bundle.Version != syncer.BundleVersionChunkedSources {
+		t.Fatalf("expected BundleVersionChunkedSources %d for chunked sources, got %d", syncer.BundleVersionChunkedSources, bundle.Version)
 	}
 	if len(bundle.SourceChunks) == 0 || len(bundle.SourceManifests) == 0 {
 		t.Fatalf("expected deduplicated SourceChunks and SourceManifests in v3 bundle, got chunks=%d manifests=%d",
