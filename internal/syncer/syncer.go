@@ -61,8 +61,9 @@ type Bundle struct {
 	MemoryMeta     []MemoryMetaRow    `json:"memory_meta"`
 
 	// Companion SmashMem state
-	Threads       []ThreadRow      `json:"threads"`
-	Overlays      []OverlayRow     `json:"overlays"`
+	Threads       []ThreadRow       `json:"threads"`
+	ThreadSources []ThreadSourceRow `json:"thread_sources,omitempty"`
+	Overlays      []OverlayRow      `json:"overlays"`
 	OverlayNodes  []OverlayNodeRow `json:"overlay_nodes"`
 	OverlayEdges  []OverlayEdgeRow `json:"overlay_edges"`
 	ExtEdgeTypes  []ExtEdgeTypeRow `json:"ext_edge_types"`
@@ -227,6 +228,13 @@ type ThreadRow struct {
 	StartedAt     time.Time `json:"started_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
 	Metadata      []byte    `json:"metadata"`
+}
+
+type ThreadSourceRow struct {
+	ThreadID  string    `json:"thread_id"`
+	SessionID string    `json:"session_id"`
+	SourceID  string    `json:"source_id"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type OverlayRow struct {
@@ -811,6 +819,15 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		}
 		rows.Close()
 	}
+	if rows, err := db.Query(ctx, `SELECT thread_id, session_id, source_id, created_at FROM sm_thread_sources WHERE scope=$1`, scope); err == nil {
+		for rows.Next() {
+			var r ThreadSourceRow
+			if rows.Scan(&r.ThreadID, &r.SessionID, &r.SourceID, &r.CreatedAt) == nil {
+				b.ThreadSources = append(b.ThreadSources, r)
+			}
+		}
+		rows.Close()
+	}
 	if rows, err := db.Query(ctx, `SELECT overlay_id, name, kind, description, enabled, color FROM sm_overlays WHERE scope=$1`, scope); err == nil {
 		for rows.Next() {
 			var r OverlayRow
@@ -1215,7 +1232,7 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		tag, err := tx.Exec(ctx, `INSERT INTO sm_threads (scope, thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),$14)
 			ON CONFLICT (scope, thread_id) DO UPDATE SET
-				session_id=EXCLUDED.session_id, title=EXCLUDED.title, turn_count=GREATEST(sm_threads.turn_count, EXCLUDED.turn_count),
+				source_id=EXCLUDED.source_id, session_id=EXCLUDED.session_id, title=EXCLUDED.title, turn_count=GREATEST(sm_threads.turn_count, EXCLUDED.turn_count),
 				artifact_count=GREATEST(sm_threads.artifact_count, EXCLUDED.artifact_count), updated_at=EXCLUDED.updated_at, metadata=EXCLUDED.metadata
 			WHERE EXCLUDED.updated_at > sm_threads.updated_at`,
 			scope, r.ThreadID, r.SourceKind, r.SourceID, r.SessionID, r.Title, r.Workspace, r.SourcePath,
@@ -1223,6 +1240,14 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		if err == nil && tag.RowsAffected() > 0 {
 			st.ThreadsMerged++
 		}
+		_, _ = tx.Exec(ctx, `INSERT INTO sm_thread_sources (scope, thread_id, session_id, source_id, created_at)
+			VALUES ($1,$2,$3,$4,$5) ON CONFLICT (scope, thread_id, source_id) DO NOTHING`,
+			scope, r.ThreadID, r.SessionID, r.SourceID, r.UpdatedAt)
+	}
+	for _, r := range b.ThreadSources {
+		_, _ = tx.Exec(ctx, `INSERT INTO sm_thread_sources (scope, thread_id, session_id, source_id, created_at)
+			VALUES ($1,$2,$3,$4,$5) ON CONFLICT (scope, thread_id, source_id) DO NOTHING`,
+			scope, r.ThreadID, r.SessionID, r.SourceID, r.CreatedAt)
 	}
 	for _, r := range b.Overlays {
 		tag, _ := tx.Exec(ctx, `INSERT INTO sm_overlays (scope, overlay_id, name, kind, description, enabled, color)

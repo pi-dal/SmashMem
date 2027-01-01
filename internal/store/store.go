@@ -534,7 +534,8 @@ func (s *Store) GetMemory(ctx context.Context, doc string, rev int, eid string) 
 				(SELECT t.workspace FROM sm_threads t WHERE t.scope=e.scope AND t.thread_id=mm.thread_id AND t.workspace <> '' LIMIT 1),
 				(SELECT t.workspace FROM pm_entry_manifest em
 				 JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
-				 JOIN sm_threads t ON t.scope=p.scope AND t.source_id=p.source_id
+				 LEFT JOIN sm_thread_sources ts ON ts.scope=p.scope AND ts.source_id=p.source_id
+				 JOIN sm_threads t ON t.scope=p.scope AND (t.source_id=p.source_id OR t.thread_id=ts.thread_id)
 				 WHERE em.scope=e.scope AND em.doc_id=e.doc_id AND em.revision=e.revision AND em.eid=e.eid AND t.workspace <> ''
 				 LIMIT 1),
 				''
@@ -672,7 +673,8 @@ func (s *Store) inferMemoryWorkspace(ctx context.Context, threadID string, manif
 		_ = s.db.QueryRow(ctx, `
 			SELECT t.workspace
 			FROM pm_projections p
-			JOIN sm_threads t ON t.scope=p.scope AND t.source_id=p.source_id
+			LEFT JOIN sm_thread_sources ts ON ts.scope=p.scope AND ts.source_id=p.source_id
+			JOIN sm_threads t ON t.scope=p.scope AND (t.source_id=p.source_id OR t.thread_id=ts.thread_id)
 			WHERE p.scope=$1 AND p.projection_id = ANY($2) AND t.workspace <> ''
 			LIMIT 1`, s.scope, manifest).Scan(&ws)
 	}
@@ -820,7 +822,8 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 				FROM pm_entry_manifest em
 				JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
 				JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
-				JOIN sm_threads t ON t.scope=p.scope AND t.source_id=p.source_id
+				LEFT JOIN sm_thread_sources ts ON ts.scope=p.scope AND ts.source_id=p.source_id
+				JOIN sm_threads t ON t.scope=p.scope AND (t.source_id=p.source_id OR t.thread_id=ts.thread_id)
 				WHERE em.scope=$1 AND em.doc_id = ANY($2) AND t.workspace <> ''`, s.scope, needWSDocs)
 			if werr == nil {
 				for wrows.Next() {
@@ -1176,6 +1179,11 @@ func (s *Store) ThreadPageWithOpts(ctx context.Context, opts ThreadPageOptions) 
 	const filter = ` FROM sm_threads t
 		WHERE scope=$1
 			AND EXISTS (SELECT 1 FROM pm_sources s WHERE s.scope=t.scope AND s.source_id=t.source_id AND NOT s.withdrawn)
+			AND NOT EXISTS (
+				SELECT 1 FROM sm_thread_sources ts
+				JOIN pm_sources ws ON ws.scope=ts.scope AND ws.source_id=ts.source_id
+				WHERE ts.scope=t.scope AND ts.thread_id=t.thread_id AND ts.session_id=t.session_id AND ws.withdrawn
+			)
 			AND ($2 = '' OR source_kind = $2)
 			AND ($3 = '' OR title ILIKE $3 OR workspace ILIKE $3 OR thread_id ILIKE $3)
 			AND ($4 = false OR t.favorite = true)`

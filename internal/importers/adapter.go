@@ -126,10 +126,12 @@ type Manager struct {
 	dirs              map[string]string
 	excludeWorkspaces []string
 
-	mu       sync.RWMutex
-	adapters map[string]SessionAdapter
-	watching bool
-	stopCh   chan struct{}
+	mu                  sync.RWMutex
+	adapters            map[string]SessionAdapter
+	watching            bool
+	stopCh              chan struct{}
+	incrementalDisabled bool
+	incStats            IncrementalStats
 }
 
 // NewManager creates a Manager pre-registered with pi, codex, claude, agy, and atif adapters.
@@ -236,6 +238,64 @@ func (m *Manager) Import(ctx context.Context, sourceKind string, limitPerSource 
 				rep.Skipped++
 				continue
 			}
+
+			// Fast incremental path: when an adapter supports verified prefix-tail parsing and the file
+			// strictly grew beyond the last checkpointed prefix, parse ONLY the newly appended bytes
+			// and write ONLY suffix projections/artifacts/hyperedges.
+			if !m.isIncrementalReuseDisabled() {
+				if incAdapter, ok := a.(IncrementalSessionAdapter); ok {
+					cp, hasCP, cpErr := m.store.GetIngestCheckpointBySourceKey(ctx, a.Name(), it.SourceKey)
+					if cpErr == nil && hasCP && cp.RawBytes > 0 && it.ByteSize > cp.RawBytes {
+						inc, incOK, incParseErr := incAdapter.ParseAppend(ctx, dir, it, cp)
+						if incParseErr == nil && incOK && inc != nil {
+							if m.isExcludedWorkspace(inc.Workspace) {
+								rep.Skipped++
+								continue
+							}
+							hash := store.SHA256Hex(inc.RawBody)
+							if exists && !legacyEmptyHash && cur.ContentHash == hash && hash != "" {
+								rep.Skipped++
+								_ = m.store.PutSyncCursor(ctx, store.SyncCursor{
+									SourceKind: a.Name(), SourceKey: it.SourceKey, MtimeNs: it.MtimeNs, ByteSize: it.ByteSize, ContentHash: hash, StepCursor: cp.TurnCount + len(inc.SuffixSpans),
+								})
+								continue
+							}
+							ing, applied, ingErr := m.ingestIncrementalAppend(ctx, inc)
+							if ingErr != nil {
+								if errors.Is(ingErr, store.ErrSourceWithdrawn) {
+									rep.Skipped++
+									continue
+								}
+								rep.Errors++
+								if len(rep.ErrorMsgs) < 20 {
+									rep.ErrorMsgs = append(rep.ErrorMsgs, fmt.Sprintf("%s ingest %s: %v", a.Name(), inc.RawThreadID, ingErr))
+								}
+								continue
+							}
+							if applied {
+								processedForSource++
+								registerDelegationRefs(refMap, it.SourceKey, &NormalizedSession{
+									ThreadID:   inc.RawThreadID,
+									SourceKind: inc.SourceKind,
+									SourcePath: inc.SourcePath,
+								}, ing.sessionID, ing.lastActiveOutID)
+								_ = m.store.PutSyncCursor(ctx, store.SyncCursor{
+									SourceKind:  a.Name(),
+									SourceKey:   it.SourceKey,
+									MtimeNs:     it.MtimeNs,
+									ByteSize:    it.ByteSize,
+									ContentHash: hash,
+									StepCursor:  cp.TurnCount + len(inc.SuffixSpans),
+								})
+								rep.Imported++
+								rep.BySource[a.Name()]++
+								continue
+							}
+						}
+					}
+				}
+			}
+
 			sess, err := a.Parse(ctx, dir, it)
 			if err != nil {
 				rep.Errors++
@@ -518,30 +578,39 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 	if sess.Lifted != nil {
 		return m.ingestLiftedSession(ctx, sess)
 	}
+	piTip := extractPiParseTip(sess.Metadata)
 	totalTurns := len(sess.Turns)
 	rawBody, spans := buildCanonicalTranscript(sess)
 	sess.RawBody = rawBody
 
+	canonicalThreadID := sess.SourceKind + ":" + sess.ThreadID
 	revSuffix := store.SHA256Hex(rawBody)[:8]
 	baseSourceID := "src-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID)
 
-	// Refuse to silently resurrect a withdrawn M0 source on ordinary re-ingestion.
-	if wd, err := m.store.IsSourceWithdrawn(ctx, baseSourceID); err != nil {
-		return ingestOutcome{}, fmt.Errorf("check withdrawn source %s: %w", baseSourceID, err)
-	} else if wd {
-		return ingestOutcome{}, fmt.Errorf("%s: %w", baseSourceID, store.ErrSourceWithdrawn)
-	}
-	previous, err := m.store.ThreadSourceID(ctx, sess.SourceKind+":"+sess.ThreadID)
+	previous, err := m.store.ThreadSourceID(ctx, canonicalThreadID)
 	if err != nil {
 		return ingestOutcome{}, err
 	}
+	// Refuse to silently resurrect a withdrawn M0 source (including any reused prefix source) on ordinary re-ingestion.
+	if err := m.checkThreadSourcesNotWithdrawn(ctx, canonicalThreadID, baseSourceID, previous); err != nil {
+		return ingestOutcome{}, err
+	}
+
+	if !m.isIncrementalReuseDisabled() {
+		incOut, usedInc, hadCP, incErr := m.tryIncrementalIngestFromFull(ctx, sess, rawBody, spans, piTip)
+		if incErr != nil {
+			return ingestOutcome{}, incErr
+		}
+		if usedInc {
+			return incOut, nil
+		}
+		if hadCP {
+			m.recordIncrementalFallback()
+		}
+	}
+
 	sourceID := baseSourceID
 	if previous != "" {
-		if wd, err := m.store.IsSourceWithdrawn(ctx, previous); err != nil {
-			return ingestOutcome{}, err
-		} else if wd {
-			return ingestOutcome{}, fmt.Errorf("%s: %w", previous, store.ErrSourceWithdrawn)
-		}
 		sourceID = baseSourceID + "-" + revSuffix
 	}
 	sessionID := "sess-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID) + "-" + revSuffix
@@ -1164,7 +1233,7 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 	}
 
 	if err := m.store.UpsertThread(ctx, store.Thread{
-		ThreadID:      sess.SourceKind + ":" + sess.ThreadID,
+		ThreadID:      canonicalThreadID,
 		SourceKind:    sess.SourceKind,
 		SourceID:      sourceID,
 		SessionID:     sessionID,
@@ -1177,6 +1246,14 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 		UpdatedAt:     sess.UpdatedAt,
 		Metadata:      sess.Metadata,
 	}); err != nil {
+		return ingestOutcome{}, err
+	}
+	if err := m.store.RecordThreadSource(ctx, canonicalThreadID, sessionID, sourceID); err != nil {
+		return ingestOutcome{}, err
+	}
+	if err := m.saveFullIngestCheckpoint(ctx, sess, sourceID, sessionID, planSuffix, title, rawBody,
+		totalTurns, totalArtifacts, step, nodes, emittedEdgeIDByNode, emittedOutIDsByNode,
+		checkpointIDByNode, checkpointRev, toolOutcomes, callArtByCallKey, returnByCallKey, piTip); err != nil {
 		return ingestOutcome{}, err
 	}
 	return ingestOutcome{
@@ -1200,23 +1277,17 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 	revSuffix := store.SHA256Hex(rawBody)[:8]
 	sanThread := sanitizeID(sess.ThreadID)
 	baseSourceID := "src-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID)
+	canonicalThreadID := sess.SourceKind + ":" + sess.ThreadID
 
-	if wd, err := m.store.IsSourceWithdrawn(ctx, baseSourceID); err != nil {
-		return ingestOutcome{}, fmt.Errorf("check withdrawn source %s: %w", baseSourceID, err)
-	} else if wd {
-		return ingestOutcome{}, fmt.Errorf("%s: %w", baseSourceID, store.ErrSourceWithdrawn)
-	}
-	previous, err := m.store.ThreadSourceID(ctx, sess.SourceKind+":"+sess.ThreadID)
+	previous, err := m.store.ThreadSourceID(ctx, canonicalThreadID)
 	if err != nil {
+		return ingestOutcome{}, err
+	}
+	if err := m.checkThreadSourcesNotWithdrawn(ctx, canonicalThreadID, baseSourceID, previous); err != nil {
 		return ingestOutcome{}, err
 	}
 	sourceID := baseSourceID
 	if previous != "" {
-		if wd, err := m.store.IsSourceWithdrawn(ctx, previous); err != nil {
-			return ingestOutcome{}, err
-		} else if wd {
-			return ingestOutcome{}, fmt.Errorf("%s: %w", previous, store.ErrSourceWithdrawn)
-		}
 		sourceID = baseSourceID + "-" + revSuffix
 	}
 	sessionID := "sess-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID) + "-" + revSuffix
@@ -1668,7 +1739,7 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 	}
 
 	if err := m.store.UpsertThread(ctx, store.Thread{
-		ThreadID:      sess.SourceKind + ":" + sess.ThreadID,
+		ThreadID:      canonicalThreadID,
 		SourceKind:    sess.SourceKind,
 		SourceID:      sourceID,
 		SessionID:     sessionID,
@@ -1681,6 +1752,9 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 		UpdatedAt:     sess.UpdatedAt,
 		Metadata:      sess.Metadata,
 	}); err != nil {
+		return ingestOutcome{}, err
+	}
+	if err := m.store.RecordThreadSource(ctx, canonicalThreadID, sessionID, sourceID); err != nil {
 		return ingestOutcome{}, err
 	}
 

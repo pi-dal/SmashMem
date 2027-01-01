@@ -83,7 +83,13 @@ func (s *Store) SearchM0Paged(ctx context.Context, req M0SearchRequest) (M0Searc
 	var allowedSources map[string]bool
 	if wsFilter != "" {
 		allowedSources = map[string]bool{}
-		tRows, err := s.db.Query(ctx, `SELECT source_id, workspace FROM sm_threads WHERE scope=$1 AND workspace <> ''`, s.scope)
+		tRows, err := s.db.Query(ctx, `
+			SELECT source_id, workspace FROM sm_threads WHERE scope=$1 AND workspace <> ''
+			UNION
+			SELECT ts.source_id, t.workspace
+			FROM sm_thread_sources ts
+			JOIN sm_threads t ON t.scope = ts.scope AND t.thread_id = ts.thread_id
+			WHERE ts.scope = $1 AND t.workspace <> ''`, s.scope)
 		if err != nil {
 			return M0SearchResult{}, err
 		}

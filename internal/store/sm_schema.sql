@@ -260,3 +260,46 @@ UPDATE sm_threads
 SET list_summary = left(COALESCE(metadata->>'summary', ''), 280),
     agent_name   = left(COALESCE(metadata->>'agent_name', ''), 120)
 WHERE list_summary IS NULL OR agent_name IS NULL;
+
+-- Tracks every M0 source_id contributing to a thread (including prefix sources reused across
+-- incremental appends) so workspace-scoped M0 search, graph enrichment, and withdrawal checks stay exact.
+CREATE TABLE IF NOT EXISTS sm_thread_sources (
+    scope      TEXT NOT NULL,
+    thread_id  TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    source_id  TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, thread_id, source_id)
+);
+CREATE INDEX IF NOT EXISTS sm_thread_sources_source_idx ON sm_thread_sources (scope, source_id);
+CREATE INDEX IF NOT EXISTS sm_thread_sources_session_idx ON sm_thread_sources (scope, thread_id, session_id);
+
+INSERT INTO sm_thread_sources (scope, thread_id, session_id, source_id, created_at)
+SELECT scope, thread_id, session_id, source_id, COALESCE(updated_at, now())
+FROM sm_threads
+WHERE source_id <> ''
+ON CONFLICT (scope, thread_id, source_id) DO NOTHING;
+
+-- Per-thread incremental ingest checkpoint storing exact prefix SHA-256 verification state and Layer-E tip.
+CREATE TABLE IF NOT EXISTS sm_ingest_checkpoints (
+    scope             TEXT NOT NULL,
+    thread_id         TEXT NOT NULL,
+    source_kind       TEXT NOT NULL,
+    source_key        TEXT NOT NULL DEFAULT '',
+    source_id         TEXT NOT NULL,
+    session_id        TEXT NOT NULL,
+    plan_suffix       TEXT NOT NULL,
+    raw_bytes         BIGINT NOT NULL DEFAULT 0,
+    raw_sha256        TEXT NOT NULL DEFAULT '',
+    turn_count        INT NOT NULL DEFAULT 0,
+    artifact_count    INT NOT NULL DEFAULT 0,
+    last_step         INT NOT NULL DEFAULT 0,
+    last_entry_id     TEXT NOT NULL DEFAULT '',
+    last_emitted_edge TEXT NOT NULL DEFAULT '',
+    last_batch_key    TEXT NOT NULL DEFAULT '',
+    has_explicit_tree BOOLEAN NOT NULL DEFAULT FALSE,
+    tip_meta_json     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, thread_id)
+);
+CREATE INDEX IF NOT EXISTS sm_ingest_checkpoints_key_idx ON sm_ingest_checkpoints (scope, source_kind, source_key);

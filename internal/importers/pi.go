@@ -546,6 +546,9 @@ func (a *PiAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) (*No
 	}
 
 	step := 0
+	lastEmittedID := ""
+	var tailNoiseIDs []string
+	var tailWakeupIDs []string
 	for _, n := range nodes {
 		if n.isContextEdit {
 			sess.ContextEdits = append(sess.ContextEdits, ContextEditSpec{
@@ -558,6 +561,12 @@ func (a *PiAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) (*No
 			continue
 		}
 		if n.isFilteredNoise || len(n.turns) == 0 {
+			if lastEmittedID != "" && resolveEmittedParent(n.parentID) == lastEmittedID {
+				tailNoiseIDs = append(tailNoiseIDs, n.entryID)
+				if wakeupPromptIDs[n.entryID] {
+					tailWakeupIDs = append(tailWakeupIDs, n.entryID)
+				}
+			}
 			continue
 		}
 		rewiredParent := resolveEmittedParent(n.parentID)
@@ -572,6 +581,9 @@ func (a *PiAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) (*No
 			emittedEntries[n.entryID] = false
 			continue
 		}
+		lastEmittedID = n.entryID
+		tailNoiseIDs = nil
+		tailWakeupIDs = nil
 		for _, tr := range n.turns {
 			step++
 			tr.Step = step
@@ -586,8 +598,29 @@ func (a *PiAdapter) Parse(_ context.Context, _ string, item DiscoveredItem) (*No
 		}
 	}
 
+	hasOpenToolCalls := false
+	for cid := range seenToolCalls {
+		if _, returned := seenToolResults[cid]; !returned {
+			hasOpenToolCalls = true
+			break
+		}
+	}
+
+	lastTurnSigHash := ""
+	if lastTurnSig != "" {
+		lastTurnSigHash = store.SHA256Hex([]byte(lastTurnSig))
+	}
+
 	sess.Metadata["filtered_noise_events"] = filteredNoiseCount
 	sess.Metadata["deduplicated_events"] = dedupCount
+	sess.Metadata[internalPiParseTipKey] = piParseTip{
+		LastLinearID:      lastLinearID,
+		TailNoiseIDs:      tailNoiseIDs,
+		TailWakeupIDs:     tailWakeupIDs,
+		LastTurnSigSHA256: lastTurnSigHash,
+		AutoSeq:           autoSeq,
+		HasOpenToolCalls:  hasOpenToolCalls,
+	}
 	if sess.StartedAt.IsZero() {
 		sess.StartedAt = sess.UpdatedAt
 	}

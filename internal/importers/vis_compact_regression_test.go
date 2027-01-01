@@ -142,6 +142,9 @@ func TestCaptureConversation401AppendVisWriteAmplification(t *testing.T) {
 		}
 		s.PG().SetCompactVisDisabled(legacy)
 		mgr := importers.NewManager(s, config.SourcesConfig{})
+		// Isolate the pm_hg_vis vs pm_hg_vis_specs A/B comparison across two full snapshots
+		// (400-turn and 401-turn) without incremental prefix reuse eliding the 400-turn write.
+		mgr.SetIncrementalReuseDisabled(true)
 
 		t0 := time.Now()
 		res400, err := mgr.CaptureConversation(ctx, importers.CaptureRequest{

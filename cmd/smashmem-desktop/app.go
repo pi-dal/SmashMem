@@ -702,7 +702,7 @@ func (a *application) startLiveActivityPoller() {
 				if !a.livePollActive.Load() {
 					continue
 				}
-				var curPage, agFilter, agQuery, tid, sinceTok, curSessID string
+				var curPage, agFilter, agQuery, tid, sinceTok, curSessID, curSourceID string
 				var agDays int
 				var online, thVerified bool
 				var pageReq, threadReq uint64
@@ -720,6 +720,7 @@ func (a *application) startLiveActivityPoller() {
 					if a.selectedThread != nil {
 						tid = a.selectedThread.ThreadID
 						curSessID = a.selectedThread.SessionID
+						curSourceID = a.selectedThread.SourceID
 					}
 					close(doneSnap)
 				}
@@ -763,7 +764,7 @@ func (a *application) startLiveActivityPoller() {
 					}
 				} else if curPage == pageThreads && tid != "" && thVerified {
 					pollCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					_ = a.pollThreadActivityWithToken(pollCtx, tid, threadReq, sinceTok, curSessID)
+					_ = a.pollThreadActivityWithToken(pollCtx, tid, threadReq, sinceTok, curSessID, curSourceID)
 					cancel()
 				}
 			}
@@ -1316,13 +1317,15 @@ func isWithheldOrMissingErr(err error) bool {
 func (a *application) pollThreadActivityOnce(ctx context.Context, tid string, threadReq uint64) error {
 	sinceTok := a.threadActivityToken
 	curSessID := ""
+	curSourceID := ""
 	if a.selectedThread != nil {
 		curSessID = a.selectedThread.SessionID
+		curSourceID = a.selectedThread.SourceID
 	}
-	return a.pollThreadActivityWithToken(ctx, tid, threadReq, sinceTok, curSessID)
+	return a.pollThreadActivityWithToken(ctx, tid, threadReq, sinceTok, curSessID, curSourceID)
 }
 
-func (a *application) pollThreadActivityWithToken(ctx context.Context, tid string, threadReq uint64, sinceTok, curSessID string) error {
+func (a *application) pollThreadActivityWithToken(ctx context.Context, tid string, threadReq uint64, sinceTok, curSessID, curSourceID string) error {
 	path := fmt.Sprintf("/api/v1/threads/%s/activity?limit=40&since_token=%s",
 		url.PathEscape(tid), url.QueryEscape(sinceTok))
 	var act store.ThreadActivityResult
@@ -1351,7 +1354,9 @@ func (a *application) pollThreadActivityWithToken(ctx context.Context, tid strin
 		if !act.Unchanged {
 			a.threadSmashHits = act.SmashHits
 		}
-		if act.SessionID != "" && curSessID != "" && act.SessionID != curSessID {
+		sessionChanged := act.SessionID != "" && curSessID != "" && act.SessionID != curSessID
+		sourceChanged := act.SourceID != "" && curSourceID != "" && act.SourceID != curSourceID
+		if sessionChanged || sourceChanged {
 			a.refreshThreads()
 		}
 	})

@@ -517,6 +517,8 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 						UNION
 						SELECT t.session_id FROM sm_threads t WHERE t.scope=$1 AND $6 <> '' AND 'M0:'||t.source_id=$6 AND t.session_id <> ''
 						UNION
+						SELECT t.session_id FROM sm_thread_sources ts JOIN sm_threads t ON t.scope=ts.scope AND t.thread_id=ts.thread_id WHERE ts.scope=$1 AND $6 <> '' AND 'M0:'||ts.source_id=$6 AND t.session_id <> ''
+						UNION
 						SELECT a.session_id FROM pm_hg_artifacts a WHERE a.scope=$1 AND a.projection_id IN (SELECT projection_id FROM focus_projs)
 						UNION
 						(SELECT t.session_id FROM sm_threads t WHERE t.scope=$1 AND t.session_id <> '' ORDER BY t.updated_at DESC LIMIT 32)
@@ -537,7 +539,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 						(a.projection_id IN (SELECT projection_id FROM focus_projs)) AS in_focus_doc
 					FROM `+artTbl+` a
 					LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
-					LEFT JOIN sm_threads t ON t.scope=a.scope AND t.session_id=a.session_id AND t.source_id=p.source_id
+					LEFT JOIN sm_threads t ON t.scope=a.scope AND t.session_id=a.session_id
 					WHERE a.scope=$1
 						AND ($3 <> '' OR a.session_id IN (SELECT session_id FROM focus_sessions) OR (SELECT COUNT(*) FROM focus_sessions) = 0)
 						AND ($3='' OR strpos(lower(concat_ws(' ',a.artifact_id,a.body,a.session_id,a.kind,t.workspace,t.title,t.source_kind)),$3)>0)
