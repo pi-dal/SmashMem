@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"hash/fnv"
+	"hash/maphash"
 	"math"
 	"slices"
 	"sort"
@@ -12,6 +13,8 @@ import (
 	"github.com/oneo-me/onevra/source/components/gesture"
 	"github.com/pi-dal/smashmem/internal/store"
 )
+
+var graphHashSeed = maphash.MakeSeed()
 
 const (
 	geMinZoom        = 0.008
@@ -40,6 +43,7 @@ type graphClusterSummary struct {
 type simNode struct {
 	id, label, layer, subKind string
 	clusterKey                string
+	rawIdx                    int
 	x, y, z                   float64
 	vx, vy                    float64
 	pinned                    bool
@@ -83,12 +87,52 @@ type simCluster struct {
 	color       ui.Color
 	fittedLabel string
 	labelWidth  float32
+
+	hullProjGen uint64
+	hullOX      float64
+	hullOY      float64
+	hullScale   float32
+	hullPath    *ui.Path
+	hullTopX    float64
+	hullTopY    float64
 }
 
 type projectedPoint struct {
 	sx, sy float64
 	camZ   float64
 	scale  float64
+}
+
+type projCameraState struct {
+	posGen                        uint64
+	width, height, panX, panY     float64
+	zoom, yaw, pitch, worldRadius float64
+	is3D                          bool
+}
+
+type graphLayerKey struct {
+	topoKey  uint64
+	labelKey uint64
+	styleKey uint64
+	projGen  uint64
+	hovered  int
+	pw, ph   int
+	scale    float32
+	rect     ui.Rect
+	is3D     bool
+	dark     bool
+	palette  deskColors
+}
+
+type depthEdge struct {
+	idx  int
+	camZ float64
+}
+
+type labelCandidate struct {
+	idx      int
+	priority float64
+	force    bool
 }
 
 type geGesture uint8
@@ -102,36 +146,51 @@ const (
 )
 
 type clusterGraphState struct {
-	initialized bool
-	topoKey     uint64
-	styleKey    uint64
-	isRoot      bool
-	is3D        bool
-	dark        bool
+	initialized              bool
+	topoKey                  uint64
+	labelKey                 uint64
+	styleKey                 uint64
+	rawNodeCount             int
+	rawEdgeCount             int
+	isRoot                   bool
+	is3D                     bool
+	dark                     bool
+	hasExplicitCluster       bool
+	hasInferredEdge          bool
+	hasSpotlight             bool
+	hasSelectedOrHighlighted bool
 
-	nodes     []simNode
-	nodeIndex map[string]int
-	edges     []simEdge
-	clusters  []simCluster
-	adj       [][]int
-	paintMask []uint64
+	nodes           []simNode
+	nodeIndex       map[string]int
+	nodeRawDegree   []int
+	denseLabelNodes []int
+	edges           []simEdge
+	clusters        []simCluster
+	adj             [][]int
+	paintMask       []uint64
+
+	// World coordinate bounds (updated on layout geometry changes)
+	boundsValid            bool
+	boundsMinX, boundsMaxX float64
+	boundsMinY, boundsMaxY float64
+	boundsMinZ             float64
 
 	// 2D & 3D camera state
-	panX, panY           float64
-	zoom, targetZoom     float64
-	fitZoom              float64
-	worldRadius          float64
-	targetPanX           float64
-	targetPanY           float64
-	yaw, pitch           float64
-	targetYaw            float64
-	targetPitch          float64
-	width, height        float64
-	ready, settled       bool
-	simAlpha             float64
-	userInteracted       bool
-	lastFrame, lastAdv   time.Time
-	reduceMotion         bool
+	panX, panY         float64
+	zoom, targetZoom   float64
+	fitZoom            float64
+	worldRadius        float64
+	targetPanX         float64
+	targetPanY         float64
+	yaw, pitch         float64
+	targetYaw          float64
+	targetPitch        float64
+	width, height      float64
+	ready, settled     bool
+	simAlpha           float64
+	userInteracted     bool
+	lastFrame, lastAdv time.Time
+	reduceMotion       bool
 
 	// Hover & gesture state
 	hovered     int
@@ -145,8 +204,30 @@ type clusterGraphState struct {
 	pressClicks int
 	nav         gesture.Navigation
 
-	// Cached screen projections for hit testing
-	screenPts []projectedPoint
+	// Cached screen projections & reusable paint scratch buffers
+	posGen        uint64
+	projGen       uint64
+	projValid     bool
+	projCam       projCameraState
+	screenPts     []projectedPoint
+	hullPtsBuf    []vec2
+	placedLabels  []ui.Rect
+	clusterTitled []bool
+	labelCands    []labelCandidate
+	labelPlaced   []ui.Rect
+	depthProjGen  uint64
+	depthIsRoot   bool
+	depthClusters []int
+	depthEdges    []depthEdge
+	depthNodes    []int
+
+	// Retained offscreen GPU/raster layer invalidated on any data/style/camera/hover/rect change
+	buildSeq          uint64
+	layerCanvas       *ui.Canvas
+	layerValid        bool
+	layerKey          graphLayerKey
+	layerPaintedBuild uint64
+	layerPaintedNow   time.Time
 }
 
 func (s *clusterGraphState) init() {
@@ -222,18 +303,51 @@ func (s *clusterGraphState) NodeColor(id string) (ui.Color, bool) {
 	return ui.Color{}, false
 }
 
+func (s *clusterGraphState) isSyncedWith(g store.ThreeLayerGraph) bool {
+	return s.initialized && s.rawNodeCount == len(g.Nodes) && s.rawEdgeCount == len(g.Edges)
+}
+
+func (s *clusterGraphState) lookupRawNode(rawNodes []store.GraphNode, id string) (store.GraphNode, bool) {
+	if idx, ok := s.nodeIndex[id]; ok && idx >= 0 && idx < len(s.nodes) {
+		rawIdx := s.nodes[idx].rawIdx
+		if rawIdx >= 0 && rawIdx < len(rawNodes) && rawNodes[rawIdx].ID == id {
+			return rawNodes[rawIdx], true
+		}
+	}
+	return store.GraphNode{}, false
+}
+
+func (s *clusterGraphState) rawDegree(id string) int {
+	if idx, ok := s.nodeIndex[id]; ok && idx >= 0 && idx < len(s.nodeRawDegree) {
+		return s.nodeRawDegree[idx]
+	}
+	return 0
+}
+
+func (s *clusterGraphState) hasInferred(rawEdges []store.GraphEdge) bool {
+	if s.initialized && s.rawEdgeCount == len(rawEdges) {
+		return s.hasInferredEdge
+	}
+	for i := range rawEdges {
+		if rawEdges[i].Origin == "inferred" {
+			return true
+		}
+	}
+	return false
+}
+
 // clusterTintColor returns an 8-tone, Sunbeam warm-ink-harmonized community
 // palette derived strictly from active theme tokens so dense graphs remain
 // clearly distinguishable even when every node shares the same SubKind.
 func clusterTintColor(p deskColors, idx int) ui.Color {
 	palette := []ui.Color{
-		p.Link,                         // Slate indigo
-		p.Ok,                           // Botanical sage
-		p.Warn,                         // Warm terracotta
-		p.LayerE.Mix(p.Ok, 0.52),       // Mineral teal
-		p.Warn.Mix(p.Ok, 0.44),         // Warm ochre-olive
-		p.Link.Mix(p.Danger, 0.46),     // Plum slate
-		p.Danger.Mix(p.Warn, 0.45),     // Clay coral
+		p.Link,                     // Slate indigo
+		p.Ok,                       // Botanical sage
+		p.Warn,                     // Warm terracotta
+		p.LayerE.Mix(p.Ok, 0.52),   // Mineral teal
+		p.Warn.Mix(p.Ok, 0.44),     // Warm ochre-olive
+		p.Link.Mix(p.Danger, 0.46), // Plum slate
+		p.Danger.Mix(p.Warn, 0.45), // Clay coral
 		p.LayerE.Mix(p.Link, 0.50).Mix(p.Ink, 0.15), // Deep steel blue
 	}
 	return palette[idx%len(palette)]
@@ -245,30 +359,74 @@ func hashID(s string) uint32 {
 	return h.Sum32()
 }
 
-func topologyHash(nodes []store.GraphNode, edges []store.GraphEdge, isRoot bool) uint64 {
-	h := fnv.New64a()
+func mixHash(acc, v uint64) uint64 {
+	acc ^= v
+	acc *= 0x9e3779b97f4a7c15
+	acc = (acc ^ (acc >> 30)) * 0xbf58476d1ce4e5b9
+	return acc ^ (acc >> 27)
+}
+
+func topologyAndLabelKeys(nodes []store.GraphNode, edges []store.GraphEdge, isRoot bool) (uint64, uint64) {
+	topo := uint64(0x517cc1b727220a95)
 	if isRoot {
-		_, _ = h.Write([]byte{1})
+		topo = mixHash(topo, 1)
 	} else {
-		_, _ = h.Write([]byte{0})
+		topo = mixHash(topo, 0)
 	}
-	for _, n := range nodes {
-		_, _ = h.Write([]byte(n.ID))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(n.Layer))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(n.SubKind))
-		_, _ = h.Write([]byte{0})
+	topo = mixHash(topo, uint64(len(nodes)))
+	topo = mixHash(topo, uint64(len(edges)))
+	labels := mixHash(uint64(0x94d049bb133111eb), uint64(len(nodes)))
+
+	for i := range nodes {
+		n := &nodes[i]
+		topo = mixHash(topo, maphash.String(graphHashSeed, n.ID))
+		topo = mixHash(topo, maphash.String(graphHashSeed, n.Layer))
+		topo = mixHash(topo, maphash.String(graphHashSeed, n.SubKind))
+		if len(n.Properties) > 0 {
+			if ck, _ := n.Properties["cluster_key"].(string); ck != "" {
+				topo = mixHash(topo, maphash.String(graphHashSeed, ck))
+			} else {
+				topo = mixHash(topo, 0)
+			}
+		} else {
+			topo = mixHash(topo, 0)
+		}
+		labels = mixHash(labels, maphash.String(graphHashSeed, n.Label))
 	}
-	for _, e := range edges {
-		_, _ = h.Write([]byte(e.Source))
-		_, _ = h.Write([]byte{1})
-		_, _ = h.Write([]byte(e.Target))
-		_, _ = h.Write([]byte{1})
-		_, _ = h.Write([]byte(e.Kind))
-		_, _ = h.Write([]byte{0})
+	for i := range edges {
+		e := &edges[i]
+		topo = mixHash(topo, maphash.String(graphHashSeed, e.Source))
+		topo = mixHash(topo, maphash.String(graphHashSeed, e.Target))
+		topo = mixHash(topo, maphash.String(graphHashSeed, e.Kind))
+		if e.Origin != "" {
+			topo = mixHash(topo, maphash.String(graphHashSeed, e.Origin))
+		} else {
+			topo = mixHash(topo, 0)
+		}
+		var flags uint64
+		if e.CrossLayer {
+			flags |= 1
+		}
+		if e.PropagatesClosure {
+			flags |= 2
+		}
+		if e.Extension {
+			flags |= 4
+		}
+		topo = mixHash(topo, flags)
 	}
-	return h.Sum64()
+	if topo == 0 {
+		topo = 1
+	}
+	if labels == 0 {
+		labels = 1
+	}
+	return topo, labels
+}
+
+func topologyHash(nodes []store.GraphNode, edges []store.GraphEdge, isRoot bool) uint64 {
+	topo, _ := topologyAndLabelKeys(nodes, edges, isRoot)
+	return topo
 }
 
 // sync reconciles application graph data, clustering, styling, and mode with
@@ -287,18 +445,20 @@ func (s *clusterGraphState) sync(
 	preserveViewport bool,
 ) {
 	s.init()
+	s.buildSeq++
 	s.reduceMotion = c.Preferences().ReduceMotion || c.Instant()
 	s.dark = dark
 	modeChanged := s.is3D != is3D
 	s.is3D = is3D
 	isRoot := route.root()
 
-	key := topologyHash(g.Nodes, g.Edges, isRoot)
-	topoChanged := key != s.topoKey || len(s.nodes) != len(g.Nodes)
+	key, lKey := topologyAndLabelKeys(g.Nodes, g.Edges, isRoot)
+	topoChanged := key != s.topoKey || s.rawNodeCount != len(g.Nodes) || s.rawEdgeCount != len(g.Edges) || s.isRoot != isRoot
 	if topoChanged {
 		keepCamera := preserveViewport && s.ready && s.userInteracted
 		s.rebuildTopology(p, route, g)
 		s.topoKey = key
+		s.labelKey = lKey
 		s.isRoot = isRoot
 		if !keepCamera {
 			s.ready = false
@@ -332,93 +492,144 @@ func (s *clusterGraphState) sync(
 			s.simAlpha = 0
 		}
 		s.styleKey = 0
-	} else if modeChanged {
-		// Refit smoothly when switching between 2D and 3D so the whole
-		// constellation stays centered in the viewport.
-		s.userInteracted = false
-		if s.is3D {
-			s.targetYaw, s.targetPitch = geDefaultYaw, geDefaultPitch
-			if s.reduceMotion {
-				s.yaw, s.pitch = s.targetYaw, s.targetPitch
-			}
+	} else {
+		if lKey != s.labelKey {
+			s.updateLabelsInPlace(g.Nodes, isRoot)
+			s.labelKey = lKey
+			s.styleKey = 0
 		}
-		if s.width > 0 && s.height > 0 {
-			s.fitCamera(s.reduceMotion)
+		if modeChanged {
+			// Refit smoothly when switching between 2D and 3D so the whole
+			// constellation stays centered in the viewport.
+			s.userInteracted = false
+			if s.is3D {
+				s.targetYaw, s.targetPitch = geDefaultYaw, geDefaultPitch
+				if s.reduceMotion {
+					s.yaw, s.pitch = s.targetYaw, s.targetPitch
+				}
+			}
+			if s.width > 0 && s.height > 0 {
+				s.fitCamera(s.reduceMotion)
+			}
 		}
 	}
 
-	sk := computeGraphStyleKey(s.topoKey, selectedID, highlights, dark, isRoot, route.focus, route.diary)
+	sk := computeGraphStyleKey(s.topoKey, s.labelKey, selectedID, highlights, dark, isRoot, route.focus, route.diary)
 	if sk != s.styleKey {
 		s.applyStyling(c, p, route, selectedID, highlights)
 		s.styleKey = sk
 	}
 }
 
-func computeGraphStyleKey(topo uint64, selectedID string, highlights map[string]bool, dark, isRoot bool, focus, diary string) uint64 {
-	h := fnv.New64a()
-	var buf [8]byte
-	for i := 0; i < 8; i++ {
-		buf[i] = byte(topo >> (i * 8))
+func (s *clusterGraphState) updateLabelsInPlace(rawNodes []store.GraphNode, isRoot bool) {
+	for i := range s.nodes {
+		nd := &s.nodes[i]
+		if nd.rawIdx >= 0 && nd.rawIdx < len(rawNodes) {
+			next := rawNodes[nd.rawIdx].Label
+			if nd.label != next {
+				nd.label = next
+				nd.measuredFor = ""
+			}
+		}
 	}
-	_, _ = h.Write(buf[:])
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(selectedID))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(focus))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(diary))
-	flags := byte(0)
+	if isRoot && !s.hasExplicitCluster {
+		for ci := range s.clusters {
+			cl := &s.clusters[ci]
+			if cl.layer == "ISOLATED" || cl.hubIndex < 0 || cl.hubIndex >= len(s.nodes) {
+				continue
+			}
+			hubLabel := s.nodes[cl.hubIndex].label
+			if cl.label != hubLabel {
+				cl.label = hubLabel
+				cl.fittedLabel = ""
+				cl.labelWidth = 0
+			}
+		}
+	}
+}
+
+func computeGraphStyleKey(topo, labelKey uint64, selectedID string, highlights map[string]bool, dark, isRoot bool, focus, diary string) uint64 {
+	acc := mixHash(0x243f6a8885a308d3, topo)
+	acc = mixHash(acc, labelKey)
+	acc = mixHash(acc, maphash.String(graphHashSeed, selectedID))
+	acc = mixHash(acc, maphash.String(graphHashSeed, focus))
+	acc = mixHash(acc, maphash.String(graphHashSeed, diary))
+	var flags uint64
 	if dark {
 		flags |= 1
 	}
 	if isRoot {
 		flags |= 2
 	}
-	_, _ = h.Write([]byte{flags})
-	// Order-independent XOR/sum accumulator for highlight map.
-	var hx, hs uint64
+	acc = mixHash(acc, flags)
+	// Order-independent XOR/sum/count accumulator for highlight map.
+	var hx, hs, hc uint64
 	for id, on := range highlights {
 		if !on {
 			continue
 		}
-		v := uint64(hashID(id))
+		v := maphash.String(graphHashSeed, id)
 		hx ^= v
 		hs += v
+		hc++
 	}
-	for i := 0; i < 8; i++ {
-		buf[i] = byte((hx ^ (hs << 1)) >> (i * 8))
+	acc = mixHash(acc, hx)
+	acc = mixHash(acc, hs)
+	acc = mixHash(acc, hc)
+	if acc == 0 {
+		acc = 1
 	}
-	_, _ = h.Write(buf[:])
-	out := h.Sum64()
-	if out == 0 {
-		out = 1
-	}
-	return out
+	return acc
 }
 
 func (s *clusterGraphState) rebuildTopology(p deskColors, route graphLocation, g store.ThreeLayerGraph) {
 	nCount := len(g.Nodes)
 	index := make(map[string]int, nCount)
 	nodes := make([]simNode, 0, nCount)
-	for _, n := range g.Nodes {
-		if _, dup := index[n.ID]; dup || n.ID == "" {
+	hasExplicit := false
+	for rawI := range g.Nodes {
+		n := &g.Nodes[rawI]
+		if n.ID == "" {
+			continue
+		}
+		if prev, dup := index[n.ID]; dup {
+			nodes[prev].rawIdx = rawI
 			continue
 		}
 		index[n.ID] = len(nodes)
-		ck, _ := n.Properties["cluster_key"].(string)
+		var ck string
+		if len(n.Properties) > 0 {
+			ck, _ = n.Properties["cluster_key"].(string)
+		}
+		if ck != "" {
+			hasExplicit = true
+		}
 		nodes = append(nodes, simNode{
 			id:         n.ID,
 			label:      n.Label,
 			layer:      n.Layer,
 			subKind:    n.SubKind,
 			clusterKey: ck,
+			rawIdx:     rawI,
 		})
 	}
 	adj := make([][]int, len(nodes))
+	rawDeg := make([]int, len(nodes))
 	edges := make([]simEdge, 0, len(g.Edges))
-	for _, e := range g.Edges {
+	hasInferred := false
+	for i := range g.Edges {
+		e := &g.Edges[i]
+		if e.Origin == "inferred" {
+			hasInferred = true
+		}
 		si, ok1 := index[e.Source]
 		ti, ok2 := index[e.Target]
+		if ok1 {
+			rawDeg[si]++
+		}
+		if ok2 {
+			rawDeg[ti]++
+		}
 		if !ok1 || !ok2 || si == ti {
 			continue
 		}
@@ -436,8 +647,13 @@ func (s *clusterGraphState) rebuildTopology(p deskColors, route graphLocation, g
 		nodes[ti].degree++
 	}
 
+	s.rawNodeCount = len(g.Nodes)
+	s.rawEdgeCount = len(g.Edges)
+	s.hasExplicitCluster = hasExplicit
+	s.hasInferredEdge = hasInferred
 	s.nodes = nodes
 	s.nodeIndex = index
+	s.nodeRawDegree = rawDeg
 	s.edges = edges
 	s.adj = adj
 	s.clusters = detectClusters(p, route.root(), nodes, edges)
@@ -454,7 +670,12 @@ func (s *clusterGraphState) rebuildTopology(p deskColors, route graphLocation, g
 
 	s.seedPositions(route.root())
 	s.updateClusterGeometry()
-	s.screenPts = make([]projectedPoint, len(s.nodes))
+	s.projValid = false
+	if cap(s.screenPts) < len(s.nodes) {
+		s.screenPts = make([]projectedPoint, len(s.nodes))
+	} else {
+		s.screenPts = s.screenPts[:len(s.nodes)]
+	}
 }
 
 // detectClusters partitions nodes into cohesive, deterministic communities.
@@ -918,6 +1139,17 @@ func (s *clusterGraphState) seedPositions(isRoot bool) {
 
 func (s *clusterGraphState) updateClusterGeometry() {
 	maxWorld := 240.0
+	minX, minY, minZ := math.Inf(1), math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	for i := range s.nodes {
+		nd := &s.nodes[i]
+		minX, maxX = min(minX, nd.x), max(maxX, nd.x)
+		minY, maxY = min(minY, nd.y), max(maxY, nd.y)
+		minZ = min(minZ, nd.z)
+		if wr := math.Hypot(nd.x, nd.y); wr > maxWorld {
+			maxWorld = wr
+		}
+	}
 	for ci := range s.clusters {
 		cl := &s.clusters[ci]
 		if len(cl.members) == 0 {
@@ -925,18 +1157,17 @@ func (s *clusterGraphState) updateClusterGeometry() {
 		}
 		var sx, sy, sz float64
 		for _, idx := range cl.members {
-			sx += s.nodes[idx].x
-			sy += s.nodes[idx].y
-			sz += s.nodes[idx].z
-			if wr := math.Hypot(s.nodes[idx].x, s.nodes[idx].y); wr > maxWorld {
-				maxWorld = wr
-			}
+			nd := &s.nodes[idx]
+			sx += nd.x
+			sy += nd.y
+			sz += nd.z
 		}
 		inv := 1.0 / float64(len(cl.members))
 		cl.cx, cl.cy, cl.cz = sx*inv, sy*inv, sz*inv
 		maxR := 26.0
 		for _, idx := range cl.members {
-			d := math.Hypot(s.nodes[idx].x-cl.cx, s.nodes[idx].y-cl.cy) + 18
+			nd := &s.nodes[idx]
+			d := math.Hypot(nd.x-cl.cx, nd.y-cl.cy) + 18
 			if d > maxR {
 				maxR = d
 			}
@@ -944,6 +1175,11 @@ func (s *clusterGraphState) updateClusterGeometry() {
 		cl.radius = maxR
 	}
 	s.worldRadius = maxWorld
+	s.boundsMinX, s.boundsMaxX = minX, maxX
+	s.boundsMinY, s.boundsMaxY = minY, maxY
+	s.boundsMinZ = minZ
+	s.boundsValid = len(s.nodes) > 0
+	s.posGen++
 }
 
 // stepSimulation advances the clustered force-directed layout by one step:
@@ -1191,9 +1427,9 @@ func (s *clusterGraphState) stepSimulation() {
 }
 
 // assign3DZ computes calm, meaningful 3D Z-coordinates:
-// - Projection views stratify SMASH layers (D top, E middle, M0 foundation).
-// - Diary network clusters separate into balanced elevation constellations with
-//   harmonic smoothing along edges (similar to Nowledge Mem's Constellation scene).
+//   - Projection views stratify SMASH layers (D top, E middle, M0 foundation).
+//   - Diary network clusters separate into balanced elevation constellations with
+//     harmonic smoothing along edges (similar to Nowledge Mem's Constellation scene).
 func (s *clusterGraphState) assign3DZ(isRoot bool) {
 	n := len(s.nodes)
 	if n == 0 {
@@ -1281,6 +1517,9 @@ func (s *clusterGraphState) applyStyling(
 	highlights map[string]bool,
 ) {
 	hasSpotlight := len(highlights) > 0
+	s.hasSpotlight = hasSpotlight
+	s.hasSelectedOrHighlighted = false
+	s.denseLabelNodes = s.denseLabelNodes[:0]
 	// Refresh cluster tint colors for current light/dark mode.
 	for ci := range s.clusters {
 		cl := &s.clusters[ci]
@@ -1364,6 +1603,12 @@ func (s *clusterGraphState) applyStyling(
 		nd.fillColor = fill
 		nd.labelColor = labelCol
 		nd.diameter = size
+		if nd.selected || nd.highlighted {
+			s.hasSelectedOrHighlighted = true
+		}
+		if nd.label != "" && (nd.degree >= 4 || nd.selected || nd.highlighted) {
+			s.denseLabelNodes = append(s.denseLabelNodes, i)
+		}
 
 		// Measure labels eagerly only for small graphs or hubs/selected nodes;
 		// large graphs measure lazily inside paintDeclutteredLabels to avoid
@@ -1625,18 +1870,77 @@ func (s *clusterGraphState) advance(now time.Time, w, h float64) bool {
 		}
 	}
 
-	// Update cached screen positions for rendering and hit testing.
-	if len(s.screenPts) != len(s.nodes) {
-		s.screenPts = make([]projectedPoint, len(s.nodes))
-	}
-	for i, nd := range s.nodes {
-		s.screenPts[i] = s.projectPoint(nd.x, nd.y, nd.z)
-	}
+	// Update cached screen positions for rendering and hit testing when camera or layout moved.
+	s.ensureProjected()
 	return moving
 }
 
+func (s *clusterGraphState) currentProjCamera() projCameraState {
+	return projCameraState{
+		posGen:      s.posGen,
+		width:       s.width,
+		height:      s.height,
+		panX:        s.panX,
+		panY:        s.panY,
+		zoom:        s.zoom,
+		yaw:         s.yaw,
+		pitch:       s.pitch,
+		worldRadius: s.worldRadius,
+		is3D:        s.is3D,
+	}
+}
+
+func (s *clusterGraphState) ensureProjected() {
+	n := len(s.nodes)
+	cam := s.currentProjCamera()
+	if s.projValid && len(s.screenPts) == n && s.projCam == cam {
+		return
+	}
+	if cap(s.screenPts) < n {
+		s.screenPts = make([]projectedPoint, n)
+	} else {
+		s.screenPts = s.screenPts[:n]
+	}
+	cx, cy := s.width/2+s.panX, s.height/2+s.panY
+	zoom := s.zoom
+	if !s.is3D {
+		for i := range s.nodes {
+			nd := &s.nodes[i]
+			s.screenPts[i] = projectedPoint{
+				sx:    cx + nd.x*zoom,
+				sy:    cy + nd.y*zoom,
+				camZ:  0,
+				scale: zoom,
+			}
+		}
+	} else {
+		cosY, sinY := math.Cos(s.yaw), math.Sin(s.yaw)
+		cosP, sinP := math.Cos(s.pitch), math.Sin(s.pitch)
+		focal := math.Max(geFocalLength, s.worldRadius*2.2)
+		minDenom := focal * 0.22
+		for i := range s.nodes {
+			nd := &s.nodes[i]
+			rx := nd.x*cosY - nd.y*sinY
+			ry := nd.x*sinY + nd.y*cosY
+			camY := ry*sinP + nd.z*cosP
+			camZ := ry*cosP - nd.z*sinP
+			persp := focal / math.Max(minDenom, focal+camZ)
+			sc := zoom * persp
+			s.screenPts[i] = projectedPoint{
+				sx:    cx + rx*sc,
+				sy:    cy - camY*sc,
+				camZ:  camZ,
+				scale: sc,
+			}
+		}
+	}
+	s.projCam = cam
+	s.projValid = true
+	s.projGen++
+}
+
 func (s *clusterGraphState) nodeScreenRadius(i int) float64 {
-	nd := s.nodes[i]
+	nd := &s.nodes[i]
 	r := float64(nd.diameter) / 2.0
 	if s.is3D {
 		pt := s.screenPts[i]
@@ -1662,6 +1966,9 @@ func (s *clusterGraphState) nodeScreenRadius(i int) float64 {
 }
 
 func (s *clusterGraphState) hitTest(x, y float64) int {
+	if s.ready && s.width > 0 && s.height > 0 {
+		s.ensureProjected()
+	}
 	best := -1
 	bestZ := math.Inf(1)
 	bestDist := math.Inf(1)
@@ -1670,8 +1977,13 @@ func (s *clusterGraphState) hitTest(x, y float64) int {
 			break
 		}
 		pt := s.screenPts[i]
+		dx := x - pt.sx
+		dy := y - pt.sy
+		if dx < -36 || dx > 36 || dy < -36 || dy > 36 {
+			continue
+		}
 		r := math.Max(10.0, s.nodeScreenRadius(i)+3)
-		d := math.Hypot(x-pt.sx, y-pt.sy)
+		d := math.Hypot(dx, dy)
 		if d > r {
 			continue
 		}
@@ -1787,6 +2099,8 @@ func (s *clusterGraphState) handleInput(ev ui.InputEvent, onSelect, onOpen func(
 				nd.pinned = true
 				nd.x = (x - s.width/2 - s.panX) / s.zoom
 				nd.y = (y - s.height/2 - s.panY) / s.zoom
+				s.boundsValid = false
+				s.posGen++
 				s.simAlpha = max(s.simAlpha, 0.25)
 				s.settled = false
 			}
@@ -1834,9 +2148,64 @@ func (s *clusterGraphState) handleInput(ev ui.InputEvent, onSelect, onOpen func(
 	return false
 }
 
-func (s *clusterGraphState) draw(pt *ui.Painter, r ui.Rect, p deskColors) {
+type scaledPainter struct {
+	pt *ui.Painter
+	sc float32
+}
+
+func (sp scaledPainter) Clip(r ui.Rect, radius float32, fn func()) {
+	if sp.sc == 1 {
+		sp.pt.Clip(r, radius, fn)
+		return
+	}
+	sp.pt.Clip(ui.Rect{X: r.X * sp.sc, Y: r.Y * sp.sc, W: r.W * sp.sc, H: r.H * sp.sc}, radius*sp.sc, fn)
+}
+
+func (sp scaledPainter) Fill(r ui.Rect, c ui.Color, radius float32) {
+	if sp.sc == 1 {
+		sp.pt.Fill(r, c, radius)
+		return
+	}
+	sp.pt.Fill(ui.Rect{X: r.X * sp.sc, Y: r.Y * sp.sc, W: r.W * sp.sc, H: r.H * sp.sc}, c, radius*sp.sc)
+}
+
+func (sp scaledPainter) FillGradient(r ui.Rect, g ui.LinearGradient, radius float32) {
+	if sp.sc == 1 {
+		sp.pt.FillGradient(r, g, radius)
+		return
+	}
+	sp.pt.FillGradient(ui.Rect{X: r.X * sp.sc, Y: r.Y * sp.sc, W: r.W * sp.sc, H: r.H * sp.sc}, g, radius*sp.sc)
+}
+
+func (sp scaledPainter) Transform(t ui.Transform, ox, oy float32, fn func()) {
+	if sp.sc == 1 {
+		sp.pt.Transform(t, ox, oy, fn)
+		return
+	}
+	sp.pt.Transform(t, ox*sp.sc, oy*sp.sc, fn)
+}
+
+func (sp scaledPainter) FillPath(path *ui.Path, c ui.Color) {
+	sp.pt.FillPath(path, c)
+}
+
+func (sp scaledPainter) StrokePath(path *ui.Path, width float32, c ui.Color) {
+	sp.pt.StrokePath(path, width*sp.sc, c)
+}
+
+func (sp scaledPainter) RichText(x, y, maxWidth float32, spans ...ui.Span) {
+	if sp.sc == 1 {
+		sp.pt.RichText(x, y, maxWidth, spans...)
+		return
+	}
+	sp.pt.Transform(ui.Scaling(sp.sc, sp.sc), 0, 0, func() {
+		sp.pt.RichText(x, y, maxWidth, spans...)
+	})
+}
+
+func (s *clusterGraphState) drawDirect(pt *ui.Painter, r ui.Rect, p deskColors) {
 	now := pt.Now()
-	if now != s.lastAdv {
+	if now != s.lastAdv || !s.ready || s.width != float64(r.W) || s.height != float64(r.H) {
 		s.lastAdv = now
 		if s.advance(now, float64(r.W), float64(r.H)) {
 			pt.AnimationFrame()
@@ -1845,24 +2214,108 @@ func (s *clusterGraphState) draw(pt *ui.Painter, r ui.Rect, p deskColors) {
 	if len(s.nodes) == 0 || !s.ready {
 		return
 	}
-	pt.Clip(r, 0, func() {
+	sp := scaledPainter{pt: pt, sc: 1}
+	sp.Clip(r, 0, func() {
 		if s.is3D {
-			s.paint3D(pt, r, p)
+			s.paint3D(sp, r, p)
 		} else {
-			s.paint2D(pt, r, p)
+			s.paint2D(sp, r, p)
 		}
 	})
 }
 
+func (s *clusterGraphState) draw(pt *ui.Painter, r ui.Rect, p deskColors) {
+	now := pt.Now()
+	if now != s.lastAdv || !s.ready || s.width != float64(r.W) || s.height != float64(r.H) {
+		s.lastAdv = now
+		if s.advance(now, float64(r.W), float64(r.H)) {
+			pt.AnimationFrame()
+		}
+	}
+	if len(s.nodes) == 0 || !s.ready {
+		return
+	}
+	s.ensureProjected()
+
+	sc := pt.Scale()
+	if sc <= 0 {
+		sc = 1
+	}
+	x0 := math.Round(float64(r.X * sc))
+	y0 := math.Round(float64(r.Y * sc))
+	x1 := math.Round(float64((r.X + r.W) * sc))
+	y1 := math.Round(float64((r.Y + r.H) * sc))
+	pw := int(x1 - x0)
+	ph := int(y1 - y0)
+	if pw <= 0 || ph <= 0 {
+		return
+	}
+
+	cw, ch := 0, 0
+	if s.layerCanvas != nil {
+		cw, ch = s.layerCanvas.Size()
+	}
+	if s.layerCanvas == nil || cw != pw || ch != ph {
+		s.layerCanvas = ui.NewCanvas(pw, ph)
+		s.layerValid = false
+	}
+
+	key := graphLayerKey{
+		topoKey:  s.topoKey,
+		labelKey: s.labelKey,
+		styleKey: s.styleKey,
+		projGen:  s.projGen,
+		hovered:  s.hovered,
+		pw:       pw,
+		ph:       ph,
+		scale:    sc,
+		rect:     r,
+		is3D:     s.is3D,
+		dark:     s.dark,
+		palette:  p,
+	}
+	// If mygo's engine.makeRoom enlarged a full glyph/mask atlas and is re-painting
+	// the exact same frame pass (same buildSeq and timestamp as when layerCanvas just drew),
+	// redraw layerCanvas so masks/glyphs dropped before makeRoom are captured cleanly.
+	makeRoomRetry := s.layerValid && s.layerPaintedBuild == s.buildSeq && now.Equal(s.layerPaintedNow)
+	if !s.layerValid || s.layerKey != key || makeRoomRetry {
+		s.layerCanvas.Draw(pt, func(cp *ui.Painter) {
+			cp.Transform(ui.Translation(-float32(x0), -float32(y0)), 0, 0, func() {
+				sp := scaledPainter{pt: cp, sc: sc}
+				sp.Clip(r, 0, func() {
+					if s.is3D {
+						s.paint3D(sp, r, p)
+					} else {
+						s.paint2D(sp, r, p)
+					}
+				})
+			})
+		})
+		s.layerKey = key
+		s.layerValid = true
+		s.layerPaintedBuild = s.buildSeq
+		s.layerPaintedNow = now
+	}
+	pt.Image(s.layerCanvas.Bitmap(), r, ui.FillBox)
+}
+
 // paint2D renders organic Sunbeam cluster envelopes, curved inter-cluster
 // bridges, shaded node solids with crisp focus rings, and collision-free labels.
-func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
+func (s *clusterGraphState) paint2D(pt scaledPainter, r ui.Rect, p deskColors) {
+	s.ensureProjected()
 	ox, oy := float64(r.X), float64(r.Y)
+	sc := pt.sc
 	canvasBg := p.Canvas.Mix(p.Sidebar, 0.55)
 
 	// 1. Cluster envelopes (major connected communities only; never wrap the isolated outer halo).
-	placedLabels := make([]ui.Rect, 0, len(s.clusters)+16)
-	clusterTitleDrawn := map[int]bool{}
+	placedLabels := s.placedLabels[:0]
+	if cap(s.clusterTitled) < len(s.clusters) {
+		s.clusterTitled = make([]bool, len(s.clusters))
+	} else {
+		s.clusterTitled = s.clusterTitled[:len(s.clusters)]
+		clear(s.clusterTitled)
+	}
+	clusterTitleDrawn := s.clusterTitled
 	if s.isRoot && len(s.clusters) > 1 {
 		minMembers := 2
 		maxHulls := len(s.clusters)
@@ -1871,31 +2324,58 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 			maxHulls = 9
 		}
 		drawnHulls := 0
+		hasActiveAny := s.hasSelectedOrHighlighted || s.hovered >= 0
 		for ci := range s.clusters {
 			cl := &s.clusters[ci]
 			if cl.layer == "ISOLATED" || len(cl.members) < minMembers {
 				continue
 			}
 			activeCluster := false
-			dimCluster := true
-			pts := make([]vec2, 0, len(cl.members))
-			for _, idx := range cl.members {
-				sp := s.screenPts[idx]
-				pts = append(pts, vec2{x: sp.sx + ox, y: sp.sy + oy})
-				if s.nodes[idx].selected || idx == s.hovered || s.nodes[idx].highlighted {
-					activeCluster = true
-				}
-				if !s.nodes[idx].dimmed {
-					dimCluster = false
+			dimCluster := s.hasSpotlight
+			if hasActiveAny {
+				dimCluster = true
+				for _, idx := range cl.members {
+					nd := &s.nodes[idx]
+					if nd.selected || idx == s.hovered || nd.highlighted {
+						activeCluster = true
+					}
+					if !nd.dimmed {
+						dimCluster = false
+					}
 				}
 			}
 			if !activeCluster && drawnHulls >= maxHulls {
 				continue
 			}
 			drawnHulls++
-			pad := clampF(22*s.zoom, 16, 36)
-			hull := convexHull2D(pts)
-			path := buildRoundedHullPath(hull, pad)
+			if cl.hullProjGen != s.projGen || cl.hullOX != ox || cl.hullOY != oy || cl.hullScale != sc {
+				pad := clampF(22*s.zoom, 16, 36)
+				pts := s.hullPtsBuf[:0]
+				for _, idx := range cl.members {
+					sp := s.screenPts[idx]
+					pts = append(pts, vec2{x: sp.sx + ox, y: sp.sy + oy})
+				}
+				s.hullPtsBuf = pts
+				hull := convexHull2DInPlace(pts)
+				cl.hullPath = buildRoundedHullPathScaled(hull, pad, float64(sc))
+				if len(hull) > 0 {
+					minY := math.Inf(1)
+					sumX := 0.0
+					for _, v := range hull {
+						sumX += v.x
+						if v.y < minY {
+							minY = v.y
+						}
+					}
+					cl.hullTopX = sumX / float64(len(hull))
+					cl.hullTopY = minY - pad - 15
+				}
+				cl.hullProjGen = s.projGen
+				cl.hullOX = ox
+				cl.hullOY = oy
+				cl.hullScale = sc
+			}
+			path := cl.hullPath
 			if path == nil {
 				continue
 			}
@@ -1916,19 +2396,9 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 			pt.StrokePath(path, 1, cl.color.Alpha(strokeA))
 
 			// Quiet cluster label centered above the top of the envelope (collision-checked!).
-			minY := math.Inf(1)
-			sumX := 0.0
-			for _, v := range hull {
-				sumX += v.x
-				if v.y < minY {
-					minY = v.y
-				}
-			}
-			topX := sumX / float64(len(hull))
-			topY := minY - pad - 15
-			if cl.fittedLabel != "" && topY > oy+44 {
-				lx := float32(topX) - cl.labelWidth/2
-				ly := float32(topY)
+			if cl.fittedLabel != "" && cl.hullTopY > oy+44 {
+				lx := float32(cl.hullTopX) - cl.labelWidth/2
+				ly := float32(cl.hullTopY)
 				box := ui.Rect{X: lx - 8, Y: ly - 4, W: cl.labelWidth + 16, H: geClusterSize + 10}
 				collides := false
 				if !activeCluster {
@@ -1956,13 +2426,15 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 			}
 		}
 	}
+	s.placedLabels = placedLabels
 
 	// 2. Edges: frustum-culled; curved/dashed paths when small or zoomed in,
 	// crisp GPU segments under massive zoomed-out LOD to sustain 60 FPS.
 	vpMinX, vpMaxX := ox-32, ox+float64(r.W)+32
 	vpMinY, vpMaxY := oy-32, oy+float64(r.H)+32
 	massiveLOD := len(s.nodes) > 1000 && s.zoom < 1.15
-	for _, e := range s.edges {
+	for i := range s.edges {
+		e := &s.edges[i]
 		a := s.screenPts[e.source]
 		b := s.screenPts[e.target]
 		x0, y0 := a.sx+ox, a.sy+oy
@@ -1986,7 +2458,7 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 			if dx*dx+dy*dy < minLen2 {
 				continue
 			}
-			drawSegment(pt, x0, y0, x1, y1, e.width, col)
+			drawSegmentScaled(pt, x0, y0, x1, y1, e.width, col)
 			continue
 		}
 		if e.interCluster && s.isRoot && len(s.clusters) > 1 {
@@ -1999,23 +2471,23 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 				cy := my + dx/dist*bow
 				path := new(ui.Path)
 				if e.origin == "inferred" {
-					path.Dash(0, 5, 4)
+					path.Dash(0, 5*sc, 4*sc)
 				}
-				path.MoveTo(float32(x0), float32(y0))
-				path.QuadTo(float32(cx), float32(cy), float32(x1), float32(y1))
+				path.MoveTo(float32(x0)*sc, float32(y0)*sc)
+				path.QuadTo(float32(cx)*sc, float32(cy)*sc, float32(x1)*sc, float32(y1)*sc)
 				pt.StrokePath(path, e.width, col)
 				continue
 			}
 		}
 		if e.origin == "inferred" {
 			path := new(ui.Path)
-			path.Dash(0, 5, 4)
-			path.MoveTo(float32(x0), float32(y0))
-			path.LineTo(float32(x1), float32(y1))
+			path.Dash(0, 5*sc, 4*sc)
+			path.MoveTo(float32(x0)*sc, float32(y0)*sc)
+			path.LineTo(float32(x1)*sc, float32(y1)*sc)
 			pt.StrokePath(path, e.width, col)
 			continue
 		}
-		drawSegment(pt, x0, y0, x1, y1, e.width, col)
+		drawSegmentScaled(pt, x0, y0, x1, y1, e.width, col)
 	}
 
 	// 3. Nodes: frustum-culled Sunbeam shaded solids + crisp concentric focus ring.
@@ -2034,13 +2506,14 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 			clear(s.paintMask)
 		}
 	}
-	for i, nd := range s.nodes {
+	for i := range s.nodes {
 		sp := s.screenPts[i]
 		cx, cy := sp.sx+ox, sp.sy+oy
 		rad := s.nodeScreenRadius(i)
 		if cx+rad < vpMinX || cx-rad > vpMaxX || cy+rad < vpMinY || cy-rad > vpMaxY {
 			continue
 		}
+		nd := &s.nodes[i]
 		if dedupPixels && !nd.selected && i != s.hovered && !nd.highlighted && !nd.isHub && nd.degree < 4 {
 			gx := int(sp.sx) / 2
 			gy := int(sp.sy) / 2
@@ -2056,20 +2529,30 @@ func (s *clusterGraphState) paint2D(pt *ui.Painter, r ui.Rect, p deskColors) {
 				}
 			}
 		}
-		drawSunbeamNode(pt, cx, cy, rad, nd.fillColor, p.Ink, canvasBg, nd.selected, i == s.hovered, 0)
+		drawSunbeamNodeScaled(pt, cx, cy, rad, nd.fillColor, p.Ink, canvasBg, nd.selected, i == s.hovered, 0)
 	}
 
 	// 4. Priority-decluttered labels (sharing collision boxes with cluster titles!).
 	s.paintDeclutteredLabels(pt, r, p, placedLabels, clusterTitleDrawn)
 }
 
-func (s *clusterGraphState) projectionPlateBounds() (halfX, halfY, midX, midY float64) {
-	minX, minY := math.Inf(1), math.Inf(1)
-	maxX, maxY := math.Inf(-1), math.Inf(-1)
-	for _, nd := range s.nodes {
+func (s *clusterGraphState) worldBounds() (minX, maxX, minY, maxY, minZ float64) {
+	if s.boundsValid {
+		return s.boundsMinX, s.boundsMaxX, s.boundsMinY, s.boundsMaxY, s.boundsMinZ
+	}
+	minX, minY, minZ = math.Inf(1), math.Inf(1), math.Inf(1)
+	maxX, maxY = math.Inf(-1), math.Inf(-1)
+	for i := range s.nodes {
+		nd := &s.nodes[i]
 		minX, maxX = min(minX, nd.x), max(maxX, nd.x)
 		minY, maxY = min(minY, nd.y), max(maxY, nd.y)
+		minZ = min(minZ, nd.z)
 	}
+	return minX, maxX, minY, maxY, minZ
+}
+
+func (s *clusterGraphState) projectionPlateBounds() (halfX, halfY, midX, midY float64) {
+	minX, maxX, minY, maxY, _ := s.worldBounds()
 	midX, midY = (minX+maxX)/2, (minY+maxY)/2
 	halfX = clampF((maxX-minX)*0.5+58, 96, 210)
 	halfY = clampF((maxY-minY)*0.5+48, 72, 130)
@@ -2079,38 +2562,88 @@ func (s *clusterGraphState) projectionPlateBounds() (halfX, halfY, midX, midY fl
 // paint3D renders the interactive orbital 3D Sunbeam graph with architectural
 // reference planes/ground grid, contact halos, depth-sorted edges & shaded
 // spheres, and priority-decluttered labels.
-func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
+func (s *clusterGraphState) paint3D(pt scaledPainter, r ui.Rect, p deskColors) {
+	s.ensureProjected()
 	ox, oy := float64(r.X), float64(r.Y)
+	sc := pt.sc
 	canvasBg := p.Canvas.Mix(p.Sidebar, 0.55)
 
 	// World XY bounds for architectural reference planes & ground grid.
-	minX, minY, minZ := math.Inf(1), math.Inf(1), math.Inf(1)
-	maxX, maxY := math.Inf(-1), math.Inf(-1)
-	for _, nd := range s.nodes {
-		minX, maxX = min(minX, nd.x), max(maxX, nd.x)
-		minY, maxY = min(minY, nd.y), max(maxY, nd.y)
-		minZ = min(minZ, nd.z)
-	}
+	minX, maxX, minY, maxY, minZ := s.worldBounds()
 	extent := math.Max(140, math.Max(maxX-minX, maxY-minY)*0.58+54)
 	midX, midY := (minX+maxX)/2, (minY+maxY)/2
 
+	needDepthSort := s.depthProjGen != s.projGen || s.depthIsRoot != s.isRoot ||
+		len(s.depthEdges) != len(s.edges) || len(s.depthNodes) != len(s.nodes) || len(s.depthClusters) != len(s.clusters)
+	if needDepthSort {
+		if cap(s.depthClusters) < len(s.clusters) {
+			s.depthClusters = make([]int, len(s.clusters))
+		} else {
+			s.depthClusters = s.depthClusters[:len(s.clusters)]
+		}
+		for i := range s.depthClusters {
+			s.depthClusters[i] = i
+		}
+		if !s.isRoot {
+			_, _, pmx, pmy := s.projectionPlateBounds()
+			sort.Slice(s.depthClusters, func(a, b int) bool {
+				pa := s.projectPoint(pmx, pmy, s.clusters[s.depthClusters[a]].cz)
+				pb := s.projectPoint(pmx, pmy, s.clusters[s.depthClusters[b]].cz)
+				return pa.camZ > pb.camZ
+			})
+		} else {
+			sort.Slice(s.depthClusters, func(a, b int) bool {
+				ca := &s.clusters[s.depthClusters[a]]
+				cb := &s.clusters[s.depthClusters[b]]
+				pa := s.projectPoint(ca.cx, ca.cy, ca.cz)
+				pb := s.projectPoint(cb.cx, cb.cy, cb.cz)
+				return pa.camZ < pb.camZ
+			})
+		}
+
+		if cap(s.depthEdges) < len(s.edges) {
+			s.depthEdges = make([]depthEdge, len(s.edges))
+		} else {
+			s.depthEdges = s.depthEdges[:len(s.edges)]
+		}
+		for i := range s.edges {
+			e := &s.edges[i]
+			za := s.screenPts[e.source].camZ
+			zb := s.screenPts[e.target].camZ
+			s.depthEdges[i] = depthEdge{idx: i, camZ: (za + zb) / 2}
+		}
+		sort.Slice(s.depthEdges, func(i, j int) bool { return s.depthEdges[i].camZ > s.depthEdges[j].camZ })
+
+		if cap(s.depthNodes) < len(s.nodes) {
+			s.depthNodes = make([]int, len(s.nodes))
+		} else {
+			s.depthNodes = s.depthNodes[:len(s.nodes)]
+		}
+		for i := range s.depthNodes {
+			s.depthNodes[i] = i
+		}
+		sort.Slice(s.depthNodes, func(i, j int) bool {
+			return s.screenPts[s.depthNodes[i]].camZ > s.screenPts[s.depthNodes[j]].camZ
+		})
+
+		s.depthProjGen = s.projGen
+		s.depthIsRoot = s.isRoot
+	}
+
 	// 1. Sunbeam 3D Reference Geometry:
-	var placed3DLabels []ui.Rect
-	drawn3DClusters := map[int]bool{}
+	placed3DLabels := s.placedLabels[:0]
+	if cap(s.clusterTitled) < len(s.clusters) {
+		s.clusterTitled = make([]bool, len(s.clusters))
+	} else {
+		s.clusterTitled = s.clusterTitled[:len(s.clusters)]
+		clear(s.clusterTitled)
+	}
+	drawn3DClusters := s.clusterTitled
 	if !s.isRoot {
 		// Draw stratified SMASH layer planes (M0 bottom -> E middle -> D top).
 		halfX, halfY, pmx, pmy := s.projectionPlateBounds()
-		order := make([]int, len(s.clusters))
-		for i := range order {
-			order[i] = i
-		}
-		sort.Slice(order, func(a, b int) bool {
-			pa := s.projectPoint(pmx, pmy, s.clusters[order[a]].cz)
-			pb := s.projectPoint(pmx, pmy, s.clusters[order[b]].cz)
-			return pa.camZ > pb.camZ
-		})
-		for _, ci := range order {
-			cl := s.clusters[ci]
+		for _, ci := range s.depthClusters {
+			cl := &s.clusters[ci]
 			z := cl.cz
 			c0 := s.projectPoint(pmx-halfX, pmy-halfY, z)
 			c1 := s.projectPoint(pmx+halfX, pmy-halfY, z)
@@ -2118,10 +2651,10 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 			c3 := s.projectPoint(pmx-halfX, pmy+halfY, z)
 
 			plate := new(ui.Path)
-			plate.MoveTo(float32(c0.sx+ox), float32(c0.sy+oy))
-			plate.LineTo(float32(c1.sx+ox), float32(c1.sy+oy))
-			plate.LineTo(float32(c2.sx+ox), float32(c2.sy+oy))
-			plate.LineTo(float32(c3.sx+ox), float32(c3.sy+oy))
+			plate.MoveTo(float32(c0.sx+ox)*sc, float32(c0.sy+oy)*sc)
+			plate.LineTo(float32(c1.sx+ox)*sc, float32(c1.sy+oy)*sc)
+			plate.LineTo(float32(c2.sx+ox)*sc, float32(c2.sy+oy)*sc)
+			plate.LineTo(float32(c3.sx+ox)*sc, float32(c3.sy+oy)*sc)
 			plate.Close()
 			fillA := float32(0.055)
 			if s.dark {
@@ -2152,47 +2685,42 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 			t := float64(i) / float64(gridN)
 			a := s.projectPoint(midX+t*extent, midY-extent, groundZ)
 			b := s.projectPoint(midX+t*extent, midY+extent, groundZ)
-			drawSegment(pt, a.sx+ox, a.sy+oy, b.sx+ox, b.sy+oy, 0.8, gridCol)
+			drawSegmentScaled(pt, a.sx+ox, a.sy+oy, b.sx+ox, b.sy+oy, 0.8, gridCol)
 
 			c := s.projectPoint(midX-extent, midY+t*extent, groundZ)
 			d := s.projectPoint(midX+extent, midY+t*extent, groundZ)
-			drawSegment(pt, c.sx+ox, c.sy+oy, d.sx+ox, d.sy+oy, 0.8, gridCol)
+			drawSegmentScaled(pt, c.sx+ox, c.sy+oy, d.sx+ox, d.sy+oy, 0.8, gridCol)
 		}
 
 		// Contact shadow halos on ground plane + projected 3D cluster rings + drop stems.
-		// Sort clusters front-to-back so foreground 3D cluster titles win collisions.
-		clusterOrder := make([]int, len(s.clusters))
-		for i := range clusterOrder {
-			clusterOrder[i] = i
-		}
-		sort.Slice(clusterOrder, func(a, b int) bool {
-			pa := s.projectPoint(s.clusters[clusterOrder[a]].cx, s.clusters[clusterOrder[a]].cy, s.clusters[clusterOrder[a]].cz)
-			pb := s.projectPoint(s.clusters[clusterOrder[b]].cx, s.clusters[clusterOrder[b]].cy, s.clusters[clusterOrder[b]].cz)
-			return pa.camZ < pb.camZ
-		})
 		min3DMembers := 2
 		if len(s.nodes) > 40 {
 			min3DMembers = 4
 		}
-		for _, ci := range clusterOrder {
+		hasActiveAny := s.hasSelectedOrHighlighted || s.hovered >= 0
+		for _, ci := range s.depthClusters {
 			cl := &s.clusters[ci]
 			if cl.layer == "ISOLATED" || len(cl.members) < min3DMembers {
 				continue
 			}
 			activeCluster := false
-			dimCluster := true
-			for _, idx := range cl.members {
-				if s.nodes[idx].selected || idx == s.hovered || s.nodes[idx].highlighted {
-					activeCluster = true
-				}
-				if !s.nodes[idx].dimmed {
-					dimCluster = false
+			dimCluster := s.hasSpotlight
+			if hasActiveAny {
+				dimCluster = true
+				for _, idx := range cl.members {
+					nd := &s.nodes[idx]
+					if nd.selected || idx == s.hovered || nd.highlighted {
+						activeCluster = true
+					}
+					if !nd.dimmed {
+						dimCluster = false
+					}
 				}
 			}
 
 			// Projected cluster ring in its elevation plane.
 			ringR := math.Max(34, cl.radius*0.86)
-			ring, topX, topY := buildProjectedEllipse(s, ox, oy, cl.cx, cl.cy, cl.cz, ringR, 28)
+			ring, topX, topY := buildProjectedEllipseScaled(s, ox, oy, cl.cx, cl.cy, cl.cz, ringR, 28, sc)
 			fillA := float32(0.055)
 			strokeA := float32(0.24)
 			if s.dark {
@@ -2246,7 +2774,7 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 			}
 
 			// Sunbeam contact halo on the ground plane beneath the cluster.
-			halo, _, _ := buildProjectedEllipse(s, ox, oy, cl.cx, cl.cy, groundZ, ringR*0.72, 24)
+			halo, _, _ := buildProjectedEllipseScaled(s, ox, oy, cl.cx, cl.cy, groundZ, ringR*0.72, 24, sc)
 			haloAlpha := float32(0.045)
 			if s.dark {
 				haloAlpha = 0.10
@@ -2254,31 +2782,20 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 			pt.FillPath(halo, p.Scrim.Alpha(haloAlpha))
 
 			// Subtle vertical drop stem from cluster hub to ground plane.
-			hub := s.nodes[cl.hubIndex]
+			hub := &s.nodes[cl.hubIndex]
 			topPt := s.projectPoint(hub.x, hub.y, hub.z)
 			botPt := s.projectPoint(hub.x, hub.y, groundZ)
-			drawSegment(pt, topPt.sx+ox, topPt.sy+oy, botPt.sx+ox, botPt.sy+oy, 0.85, p.BorderStrong.Alpha(0.35))
+			drawSegmentScaled(pt, topPt.sx+ox, topPt.sy+oy, botPt.sx+ox, botPt.sy+oy, 0.85, p.BorderStrong.Alpha(0.35))
 		}
 	}
+	s.placedLabels = placed3DLabels
 
 	// 2. Depth-sorted edges (back-to-front).
-	type depthEdge struct {
-		idx  int
-		camZ float64
-	}
-	dEdges := make([]depthEdge, len(s.edges))
-	for i, e := range s.edges {
-		za := s.screenPts[e.source].camZ
-		zb := s.screenPts[e.target].camZ
-		dEdges[i] = depthEdge{idx: i, camZ: (za + zb) / 2}
-	}
-	sort.Slice(dEdges, func(i, j int) bool { return dEdges[i].camZ > dEdges[j].camZ })
-
 	vpMinX3, vpMaxX3 := ox-32, ox+float64(r.W)+32
 	vpMinY3, vpMaxY3 := oy-32, oy+float64(r.H)+32
 	massiveLOD3 := len(s.nodes) > 1000 && s.zoom < 1.15
-	for _, de := range dEdges {
-		e := s.edges[de.idx]
+	for _, de := range s.depthEdges {
+		e := &s.edges[de.idx]
 		a := s.screenPts[e.source]
 		b := s.screenPts[e.target]
 		x0, y0 := a.sx+ox, a.sy+oy
@@ -2296,36 +2813,29 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 		}
 		if e.origin == "inferred" && (!massiveLOD3 || isFocusEdge) {
 			path := new(ui.Path)
-			path.Dash(0, 5, 4)
-			path.MoveTo(float32(x0), float32(y0))
-			path.LineTo(float32(x1), float32(y1))
+			path.Dash(0, 5*sc, 4*sc)
+			path.MoveTo(float32(x0)*sc, float32(y0)*sc)
+			path.LineTo(float32(x1)*sc, float32(y1)*sc)
 			pt.StrokePath(path, e.width, col)
 			continue
 		}
-		drawSegment(pt, x0, y0, x1, y1, e.width, col)
+		drawSegmentScaled(pt, x0, y0, x1, y1, e.width, col)
 	}
 
 	// 3. Depth-sorted nodes (back-to-front, frustum-culled Sunbeam 3D shaded solids).
-	order := make([]int, len(s.nodes))
-	for i := range order {
-		order[i] = i
-	}
-	sort.Slice(order, func(i, j int) bool {
-		return s.screenPts[order[i]].camZ > s.screenPts[order[j]].camZ
-	})
-	for _, i := range order {
-		nd := s.nodes[i]
+	for _, i := range s.depthNodes {
 		sp := s.screenPts[i]
 		cx, cy := sp.sx+ox, sp.sy+oy
 		rad := s.nodeScreenRadius(i)
 		if cx+rad < vpMinX3 || cx-rad > vpMaxX3 || cy+rad < vpMinY3 || cy-rad > vpMaxY3 {
 			continue
 		}
+		nd := &s.nodes[i]
 		soften := float32(clampF((sp.camZ+60)/520.0*0.28, 0, 0.30))
 		if nd.selected || i == s.hovered || nd.highlighted {
 			soften = 0
 		}
-		drawSunbeamNode(pt, cx, cy, rad, nd.fillColor, p.Ink, canvasBg, nd.selected, i == s.hovered, soften)
+		drawSunbeamNodeScaled(pt, cx, cy, rad, nd.fillColor, p.Ink, canvasBg, nd.selected, i == s.hovered, soften)
 	}
 
 	// 4. Priority-decluttered labels (foreground nodes win collisions).
@@ -2335,6 +2845,10 @@ func (s *clusterGraphState) paint3D(pt *ui.Painter, r ui.Rect, p deskColors) {
 // drawSegment draws an arbitrary-angle crisp line segment directly on the GPU
 // via a rotated rounded capsule, avoiding axis-aligned restrictions of pt.Line.
 func drawSegment(pt *ui.Painter, x0, y0, x1, y1 float64, width float32, c ui.Color) {
+	drawSegmentScaled(scaledPainter{pt: pt, sc: 1}, x0, y0, x1, y1, width, c)
+}
+
+func drawSegmentScaled(pt scaledPainter, x0, y0, x1, y1 float64, width float32, c ui.Color) {
 	length := math.Hypot(x1-x0, y1-y0)
 	if length < 0.25 {
 		return
@@ -2348,6 +2862,10 @@ func drawSegment(pt *ui.Painter, x0, y0, x1, y1 float64, width float32, c ui.Col
 }
 
 func buildProjectedEllipse(s *clusterGraphState, ox, oy, cx, cy, z, radius float64, segs int) (*ui.Path, float64, float64) {
+	return buildProjectedEllipseScaled(s, ox, oy, cx, cy, z, radius, segs, 1)
+}
+
+func buildProjectedEllipseScaled(s *clusterGraphState, ox, oy, cx, cy, z, radius float64, segs int, sc float32) (*ui.Path, float64, float64) {
 	path := new(ui.Path)
 	minY := math.Inf(1)
 	topX := cx
@@ -2360,9 +2878,9 @@ func buildProjectedEllipse(s *clusterGraphState, ox, oy, cx, cy, z, radius float
 			topX = px
 		}
 		if i == 0 {
-			path.MoveTo(float32(px), float32(py))
+			path.MoveTo(float32(px)*sc, float32(py)*sc)
 		} else {
-			path.LineTo(float32(px), float32(py))
+			path.LineTo(float32(px)*sc, float32(py)*sc)
 		}
 	}
 	path.Close()
@@ -2370,6 +2888,10 @@ func buildProjectedEllipse(s *clusterGraphState, ox, oy, cx, cy, z, radius float
 }
 
 func drawSunbeamNode(pt *ui.Painter, cx, cy, rad float64, fill, ink, canvasBg ui.Color, selected, hovered bool, depthSoften float32) {
+	drawSunbeamNodeScaled(scaledPainter{pt: pt, sc: 1}, cx, cy, rad, fill, ink, canvasBg, selected, hovered, depthSoften)
+}
+
+func drawSunbeamNodeScaled(pt scaledPainter, cx, cy, rad float64, fill, ink, canvasBg ui.Color, selected, hovered bool, depthSoften float32) {
 	if depthSoften > 0 {
 		fill = fill.Mix(canvasBg, depthSoften)
 	}
@@ -2399,30 +2921,26 @@ func drawSunbeamNode(pt *ui.Painter, cx, cy, rad float64, fill, ink, canvasBg ui
 	}, float32(rad))
 }
 
-func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p deskColors, reserved []ui.Rect, clusterTitled map[int]bool) {
+func (s *clusterGraphState) paintDeclutteredLabels(pt scaledPainter, r ui.Rect, p deskColors, reserved []ui.Rect, clusterTitled []bool) {
 	ox, oy := float64(r.X), float64(r.Y)
 	w, h := float64(r.W), float64(r.H)
 	denseOverview := len(s.nodes) > 40 && s.zoom < 0.95
 
-	type candidate struct {
-		idx      int
-		priority float64
-		force    bool
-	}
-	cands := make([]candidate, 0, min(len(s.nodes), 256))
-	for i := range s.nodes {
-		nd := &s.nodes[i]
-		if nd.label == "" {
-			continue
-		}
+	cands := s.labelCands[:0]
+	consider := func(i int) {
 		sp := s.screenPts[i]
 		if sp.sx < -80 || sp.sx > w+80 || sp.sy < 24 || sp.sy > h-24 {
-			continue
+			return
+		}
+		nd := &s.nodes[i]
+		if nd.label == "" {
+			return
 		}
 		force := nd.selected || i == s.hovered
 		if denseOverview && !force && !nd.highlighted {
-			if nd.degree == 0 || (nd.isHub && clusterTitled[nd.cluster]) || nd.degree < 4 {
-				continue
+			titled := nd.cluster >= 0 && nd.cluster < len(clusterTitled) && clusterTitled[nd.cluster]
+			if nd.degree == 0 || (nd.isHub && titled) || nd.degree < 4 {
+				return
 			}
 		}
 		if nd.measuredFor != nd.label {
@@ -2436,7 +2954,7 @@ func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p 
 			nd.measuredFor = nd.label
 		}
 		if nd.fitted == "" {
-			continue
+			return
 		}
 		pri := float64(nd.degree) * 10
 		if nd.selected {
@@ -2452,8 +2970,26 @@ func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p 
 			// Closer nodes get higher label priority in 3D.
 			pri -= sp.camZ * 0.25
 		}
-		cands = append(cands, candidate{idx: i, priority: pri, force: force})
+		cands = append(cands, labelCandidate{idx: i, priority: pri, force: force})
 	}
+
+	if denseOverview {
+		for _, i := range s.denseLabelNodes {
+			consider(i)
+		}
+		if s.hovered >= 0 && s.hovered < len(s.nodes) {
+			hnd := &s.nodes[s.hovered]
+			if !(hnd.degree >= 4 || hnd.selected || hnd.highlighted) {
+				consider(s.hovered)
+			}
+		}
+	} else {
+		for i := range s.nodes {
+			consider(i)
+		}
+	}
+	s.labelCands = cands
+
 	sort.Slice(cands, func(a, b int) bool {
 		if cands[a].priority != cands[b].priority {
 			return cands[a].priority > cands[b].priority
@@ -2463,13 +2999,12 @@ func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p 
 
 	const maxDrawnLabels = 48
 	drawnLabels := 0
-	placed := make([]ui.Rect, 0, len(reserved)+min(len(cands), maxDrawnLabels))
-	placed = append(placed, reserved...)
+	placed := append(s.labelPlaced[:0], reserved...)
 	for _, cand := range cands {
 		if drawnLabels >= maxDrawnLabels && !cand.force {
 			break
 		}
-		nd := s.nodes[cand.idx]
+		nd := &s.nodes[cand.idx]
 		sp := s.screenPts[cand.idx]
 		rad := s.nodeScreenRadius(cand.idx)
 		lx := float32(sp.sx+ox) - nd.fittedWidth/2
@@ -2515,6 +3050,7 @@ func (s *clusterGraphState) paintDeclutteredLabels(pt *ui.Painter, r ui.Rect, p 
 		})
 		drawnLabels++
 	}
+	s.labelPlaced = placed
 }
 
 func rectsOverlap(a, b ui.Rect) bool {
@@ -2533,7 +3069,13 @@ func convexHull2D(points []vec2) []vec2 {
 	if len(points) <= 2 {
 		return slices.Clone(points)
 	}
-	pts := slices.Clone(points)
+	return convexHull2DInPlace(slices.Clone(points))
+}
+
+func convexHull2DInPlace(pts []vec2) []vec2 {
+	if len(pts) <= 2 {
+		return pts
+	}
 	sort.Slice(pts, func(i, j int) bool {
 		if pts[i].x != pts[j].x {
 			return pts[i].x < pts[j].x
@@ -2562,13 +3104,17 @@ func convexHull2D(points []vec2) []vec2 {
 // corners with smooth quadratic midpoint splines so clusters read as soft
 // organic islands instead of sharp polygons.
 func buildRoundedHullPath(hull []vec2, pad float64) *ui.Path {
+	return buildRoundedHullPathScaled(hull, pad, 1)
+}
+
+func buildRoundedHullPathScaled(hull []vec2, pad, sc float64) *ui.Path {
 	m := len(hull)
 	if m == 0 {
 		return nil
 	}
 	if m == 1 {
 		p := new(ui.Path)
-		p.Circle(float32(hull[0].x), float32(hull[0].y), float32(pad))
+		p.Circle(float32(hull[0].x*sc), float32(hull[0].y*sc), float32(pad*sc))
 		return p
 	}
 	if m == 2 {
@@ -2578,7 +3124,7 @@ func buildRoundedHullPath(hull []vec2, pad float64) *ui.Path {
 		d := math.Hypot(dx, dy)
 		if d < 1e-3 {
 			p := new(ui.Path)
-			p.Circle(float32(a.x), float32(a.y), float32(pad))
+			p.Circle(float32(a.x*sc), float32(a.y*sc), float32(pad*sc))
 			return p
 		}
 		ux, uy := dx/d, dy/d
@@ -2620,12 +3166,12 @@ func buildRoundedHullPath(hull []vec2, pad float64) *ui.Path {
 	path := new(ui.Path)
 	startX := (hull[m-1].x + hull[0].x) / 2
 	startY := (hull[m-1].y + hull[0].y) / 2
-	path.MoveTo(float32(startX), float32(startY))
+	path.MoveTo(float32(startX*sc), float32(startY*sc))
 	for i := 0; i < m; i++ {
 		next := hull[(i+1)%m]
 		mx := (hull[i].x + next.x) / 2
 		my := (hull[i].y + next.y) / 2
-		path.QuadTo(float32(hull[i].x), float32(hull[i].y), float32(mx), float32(my))
+		path.QuadTo(float32(hull[i].x*sc), float32(hull[i].y*sc), float32(mx*sc), float32(my*sc))
 	}
 	path.Close()
 	return path

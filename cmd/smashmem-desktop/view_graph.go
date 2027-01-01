@@ -76,9 +76,9 @@ func styleGraphStage(frame ui.Element, p deskColors, is3D bool) ui.Element {
 func (a *application) renderNetwork(c *ui.Context, p deskColors, route graphLocation, state *clusterGraphState) {
 	highlights, highlightKind := a.activeGraphHighlights()
 	matchedHighlights := 0
-	if len(highlights) > 0 {
-		for _, n := range a.graphData.Nodes {
-			if highlights[n.ID] {
+	if highlightKind != "" && len(highlights) > 0 {
+		for i := range a.graphData.Nodes {
+			if highlights[a.graphData.Nodes[i].ID] {
 				matchedHighlights++
 			}
 		}
@@ -187,13 +187,14 @@ func (a *application) graphCanvasLegend(c *ui.Context, p deskColors, route graph
 			if (a.graphExpanding || a.graphExpandErr != "") && (state.width == 0 || state.width < 680) {
 				maxLegend = 2
 			}
-			for _, cl := range state.Clusters() {
-				if cl.Layer == "ISOLATED" || cl.Count < 2 {
+			for i := range state.clusters {
+				cl := &state.clusters[i]
+				if cl.layer == "ISOLATED" || len(cl.members) < 2 {
 					continue
 				}
 				items = append(items, legendEntry{
-					label: firstSingleLine(cl.Label, 14),
-					color: cl.Color,
+					label: firstSingleLine(cl.label, 14),
+					color: cl.color,
 				})
 				if len(items) == maxLegend {
 					break
@@ -259,14 +260,7 @@ func (a *application) graphCanvasLegend(c *ui.Context, p deskColors, route graph
 				ui.Text(c, fmt.Sprint(matchedHighlights)).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine()
 			})
 		}
-		hasInferred := false
-		for _, e := range a.graphData.Edges {
-			if e.Origin == "inferred" {
-				hasInferred = true
-				break
-			}
-		}
-		if hasInferred {
+		if state.hasInferred(a.graphData.Edges) {
 			ui.Box(c).Size(1, 12).Background(p.Border)
 			ui.Text(c, "--- inferred").Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine()
 		}
@@ -304,10 +298,14 @@ func (a *application) graphCanvasStatus(c *ui.Context, p deskColors, route graph
 	hoveredID := state.Hovered()
 	var hovered *store.GraphNode
 	if hoveredID != "" {
-		for i := range a.graphData.Nodes {
-			if a.graphData.Nodes[i].ID == hoveredID {
-				hovered = &a.graphData.Nodes[i]
-				break
+		if n, ok := state.lookupRawNode(a.graphData.Nodes, hoveredID); ok {
+			hovered = &n
+		} else {
+			for i := range a.graphData.Nodes {
+				if a.graphData.Nodes[i].ID == hoveredID {
+					hovered = &a.graphData.Nodes[i]
+					break
+				}
 			}
 		}
 	}
@@ -385,7 +383,7 @@ func (a *application) graphDimSegmented(c *ui.Context, p deskColors) {
 				ink = p.Ink
 			}
 			is3D := i == 1
-			ui.ButtonBase(c.Key("dim-"+label)).Width(segW).Height(segH).Radius(segH / 2).
+			ui.ButtonBase(c.Key("dim-" + label)).Width(segW).Height(segH).Radius(segH / 2).
 				Center().ZIndex(1).Cursor(ui.CursorPointer).
 				OnClick(func() { a.graph3D = is3D }).
 				Children(func() {

@@ -364,19 +364,34 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 		})
 		return
 	}
+	useSyncedState := (route.root() || !a.graphDetailed) && state.isSyncedWith(a.graphData)
 	var sel store.GraphNode
-	nodeByID := make(map[string]store.GraphNode, len(a.graphData.Nodes))
-	for _, n := range a.graphData.Nodes {
-		nodeByID[n.ID] = n
-		if n.ID == a.selectedNodeID {
-			sel = n
+	if a.selectedNodeID != "" {
+		if useSyncedState {
+			sel, _ = state.lookupRawNode(a.graphData.Nodes, a.selectedNodeID)
+		} else {
+			for i := range a.graphData.Nodes {
+				if a.graphData.Nodes[i].ID == a.selectedNodeID {
+					sel = a.graphData.Nodes[i]
+				}
+			}
 		}
 	}
 
-	degree := map[string]int{}
-	for _, e := range a.graphData.Edges {
-		degree[e.Source]++
-		degree[e.Target]++
+	var fallbackDegree map[string]int
+	nodeDegree := func(id string) int {
+		if useSyncedState {
+			return state.rawDegree(id)
+		}
+		if fallbackDegree == nil {
+			fallbackDegree = make(map[string]int, len(a.graphData.Nodes))
+			for i := range a.graphData.Edges {
+				e := &a.graphData.Edges[i]
+				fallbackDegree[e.Source]++
+				fallbackDegree[e.Target]++
+			}
+		}
+		return fallbackDegree[id]
 	}
 
 	if sel.ID == "" {
@@ -541,25 +556,29 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 	}
 
 	// Group 5: Connections / Projection / Clustered Diary entries list
-	links := map[string][]string{}
-	for _, e := range a.graphData.Edges {
-		other, dir := "", ""
-		switch sel.ID {
-		case e.Source:
-			other, dir = e.Target, "→ "
-		case e.Target:
-			other, dir = e.Source, "← "
-		default:
-			continue
+	var links map[string][]string
+	if sel.ID != "" {
+		links = map[string][]string{}
+		for i := range a.graphData.Edges {
+			e := &a.graphData.Edges[i]
+			other, dir := "", ""
+			switch sel.ID {
+			case e.Source:
+				other, dir = e.Target, "→ "
+			case e.Target:
+				other, dir = e.Source, "← "
+			default:
+				continue
+			}
+			label := dir + strings.ReplaceAll(e.Kind, "_", " ")
+			if e.Origin == "inferred" {
+				label += " · inferred"
+			}
+			if e.TargetAnchor != "" {
+				label += " · " + e.TargetAnchor
+			}
+			links[other] = append(links[other], label)
 		}
-		label := dir + strings.ReplaceAll(e.Kind, "_", " ")
-		if e.Origin == "inferred" {
-			label += " · inferred"
-		}
-		if e.TargetAnchor != "" {
-			label += " · " + e.TargetAnchor
-		}
-		links[other] = append(links[other], label)
 	}
 
 	renderEntryRow := func(n store.GraphNode, relations []string) {
@@ -583,12 +602,14 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 			ui.Column(c).MinWidth(0).Grow(1).Gap(2).Children(func() {
 				ui.Text(c, n.Label).FontSize(14).FontWeight(500).LineHeight(1.35).TextColor(p.Ink)
 				detail := n.Layer + " · " + n.SubKind
-				if sel.ID == "" && degree[n.ID] > 0 {
-					unit := "links"
-					if degree[n.ID] == 1 {
-						unit = "link"
+				if sel.ID == "" {
+					if deg := nodeDegree(n.ID); deg > 0 {
+						unit := "links"
+						if deg == 1 {
+							unit = "link"
+						}
+						detail += fmt.Sprintf("  ·  %d\u00A0%s", deg, unit)
 					}
-					detail += fmt.Sprintf("  ·  %d\u00A0%s", degree[n.ID], unit)
 				}
 				ui.Text(c, detail).FontSize(12).TextColor(p.Muted)
 				for _, relation := range relations {
@@ -602,48 +623,70 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 	// Cap visible sidebar rows on large graphs so 8K-node constellations never
 	// materialize tens of thousands of off-screen rows per frame.
 	if route.root() && sel.ID == "" && state.ClusterCount() > 1 {
-		clusters := state.Clusters()
+		var fallbackNodeByID map[string]store.GraphNode
+		if !useSyncedState {
+			fallbackNodeByID = make(map[string]store.GraphNode, len(a.graphData.Nodes))
+			for i := range a.graphData.Nodes {
+				fallbackNodeByID[a.graphData.Nodes[i].ID] = a.graphData.Nodes[i]
+			}
+		}
 		const maxClustersShown = 32
 		const maxMembersPerCluster = 8
 		const maxTotalRows = 120
 		ui.Column(c).FillWidth().Gap(16).Children(func() {
 			totalRows := 0
 			shownClusters := 0
-			for _, cl := range clusters {
+			for ci := range state.clusters {
 				if shownClusters >= maxClustersShown || totalRows >= maxTotalRows {
 					break
 				}
-				cl := cl
+				cl := &state.clusters[ci]
+				clCount := len(cl.members)
 				shownClusters++
-				ui.Column(c.Key(fmt.Sprintf("cluster-%d", cl.ID))).FillWidth().Gap(4).Children(func() {
+				ui.Column(c.Key(fmt.Sprintf("cluster-%d", cl.id))).FillWidth().Gap(4).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Padding(0, 4, 2, 4).Children(func() {
-						ui.Box(c).Size(6, 6).Radius(3).Background(cl.Color).Shrink(0)
-						ui.Text(c, cl.Label).FontSize(12).FontWeight(500).TextColor(p.Muted).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
-						ui.Text(c, fmt.Sprint(cl.Count)).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).SingleLine()
+						ui.Box(c).Size(6, 6).Radius(3).Background(cl.color).Shrink(0)
+						ui.Text(c, cl.label).FontSize(12).FontWeight(500).TextColor(p.Muted).SingleLine().Ellipsis("…").MinWidth(0).Grow(1)
+						ui.Text(c, fmt.Sprint(clCount)).Font("JetBrains Mono").FontSize(12).TextColor(p.Tertiary).SingleLine()
 					})
 					memberLimit := maxMembersPerCluster
 					if len(a.graphData.Nodes) <= 120 {
-						memberLimit = len(cl.Members)
+						memberLimit = clCount
 					}
 					drawnInCluster := 0
-					for _, id := range cl.Members {
+					for _, memberIdx := range cl.members {
 						if drawnInCluster >= memberLimit || totalRows >= maxTotalRows {
 							break
 						}
-						if n, ok := nodeByID[id]; ok {
+						if memberIdx < 0 || memberIdx >= len(state.nodes) {
+							continue
+						}
+						var (
+							n  store.GraphNode
+							ok bool
+						)
+						if useSyncedState {
+							rawIdx := state.nodes[memberIdx].rawIdx
+							if rawIdx >= 0 && rawIdx < len(a.graphData.Nodes) {
+								n, ok = a.graphData.Nodes[rawIdx], true
+							}
+						} else {
+							n, ok = fallbackNodeByID[state.nodes[memberIdx].id]
+						}
+						if ok {
 							renderEntryRow(n, nil)
 							drawnInCluster++
 							totalRows++
 						}
 					}
-					if remaining := cl.Count - drawnInCluster; remaining > 0 {
+					if remaining := clCount - drawnInCluster; remaining > 0 {
 						ui.Text(c, fmt.Sprintf("+%d more in cluster · click canvas or search", remaining)).
 							FontSize(11).TextColor(p.Tertiary).Padding(2, 8)
 					}
 				})
 			}
-			if len(clusters) > shownClusters {
-				ui.Text(c, fmt.Sprintf("+%d more clusters · click canvas or search to inspect", len(clusters)-shownClusters)).
+			if len(state.clusters) > shownClusters {
+				ui.Text(c, fmt.Sprintf("+%d more clusters · click canvas or search to inspect", len(state.clusters)-shownClusters)).
 					FontSize(12).TextColor(p.Muted)
 			}
 		})
@@ -671,14 +714,15 @@ func (a *application) diaryInspector(c *ui.Context, p deskColors, route graphLoc
 			const maxSidebarRows = 120
 			shown := 0
 			totalMatching := 0
-			for _, n := range a.graphData.Nodes {
+			for i := range a.graphData.Nodes {
+				n := &a.graphData.Nodes[i]
 				relations := links[n.ID]
 				if sel.ID != "" && (len(a.graphData.Nodes) == 1 || (route.root() && len(relations) == 0)) {
 					continue
 				}
 				totalMatching++
 				if shown < maxSidebarRows || n.ID == sel.ID {
-					renderEntryRow(n, relations)
+					renderEntryRow(*n, relations)
 					shown++
 				}
 			}
