@@ -417,3 +417,268 @@ func TestEvaluateWriteGuardP1ExactMVCCBoundedAllocsAndCrossProcessParity(t *test
 	}
 	assertGuardParity(t, "p1-entry-body-mvcc-mutation", gotBodyMut, wantBodyMut)
 }
+
+func TestEvaluateWriteGuardEmptyIdentifierAndMixedManifestParity(t *testing.T) {
+	srv, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srv.Stop)
+
+	ctx := context.Background()
+
+	assertEntryReasonsParity := func(t *testing.T, pool *pgxpool.Pool, s *store.Store, scope, phase string, anchors []pgstore.Anchor) {
+		t.Helper()
+		got, err := s.EntryReasonsBatch(ctx, anchors)
+		if err != nil {
+			t.Fatalf("%s EntryReasonsBatch: %v", phase, err)
+		}
+		for _, a := range anchors {
+			var want string
+			if err := pool.QueryRow(ctx, `SELECT COALESCE(pm_entry_reason($1, $2, $3, $4), '')`, scope, a.Doc, a.Revision, a.EID).Scan(&want); err != nil {
+				t.Fatalf("%s pm_entry_reason(%v): %v", phase, a, err)
+			}
+			if got[a] != want {
+				t.Errorf("%s EntryReasonsBatch[%v] = %q, want SQL pm_entry_reason = %q", phase, a, got[a], want)
+			}
+		}
+		st, err := s.Stats(ctx)
+		if err != nil {
+			t.Fatalf("%s Stats: %v", phase, err)
+		}
+		wantClosureCount, err := s.PG().CountClosureAware(ctx, scope, "")
+		if err != nil {
+			t.Fatalf("%s CountClosureAware: %v", phase, err)
+		}
+		if st.ClosureVisibleD != wantClosureCount {
+			t.Errorf("%s Stats.ClosureVisibleD = %d, want CountClosureAware = %d", phase, st.ClosureVisibleD, wantClosureCount)
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		src     string
+		pid     string
+		chunked bool
+		legacy  bool
+	}{
+		{name: "nonempty", src: "source", pid: "pid"},
+		{name: "empty_source_inline", src: "", pid: "pid"},
+		{name: "empty_source_chunked", src: "", pid: "pid", chunked: true},
+		{name: "empty_projection", src: "source", pid: ""},
+		{name: "both_empty_entry_manifest", src: "", pid: ""},
+		{name: "both_empty_legacy_manifest", src: "", pid: "", legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, done, err := srv.Schema(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(done)
+
+			const scope = "empty-id-parity"
+			s := store.New(pool, scope)
+			if err := s.Migrate(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			line := "write config/safe.yaml allowed by prerequisite\n"
+			raw := []byte(line)
+			if tc.chunked {
+				raw = append(append([]byte(nil), raw...), bytes.Repeat([]byte("chunked-filler-0123456789abcdef\n"), 2200)...)
+			}
+			if err := s.PG().PutSource(ctx, scope, tc.src, raw); err != nil {
+				t.Fatalf("PutSource(%q): %v", tc.src, err)
+			}
+			if err := s.PG().PutProjection(ctx, scope, pgstore.Projection{
+				ID: tc.pid, Source: tc.src, Start: 0, End: len(line), Body: line,
+			}); err != nil {
+				t.Fatalf("PutProjection(%q): %v", tc.pid, err)
+			}
+
+			if _, err := pool.Exec(ctx, `
+				WITH d AS (INSERT INTO pm_documents(scope, doc_id, head_revision) VALUES ($1, 'mem', 1)),
+				     r AS (INSERT INTO pm_revisions(scope, doc_id, revision) VALUES ($1, 'mem', 1))
+				INSERT INTO pm_entries(scope, doc_id, revision, eid, body, status)
+				VALUES ($1, 'mem', 1, 'e1', 'write config/safe.yaml allowed', 'active')`, scope); err != nil {
+				t.Fatal(err)
+			}
+			if tc.legacy {
+				if _, err := pool.Exec(ctx, `INSERT INTO pm_manifest(scope, doc_id, revision, projection_id) VALUES ($1, 'mem', 1, $2)`, scope, tc.pid); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := pool.Exec(ctx, `INSERT INTO pm_entry_manifest(scope, doc_id, revision, eid, projection_id) VALUES ($1, 'mem', 1, 'e1', $2)`, scope, tc.pid); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			req := store.GuardCheckRequest{
+				Tools:     map[string]guard.Mode{"write": guard.Write},
+				IdentArgs: []string{"path"},
+				Calls:     []guard.Call{{Tool: "write", Args: map[string]any{"path": "config/safe.yaml"}}},
+			}
+			ancs := []pgstore.Anchor{{Doc: "mem", Revision: 1, EID: "e1"}}
+
+			check := func(phase string, wantWarmHit bool) {
+				t.Helper()
+				got, err := s.EvaluateWriteGuard(ctx, req)
+				if err != nil {
+					t.Fatalf("%s EvaluateWriteGuard: %v", phase, err)
+				}
+				want, err := referenceEvaluateWriteGuard(ctx, pool, scope, req)
+				if err != nil {
+					t.Fatalf("%s referenceEvaluateWriteGuard: %v", phase, err)
+				}
+				assertGuardParity(t, phase, got, want)
+				if wantWarmHit && !s.LastGuardStageProfile().WarmProofHit {
+					t.Errorf("%s expected WarmProofHit=true, got false", phase)
+				}
+				assertEntryReasonsParity(t, pool, s, scope, phase, ancs)
+			}
+
+			check("cold", false)
+			check("warm", true)
+			if err := s.PG().WithdrawSource(ctx, scope, tc.src); err != nil {
+				t.Fatalf("WithdrawSource(%q): %v", tc.src, err)
+			}
+			check("withdrawn-cold", false)
+			check("withdrawn-warm", true)
+		})
+	}
+
+	t.Run("mixed_empty_and_nonempty_multi_projection_and_late_empty_arrival", func(t *testing.T) {
+		pool, done, err := srv.Schema(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(done)
+
+		const scope = "mixed-empty-multi"
+		s := store.New(pool, scope)
+		if err := s.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		bodyEmptySrc := "bash rotate-secret prerequisite alpha"
+		bodyNonEmptySrc := "write config/mixed.yaml follows rotate-secret"
+		if err := s.PG().PutSource(ctx, scope, "", []byte(bodyEmptySrc)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PG().PutSource(ctx, scope, "src-ne", []byte(bodyNonEmptySrc)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PG().PutProjection(ctx, scope, pgstore.Projection{
+			ID: "pid-ne", Source: "src-ne", Start: 0, End: len(bodyNonEmptySrc), Body: bodyNonEmptySrc,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// mem-a references ("", "pid-ne"); mem-b references ("pid-ne", ""); mem-child references "p-child-of-empty".
+		// Note: projection "" does NOT exist yet at initial cold/warm read!
+		for _, doc := range []struct{ id, body string }{
+			{"mem-a", "bash rotate-secret prerequisite alpha"},
+			{"mem-b", "write config/mixed.yaml follows rotate-secret"},
+			{"mem-child", "edit config/child.yaml child of empty projection"},
+		} {
+			if _, err := pool.Exec(ctx, `
+				WITH d AS (INSERT INTO pm_documents(scope, doc_id, head_revision) VALUES ($1, $2, 1)),
+				     r AS (INSERT INTO pm_revisions(scope, doc_id, revision) VALUES ($1, $2, 1))
+				INSERT INTO pm_entries(scope, doc_id, revision, eid, body, status)
+				VALUES ($1, $2, 1, 'e1', $3, 'active')`, scope, doc.id, doc.body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Insert mem-a with "" first, then "pid-ne"; insert mem-b with "pid-ne" first, then "".
+		for _, row := range [][2]string{
+			{"mem-a", ""},
+			{"mem-a", "pid-ne"},
+			{"mem-b", "pid-ne"},
+			{"mem-b", ""},
+			{"mem-child", "p-child-of-empty"},
+		} {
+			if _, err := pool.Exec(ctx, `INSERT INTO pm_entry_manifest(scope, doc_id, revision, eid, projection_id) VALUES ($1, $2, 1, 'e1', $3)`,
+				scope, row[0], row[1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO pm_links(scope, doc_id, revision, src_eid, kind, dst_doc, dst_revision, dst_eid)
+			VALUES ($1, 'mem-b', 1, 'e1', $2, 'mem-a', 1, 'e1')`, scope, pgstore.Requires); err != nil {
+			t.Fatal(err)
+		}
+
+		req := store.GuardCheckRequest{
+			Tools:     map[string]guard.Mode{"write": guard.Write, "edit": guard.Write},
+			IdentArgs: []string{"path"},
+			Calls: []guard.Call{
+				{Tool: "write", Args: map[string]any{"path": "config/mixed.yaml"}},
+				{Tool: "edit", Args: map[string]any{"path": "config/child.yaml"}},
+			},
+		}
+		ancs := []pgstore.Anchor{
+			{Doc: "mem-a", Revision: 1, EID: "e1"},
+			{Doc: "mem-b", Revision: 1, EID: "e1"},
+			{Doc: "mem-child", Revision: 1, EID: "e1"},
+		}
+
+		checkAll := func(phase string, wantWithheldCount int) {
+			t.Helper()
+			got, err := s.EvaluateWriteGuard(ctx, req)
+			if err != nil {
+				t.Fatalf("%s EvaluateWriteGuard: %v", phase, err)
+			}
+			want, err := referenceEvaluateWriteGuard(ctx, pool, scope, req)
+			if err != nil {
+				t.Fatalf("%s reference: %v", phase, err)
+			}
+			assertGuardParity(t, phase, got, want)
+			if len(got.Withheld) != wantWithheldCount {
+				t.Errorf("%s len(Withheld)=%d (%v), want %d", phase, len(got.Withheld), got.Withheld, wantWithheldCount)
+			}
+			assertEntryReasonsParity(t, pool, s, scope, phase, ancs)
+		}
+
+		// Phase 1: "" and "p-child-of-empty" do not exist yet -> all 3 memories must be withheld.
+		checkAll("missing-empty-cold", 3)
+		checkAll("missing-empty-warm", 3)
+
+		// Phase 2: Insert root projection "" and child projection "p-child-of-empty" (parent="") -> all 3 become visible!
+		if err := s.PG().PutProjection(ctx, scope, pgstore.Projection{
+			ID: "", Source: "", Start: 0, End: len(bodyEmptySrc), Body: bodyEmptySrc,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sumChild := sha256.Sum256([]byte(bodyEmptySrc))
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO pm_projections(scope, projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body, is_meta, branch_state)
+			VALUES ($1, 'p-child-of-empty', '', '', 0, $2, $3, $4, false, 'active')`,
+			scope, len(bodyEmptySrc), sumChild[:], bodyEmptySrc); err != nil {
+			t.Fatal(err)
+		}
+		checkAll("all-visible-after-late-insert", 0)
+		checkAll("all-visible-warm", 0)
+
+		// Phase 3: Withdraw ONLY empty source "" (while "src-ne" stays active) -> all 3 must fail closed!
+		if err := s.PG().WithdrawSource(ctx, scope, ""); err != nil {
+			t.Fatal(err)
+		}
+		checkAll("empty-source-withdrawn", 3)
+		checkAll("empty-source-withdrawn-warm", 3)
+
+		// Phase 4: Restore empty source "" and withdraw ONLY "src-ne" -> mem-a & mem-b withheld, mem-child visible!
+		if _, err := pool.Exec(ctx, `UPDATE pm_sources SET withdrawn = false WHERE scope = $1 AND source_id = ''`, scope); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PG().WithdrawSource(ctx, scope, "src-ne"); err != nil {
+			t.Fatal(err)
+		}
+		checkAll("nonempty-source-withdrawn", 2)
+		checkAll("nonempty-source-withdrawn-warm", 2)
+
+		// Phase 5: Restore "src-ne" -> all 3 healthy again!
+		if _, err := pool.Exec(ctx, `UPDATE pm_sources SET withdrawn = false WHERE scope = $1 AND source_id = 'src-ne'`, scope); err != nil {
+			t.Fatal(err)
+		}
+		checkAll("restored-all-healthy", 0)
+	})
+}

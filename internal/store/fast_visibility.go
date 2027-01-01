@@ -635,9 +635,6 @@ func (s *Store) projectionReasonsBatch(ctx context.Context, q queryRunner, projI
 	unique := make([]string, 0, len(projIDs))
 	seen := make(map[string]struct{}, len(projIDs))
 	for _, id := range projIDs {
-		if id == "" {
-			continue
-		}
 		if _, dup := seen[id]; dup {
 			continue
 		}
@@ -935,7 +932,11 @@ func (s *Store) entryReasonsBatch(ctx context.Context, q queryRunner, anchors []
 		}
 		r := ""
 		for _, pid := range pids {
-			r = minNonEmptyReason(r, projReasons[pid])
+			pr, exists := projReasons[pid]
+			if !exists {
+				pr = "missing"
+			}
+			r = minNonEmptyReason(r, pr)
 		}
 		out[a] = r
 	}
@@ -1097,7 +1098,11 @@ func (s *Store) headEntryReasonsBatch(ctx context.Context, q queryRunner, anchor
 		}
 		r := ""
 		for _, pid := range pids {
-			r = minNonEmptyReason(r, projReasons[pid])
+			pr, exists := projReasons[pid]
+			if !exists {
+				pr = "missing"
+			}
+			r = minNonEmptyReason(r, pr)
 		}
 		out[a] = r
 	}
@@ -1264,7 +1269,8 @@ func (s *Store) countClosureVisibleFast(ctx context.Context) (int, error) {
 		// Fast path: isolated entry with no mandatory edges.
 		if len(localEdges[seed]) == 0 && len(incomingHeadEdges[docEID{seed.Doc, seed.EID}]) == 0 {
 			info, ok := entries[seed]
-			if !ok || info.status != "active" || entryReasons[seed] != "" {
+			er, hasReason := entryReasons[seed]
+			if !ok || info.status != "active" || !hasReason || er != "" {
 				continue
 			}
 			if info.bodyLen > b.DocumentBytes {
@@ -1311,7 +1317,7 @@ func (s *Store) countClosureVisibleFast(ctx context.Context) (int, error) {
 				ok = false
 				break
 			}
-			if entryReasons[u] != "" {
+			if er, hasReason := entryReasons[u]; !hasReason || er != "" {
 				ok = false
 				break
 			}
@@ -1403,7 +1409,7 @@ func (s *Store) admittedProjectionsFast(ctx context.Context, unique []string) (m
 	}
 	validIDs := make([]string, 0, len(unique))
 	for _, id := range unique {
-		if reasons[id] == "" {
+		if r, exists := reasons[id]; exists && r == "" {
 			validIDs = append(validIDs, id)
 		}
 	}

@@ -170,12 +170,13 @@ var (
 )
 
 type activeGuardEntry struct {
-	anchor    pgstore.Anchor
-	docTuple  exactTupleMVCC
-	key       entryBodyMVCCKey
-	body      string
-	firstPID  string
-	extraPIDs []string
+	anchor      pgstore.Anchor
+	docTuple    exactTupleMVCC
+	key         entryBodyMVCCKey
+	body        string
+	hasFirstPID bool
+	firstPID    string
+	extraPIDs   []string
 }
 
 func (s *Store) evaluateWriteGuardFast(ctx context.Context, req GuardCheckRequest) (GuardCheckResponse, error) {
@@ -815,7 +816,8 @@ func (s *Store) buildExactGuardProofTx(
 		anc := pgstore.Anchor{Doc: doc, Revision: int(rev32), EID: string(rv[2])}
 		if idx, ok := anchorIdx[anc]; ok {
 			pid := string(rv[3])
-			if entries[idx].firstPID == "" {
+			if !entries[idx].hasFirstPID {
+				entries[idx].hasFirstPID = true
 				entries[idx].firstPID = pid
 			} else {
 				entries[idx].extraPIDs = append(entries[idx].extraPIDs, pid)
@@ -993,9 +995,7 @@ func (s *Store) buildExactGuardProofTx(
 			hasParent := rv[3] != nil
 			parentID := string(rv[3])
 			hasSrc := len(rv[10]) == 1 && rv[10][0] != 0
-			if srcID != "" {
-				srcSet[srcID] = struct{}{}
-			}
+			srcSet[srcID] = struct{}{}
 			if hasChunkSchema && hasSrc && string(rv[15]) == pgstore.SourceStorageChunked {
 				chunkedSrcSet[srcID] = struct{}{}
 			}
@@ -1220,7 +1220,7 @@ func (s *Store) buildExactGuardProofTx(
 		dr := docRev{doc: entries[i].anchor.Doc, rev: entries[i].anchor.Revision}
 		isValid := false
 		if revHasEntryManifest[dr] {
-			if entries[i].firstPID != "" {
+			if entries[i].hasFirstPID {
 				if r, ok := projReasons[entries[i].firstPID]; ok && r == "" {
 					allOK := true
 					for _, pid := range entries[i].extraPIDs {
