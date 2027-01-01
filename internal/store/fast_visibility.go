@@ -28,10 +28,12 @@ type verifiedProjKey struct {
 	projXmin     string
 	projCmin     string
 	projCtid     string
+	projTuple    exactTupleMVCC
 	sourceID     string
 	sourceXmin   string
 	sourceCmin   string
 	sourceCtid   string
+	sourceTuple  exactTupleMVCC
 	storageMode  string
 	chunkStamp   string
 }
@@ -116,11 +118,13 @@ type fetchedProjMeta struct {
 	pXmin       string
 	pCmin       string
 	pCtid       string
+	pTuple      exactTupleMVCC
 	hasSrc      bool
 	withdrawn   bool
 	sXmin       string
 	sCmin       string
 	sCtid       string
+	sTuple      exactTupleMVCC
 	storageMode string
 	bodyBytes   int
 	bodyIsNull  bool
@@ -186,10 +190,12 @@ func (s *Store) verifyFetchedRootProjections(ctx context.Context, q queryRunner,
 				projXmin:     mr.pXmin,
 				projCmin:     mr.pCmin,
 				projCtid:     mr.pCtid,
+				projTuple:    mr.pTuple,
 				sourceID:     mr.srcID,
 				sourceXmin:   mr.sXmin,
 				sourceCmin:   mr.sCmin,
 				sourceCtid:   mr.sCtid,
+				sourceTuple:  mr.sTuple,
 				storageMode:  pgstore.SourceStorageInline,
 			}
 			if cached, ok := s.projCache.get(key); ok {
@@ -222,10 +228,12 @@ func (s *Store) verifyFetchedRootProjections(ctx context.Context, q queryRunner,
 					projXmin:     mr.pXmin,
 					projCmin:     mr.pCmin,
 					projCtid:     mr.pCtid,
+					projTuple:    mr.pTuple,
 					sourceID:     mr.srcID,
 					sourceXmin:   mr.sXmin,
 					sourceCmin:   mr.sCmin,
 					sourceCtid:   mr.sCtid,
+					sourceTuple:  mr.sTuple,
 					storageMode:  pgstore.SourceStorageChunked,
 				},
 			})

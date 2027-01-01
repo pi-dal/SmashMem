@@ -995,6 +995,7 @@ func TestPerf030Realistic30kAndGuard8585Profile(t *testing.T) {
 		t.Fatalf("store.ThreadActivity: %v", err)
 	}
 	warmProf := fix.store.LastSessionStageProfile()
+	warmGuardProf := fix.store.LastGuardStageProfile()
 
 	t0 = time.Now()
 	_, err = fix.store.ThreadStepsPage(ctx, fix.megaThreadID, store.ThreadStepsPageOptions{
@@ -1120,6 +1121,14 @@ func TestPerf030Realistic30kAndGuard8585Profile(t *testing.T) {
 		float64(warmProf.ColdVerifyUs)/1000.0,
 		float64(warmProf.HeadCiteUs)/1000.0,
 		float64(warmProf.CitedClosureUs)/1000.0,
+	)
+	fmt.Fprintf(&rep, "Warm Write Guard Stage Profile: BodyHits=%d BodyMisses=%d Entries=%.2fms BodyHydrate=%.2fms Reasons=%.2fms Links=%.2fms GuardEval=%.2fms\n",
+		warmGuardProf.BodyHits, warmGuardProf.BodyMisses,
+		float64(warmGuardProf.EntriesUs)/1000.0,
+		float64(warmGuardProf.BodyHydrateUs)/1000.0,
+		float64(warmGuardProf.ReasonsUs)/1000.0,
+		float64(warmGuardProf.LinksUs)/1000.0,
+		float64(warmGuardProf.EvalUs)/1000.0,
 	)
 	fmt.Fprintf(&rep, "Concurrent 4-Way Request Overlap (%d bursts x 4 endpoints): BurstWallP50=%.2fms BurstWallP95=%.2fms PerReqP50=%.2fms PerReqP95=%.2fms PoolTotalConns=%d PoolAcquireCount=%d\n\n",
 		overlapRounds,

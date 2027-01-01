@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,7 +37,10 @@ type Store struct {
 	adapters           map[string]AdapterInfo
 	projCache          *projVerifyCache
 	sessVisCache       *sessionVisCache
+	entryBodyCache     *entryBodyMVCCCache
+	guardProofCache    *guardMVCCProofCache
 	lastSessProf       SessionStageProfile
+	lastGuardProf      GuardStageProfile
 	reuseSchemaPresent atomic.Bool
 	chunkSchemaPresent atomic.Bool
 }
@@ -49,13 +51,15 @@ func New(db *pgxpool.Pool, scope string) *Store {
 		scope = "default"
 	}
 	s := &Store{
-		db:           db,
-		pg:           pgstore.New(db),
-		scope:        scope,
-		analyzers:    map[string]GraphAnalyzer{},
-		adapters:     map[string]AdapterInfo{},
-		projCache:    newProjVerifyCache(),
-		sessVisCache: newSessionVisCache(),
+		db:              db,
+		pg:              pgstore.New(db),
+		scope:           scope,
+		analyzers:       map[string]GraphAnalyzer{},
+		adapters:        map[string]AdapterInfo{},
+		projCache:       newProjVerifyCache(),
+		sessVisCache:    newSessionVisCache(),
+		entryBodyCache:  newEntryBodyMVCCCache(),
+		guardProofCache: newGuardMVCCProofCache(),
 	}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("SMASHMEM_LEGACY_VIS")), "1") ||
 		strings.EqualFold(strings.TrimSpace(os.Getenv("SMASHMEM_LEGACY_VIS")), "true") {
@@ -2321,102 +2325,7 @@ func (s *Store) forEachDiaryLinkWithRunner(ctx context.Context, q queryRunner, v
 // EvaluateWriteGuard projects live Layer-D active entries + typed links into SMASH/core/guard and evaluates tool calls.
 // All active entries, evidence proofs, and dependency links are read inside a single REPEATABLE READ snapshot.
 func (s *Store) EvaluateWriteGuard(ctx context.Context, req GuardCheckRequest) (GuardCheckResponse, error) {
-	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		return GuardCheckResponse{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	type activeEntryRow struct {
-		anchor pgstore.Anchor
-		body   string
-	}
-	rows, err := tx.Query(ctx, `
-		SELECT d.doc_id, d.head_revision, e.eid, e.body
-		FROM pm_documents d
-		JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
-		WHERE d.scope=$1 AND e.status='active'
-		ORDER BY d.doc_id ASC, e.eid ASC`, s.scope)
-	if err != nil {
-		return GuardCheckResponse{}, err
-	}
-	var entries []activeEntryRow
-	var anchors []pgstore.Anchor
-	for rows.Next() {
-		var row activeEntryRow
-		if err := rows.Scan(&row.anchor.Doc, &row.anchor.Revision, &row.anchor.EID, &row.body); err != nil {
-			rows.Close()
-			return GuardCheckResponse{}, err
-		}
-		entries = append(entries, row)
-		anchors = append(anchors, row.anchor)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return GuardCheckResponse{}, err
-	}
-
-	reasons, err := s.headEntryReasonsBatch(ctx, tx, anchors)
-	if err != nil {
-		return GuardCheckResponse{}, err
-	}
-
-	var gs guard.Store
-	gs.Records = make([]guard.Record, len(entries))
-	for i, row := range entries {
-		reason, ok := reasons[row.anchor]
-		gs.Records[i] = guard.Record{
-			ID:    row.anchor.Doc,
-			Text:  row.body,
-			Valid: ok && reason == "",
-		}
-	}
-
-	if err := s.forEachDiaryLinkWithRunner(ctx, tx, func(src, kind string, dst pgstore.Anchor) {
-		gs.Links = append(gs.Links, guard.Link{Source: src, Kind: kind, Target: dst.Doc})
-	}); err != nil {
-		return GuardCheckResponse{}, err
-	}
-
-	if err := tx.Rollback(ctx); err != nil && err != pgx.ErrTxClosed {
-		return GuardCheckResponse{}, err
-	}
-
-	kind := req.Kind
-	if kind == "" {
-		kind = guard.Task
-	}
-	tools := req.Tools
-	if len(tools) == 0 {
-		tools = map[string]guard.Mode{}
-		for _, c := range req.Calls {
-			tools[c.Tool] = guard.Write
-		}
-	}
-	cfg := guard.Config{
-		Kind:      kind,
-		Tools:     tools,
-		IdentArgs: req.IdentArgs,
-		Policy:    req.Policy,
-	}
-	verdict := guard.Evaluate(gs, cfg, req.Calls)
-	notices := guard.NoticesFor(gs, tools)
-	wmap := guard.Withheld(gs)
-	wids := make([]string, 0, len(wmap))
-	for id := range wmap {
-		wids = append(wids, id)
-	}
-	sort.Strings(wids)
-	return GuardCheckResponse{
-		Allowed:  !verdict.Blocked,
-		Blocks:   verdict.Blocks,
-		Notices:  notices,
-		Withheld: wids,
-		Checked:  len(gs.Records),
-	}, nil
+	return s.evaluateWriteGuardFast(ctx, req)
 }
 
 // SHA256Hex returns the lowercase hex SHA-256 digest of b.
