@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/jackc/pgx/v5"
 	"github.com/pi-dal/smashmem/internal/config"
 	"github.com/pi-dal/smashmem/internal/store"
 )
@@ -31,9 +32,14 @@ const (
 )
 
 // ErrSyncConflict is returned when an incoming sync bundle attempts to merge divergent
-// M0/E/D content under an existing immutable identifier. ApplyBundle refuses the bundle
-// atomically before committing so local state is never partially mixed.
+// M0/E/D content or inconsistent session versions under an existing immutable identifier.
+// ApplyBundle refuses the bundle atomically before committing so local state is never partially mixed.
 var ErrSyncConflict = errors.New("sync conflict")
+
+// ErrIncompleteBundle is returned when an incoming sync bundle is missing required
+// referenced records (e.g. a torn export whose thread head source or session artifacts
+// are absent). ApplyBundle refuses incomplete bundles atomically before writing.
+var ErrIncompleteBundle = errors.New("incomplete sync bundle")
 
 // Bundle is a portable, content-addressed snapshot of all three SMASH layers (M0 / E / D)
 // plus companion SmashMem tables, designed for conflict-free idempotent cross-device merging.
@@ -446,7 +452,9 @@ func (svc *Service) StopLoop() {
 	}
 }
 
-// ExportBundle extracts the complete three-layer scope snapshot from PostgreSQL.
+// ExportBundle extracts a single-snapshot consistent three-layer scope export from PostgreSQL
+// inside one REPEATABLE READ READ ONLY transaction (closing every cursor before the next query
+// to prevent pgx cursor/pool deadlocks and propagating all query/scan/integrity errors).
 func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	cfg := svc.Config()
 	scope := svc.store.Scope()
@@ -458,14 +466,24 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		GeneratedAt: time.Now().UTC(),
 	}
 
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return Bundle{}, fmt.Errorf("begin export snapshot: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	txPG := svc.store.PG().WithTx(tx)
+
 	// M0
-	hasChunkSchema, err := svc.store.PG().HasSourceChunkSchema(ctx)
+	hasChunkSchema, err := txPG.HasSourceChunkSchema(ctx)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("check pm_source_chunks schema: %w", err)
 	}
 	hasChunkedSources := false
 	if hasChunkSchema {
-		sRows, err := db.Query(ctx, `
+		sRows, err := tx.Query(ctx, `
 			SELECT source_id, body, withdrawn, storage_mode, COALESCE(body_bytes, 0), body_sha256
 			FROM pm_sources WHERE scope=$1 ORDER BY source_id`, scope)
 		if err != nil {
@@ -478,12 +496,11 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 				return Bundle{}, fmt.Errorf("scan pm_sources: %w", err)
 			}
 			if r.StorageMode == pgstore.SourceStorageChunked {
-				hasChunkedSources = true
-				// Fail closed on export if any chunked source has missing or corrupted chunks.
-				if _, _, err := svc.store.PG().GetSourceBody(ctx, scope, r.SourceID); err != nil {
+				if len(r.Body) != 0 {
 					sRows.Close()
-					return Bundle{}, fmt.Errorf("verify chunked pm_sources %s: %w", r.SourceID, err)
+					return Bundle{}, fmt.Errorf("verify chunked pm_sources %s: non-null inline body on chunked source", r.SourceID)
 				}
+				hasChunkedSources = true
 				r.Body = nil
 			} else {
 				r.StorageMode = ""
@@ -498,7 +515,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		}
 
 		if hasChunkedSources {
-			cRows, err := db.Query(ctx, `
+			cRows, err := tx.Query(ctx, `
 				SELECT DISTINCT c.chunk_sha256, c.byte_length, c.data
 				FROM pm_source_chunks c
 				JOIN pm_source_chunk_refs r ON r.scope = c.scope AND r.chunk_sha256 = c.chunk_sha256
@@ -521,7 +538,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 				return Bundle{}, fmt.Errorf("rows pm_source_chunks: %w", err)
 			}
 
-			mRows, err := db.Query(ctx, `
+			mRows, err := tx.Query(ctx, `
 				SELECT r.source_id, r.chunk_idx, r.chunk_sha256, r.byte_start, r.byte_end
 				FROM pm_source_chunk_refs r
 				JOIN pm_sources s ON s.scope = r.scope AND s.source_id = r.source_id
@@ -542,9 +559,15 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 			if err := mRows.Err(); err != nil {
 				return Bundle{}, fmt.Errorf("rows pm_source_chunk_refs: %w", err)
 			}
+
+			// Fail closed on export if any chunked source has missing, non-contiguous, or corrupted chunks
+			// in this snapshot (verified in-memory from the snapshot rows with zero extra DB connections).
+			if _, err := verifyChunkedBundleSources(b.Sources, b.SourceChunks, b.SourceManifests); err != nil {
+				return Bundle{}, fmt.Errorf("verify exported chunked sources: %w", err)
+			}
 		}
 	} else {
-		sRows, err := db.Query(ctx, `SELECT source_id, body, withdrawn FROM pm_sources WHERE scope=$1 ORDER BY source_id`, scope)
+		sRows, err := tx.Query(ctx, `SELECT source_id, body, withdrawn FROM pm_sources WHERE scope=$1 ORDER BY source_id`, scope)
 		if err != nil {
 			return Bundle{}, fmt.Errorf("export pm_sources: %w", err)
 		}
@@ -562,7 +585,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		}
 	}
 
-	hasContentReuse, err := svc.store.PG().HasContentReuseSchema(ctx)
+	hasContentReuse, err := txPG.HasContentReuseSchema(ctx)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("check content reuse schema: %w", err)
 	}
@@ -573,7 +596,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		artExportTbl = "pm_hg_artifacts_effective"
 	}
 
-	pRows, err := db.Query(ctx, `SELECT projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body FROM `+projExportTbl+` WHERE scope=$1 ORDER BY seq ASC`, scope)
+	pRows, err := tx.Query(ctx, `SELECT projection_id, source_id, parent_projection_id, byte_start, byte_end, digest, body FROM `+projExportTbl+` WHERE scope=$1 ORDER BY seq ASC`, scope)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("export pm_projections: %w", err)
 	}
@@ -591,7 +614,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	}
 
 	// E
-	aRows, err := db.Query(ctx, `SELECT session_id, artifact_id, kind, step_idx, body, entities, projection_id FROM `+artExportTbl+` WHERE scope=$1 ORDER BY session_id, step_idx`, scope)
+	aRows, err := tx.Query(ctx, `SELECT session_id, artifact_id, kind, step_idx, body, entities, projection_id FROM `+artExportTbl+` WHERE scope=$1 ORDER BY session_id, step_idx`, scope)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("export pm_hg_artifacts: %w", err)
 	}
@@ -608,7 +631,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		return Bundle{}, fmt.Errorf("rows pm_hg_artifacts: %w", err)
 	}
 
-	heRows, err := db.Query(ctx, `SELECT session_id, edge_id, step_idx FROM pm_hg_hyperedges WHERE scope=$1`, scope)
+	heRows, err := tx.Query(ctx, `SELECT session_id, edge_id, step_idx FROM pm_hg_hyperedges WHERE scope=$1`, scope)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("export pm_hg_hyperedges: %w", err)
 	}
@@ -625,7 +648,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		return Bundle{}, fmt.Errorf("rows pm_hg_hyperedges: %w", err)
 	}
 
-	vRows, err := db.Query(ctx, `SELECT session_id, edge_id, artifact_id FROM pm_hg_vis WHERE scope=$1 ORDER BY session_id, edge_id, artifact_id`, scope)
+	vRows, err := tx.Query(ctx, `SELECT session_id, edge_id, artifact_id FROM pm_hg_vis WHERE scope=$1 ORDER BY session_id, edge_id, artifact_id`, scope)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("export pm_hg_vis: %w", err)
 	}
@@ -643,14 +666,14 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	}
 
 	var hasVisSpecs, hasVisDeltas bool
-	if err := db.QueryRow(ctx, `SELECT to_regclass('pm_hg_vis_specs') IS NOT NULL, to_regclass('pm_hg_vis_deltas') IS NOT NULL`).Scan(&hasVisSpecs, &hasVisDeltas); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('pm_hg_vis_specs') IS NOT NULL, to_regclass('pm_hg_vis_deltas') IS NOT NULL`).Scan(&hasVisSpecs, &hasVisDeltas); err != nil {
 		return Bundle{}, fmt.Errorf("check compact vis tables: %w", err)
 	}
 	if hasVisSpecs != hasVisDeltas {
 		return Bundle{}, fmt.Errorf("inconsistent compact vis schema: pm_hg_vis_specs=%v pm_hg_vis_deltas=%v", hasVisSpecs, hasVisDeltas)
 	}
 	if hasVisSpecs {
-		spRows, err := db.Query(ctx, `SELECT session_id, edge_id, base_edge_id, include_base_out FROM pm_hg_vis_specs WHERE scope=$1 ORDER BY session_id, edge_id`, scope)
+		spRows, err := tx.Query(ctx, `SELECT session_id, edge_id, base_edge_id, include_base_out FROM pm_hg_vis_specs WHERE scope=$1 ORDER BY session_id, edge_id`, scope)
 		if err != nil {
 			return Bundle{}, fmt.Errorf("export pm_hg_vis_specs: %w", err)
 		}
@@ -667,7 +690,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 			return Bundle{}, fmt.Errorf("rows pm_hg_vis_specs: %w", err)
 		}
 
-		dRows, err := db.Query(ctx, `SELECT session_id, edge_id, artifact_id, op FROM pm_hg_vis_deltas WHERE scope=$1 ORDER BY session_id, edge_id, artifact_id`, scope)
+		dRows, err := tx.Query(ctx, `SELECT session_id, edge_id, artifact_id, op FROM pm_hg_vis_deltas WHERE scope=$1 ORDER BY session_id, edge_id, artifact_id`, scope)
 		if err != nil {
 			return Bundle{}, fmt.Errorf("export pm_hg_vis_deltas: %w", err)
 		}
@@ -699,7 +722,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		}
 	}
 
-	oRows, err := db.Query(ctx, `SELECT session_id, edge_id, artifact_id FROM pm_hg_out WHERE scope=$1`, scope)
+	oRows, err := tx.Query(ctx, `SELECT session_id, edge_id, artifact_id FROM pm_hg_out WHERE scope=$1`, scope)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("export pm_hg_out: %w", err)
 	}
@@ -715,7 +738,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	if err := oRows.Err(); err != nil {
 		return Bundle{}, fmt.Errorf("rows pm_hg_out: %w", err)
 	}
-	fnRows, err := db.Query(ctx, `SELECT session_id, call_id, return_id FROM pm_hg_fn_edges WHERE scope=$1`, scope)
+	fnRows, err := tx.Query(ctx, `SELECT session_id, call_id, return_id FROM pm_hg_fn_edges WHERE scope=$1`, scope)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("export pm_hg_fn_edges: %w", err)
 	}
@@ -732,7 +755,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		return Bundle{}, fmt.Errorf("rows pm_hg_fn_edges: %w", err)
 	}
 
-	cpRows, err := db.Query(ctx, `SELECT session_id, checkpoint_id, revision, prev_checkpoint_id, summary_artifact_id, summary_sha256, covered_subgraph_sha256, last_message_ref, frontier_refs FROM pm_hg_checkpoints WHERE scope=$1 ORDER BY session_id, revision ASC`, scope)
+	cpRows, err := tx.Query(ctx, `SELECT session_id, checkpoint_id, revision, prev_checkpoint_id, summary_artifact_id, summary_sha256, covered_subgraph_sha256, last_message_ref, frontier_refs FROM pm_hg_checkpoints WHERE scope=$1 ORDER BY session_id, revision ASC`, scope)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("export pm_hg_checkpoints: %w", err)
 	}
@@ -750,78 +773,127 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	}
 
 	// D
-	if rows, err := db.Query(ctx, `SELECT doc_id, head_revision FROM pm_documents WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r DocumentRow
-			if rows.Scan(&r.DocID, &r.HeadRevision) == nil {
-				b.Documents = append(b.Documents, r)
-			}
-		}
-		rows.Close()
-	}
-	if rows, err := db.Query(ctx, `SELECT doc_id, revision FROM pm_revisions WHERE scope=$1 ORDER BY doc_id, revision`, scope); err == nil {
-		for rows.Next() {
-			var r RevisionRow
-			if rows.Scan(&r.DocID, &r.Revision) == nil {
-				b.Revisions = append(b.Revisions, r)
-			}
-		}
-		rows.Close()
-	}
-	if rows, err := db.Query(ctx, `SELECT doc_id, revision, eid, body, status FROM pm_entries WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r EntryRow
-			if rows.Scan(&r.DocID, &r.Revision, &r.EID, &r.Body, &r.Status) == nil {
-				b.Entries = append(b.Entries, r)
-			}
-		}
-		rows.Close()
-	}
-	links, err := db.Query(ctx, `SELECT doc_id, revision, src_eid, kind, dst_doc, dst_revision, dst_eid FROM pm_links WHERE scope=$1`, scope)
+	docRows, err := tx.Query(ctx, `SELECT doc_id, head_revision FROM pm_documents WHERE scope=$1`, scope)
 	if err != nil {
-		return Bundle{}, err
+		return Bundle{}, fmt.Errorf("export pm_documents: %w", err)
+	}
+	for docRows.Next() {
+		var r DocumentRow
+		if err := docRows.Scan(&r.DocID, &r.HeadRevision); err != nil {
+			docRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_documents: %w", err)
+		}
+		b.Documents = append(b.Documents, r)
+	}
+	docRows.Close()
+	if err := docRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_documents: %w", err)
+	}
+
+	revRows, err := tx.Query(ctx, `SELECT doc_id, revision FROM pm_revisions WHERE scope=$1 ORDER BY doc_id, revision`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_revisions: %w", err)
+	}
+	for revRows.Next() {
+		var r RevisionRow
+		if err := revRows.Scan(&r.DocID, &r.Revision); err != nil {
+			revRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_revisions: %w", err)
+		}
+		b.Revisions = append(b.Revisions, r)
+	}
+	revRows.Close()
+	if err := revRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_revisions: %w", err)
+	}
+
+	entRows, err := tx.Query(ctx, `SELECT doc_id, revision, eid, body, status FROM pm_entries WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_entries: %w", err)
+	}
+	for entRows.Next() {
+		var r EntryRow
+		if err := entRows.Scan(&r.DocID, &r.Revision, &r.EID, &r.Body, &r.Status); err != nil {
+			entRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_entries: %w", err)
+		}
+		b.Entries = append(b.Entries, r)
+	}
+	entRows.Close()
+	if err := entRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_entries: %w", err)
+	}
+
+	links, err := tx.Query(ctx, `SELECT doc_id, revision, src_eid, kind, dst_doc, dst_revision, dst_eid FROM pm_links WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_links: %w", err)
 	}
 	for links.Next() {
 		var r LinkRow
 		if err := links.Scan(&r.DocID, &r.Revision, &r.SrcEID, &r.Kind, &r.DstDocID, &r.DstRevision, &r.DstEID); err != nil {
 			links.Close()
-			return Bundle{}, err
+			return Bundle{}, fmt.Errorf("scan pm_links: %w", err)
 		}
 		b.Links = append(b.Links, r)
 	}
+	links.Close()
 	if err := links.Err(); err != nil {
-		return Bundle{}, err
-	}
-	if rows, err := db.Query(ctx, `SELECT doc_id, revision, projection_id FROM pm_manifest WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r ManifestRow
-			if rows.Scan(&r.DocID, &r.Revision, &r.ProjectionID) == nil {
-				b.Manifests = append(b.Manifests, r)
-			}
-		}
-		rows.Close()
-	}
-	if rows, err := db.Query(ctx, `SELECT doc_id, revision, eid, projection_id FROM pm_entry_manifest WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r EntryManifestRow
-			if rows.Scan(&r.DocID, &r.Revision, &r.EID, &r.ProjectionID) == nil {
-				b.EntryManifests = append(b.EntryManifests, r)
-			}
-		}
-		rows.Close()
+		return Bundle{}, fmt.Errorf("rows pm_links: %w", err)
 	}
 
-	// Companion sm_*
-	if rows, err := db.Query(ctx, `SELECT doc, revision, eid, title, unit_type, importance, labels, origin, favorite, thread_id, COALESCE(workspace, ''), created_at FROM sm_memory_meta WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r MemoryMetaRow
-			if rows.Scan(&r.Doc, &r.Revision, &r.EID, &r.Title, &r.UnitType, &r.Importance, &r.Labels, &r.Origin, &r.Favorite, &r.ThreadID, &r.Workspace, &r.CreatedAt) == nil {
-				b.MemoryMeta = append(b.MemoryMeta, r)
-			}
-		}
-		rows.Close()
+	manRows, err := tx.Query(ctx, `SELECT doc_id, revision, projection_id FROM pm_manifest WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_manifest: %w", err)
 	}
-	tRows, err := db.Query(ctx, `SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, metadata FROM sm_threads WHERE scope=$1`, scope)
+	for manRows.Next() {
+		var r ManifestRow
+		if err := manRows.Scan(&r.DocID, &r.Revision, &r.ProjectionID); err != nil {
+			manRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_manifest: %w", err)
+		}
+		b.Manifests = append(b.Manifests, r)
+	}
+	manRows.Close()
+	if err := manRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_manifest: %w", err)
+	}
+
+	emRows, err := tx.Query(ctx, `SELECT doc_id, revision, eid, projection_id FROM pm_entry_manifest WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export pm_entry_manifest: %w", err)
+	}
+	for emRows.Next() {
+		var r EntryManifestRow
+		if err := emRows.Scan(&r.DocID, &r.Revision, &r.EID, &r.ProjectionID); err != nil {
+			emRows.Close()
+			return Bundle{}, fmt.Errorf("scan pm_entry_manifest: %w", err)
+		}
+		b.EntryManifests = append(b.EntryManifests, r)
+	}
+	emRows.Close()
+	if err := emRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows pm_entry_manifest: %w", err)
+	}
+
+	// Companion sm_* (all read from the exact same REPEATABLE READ snapshot)
+	mmRows, err := tx.Query(ctx, `SELECT doc, revision, eid, title, unit_type, importance, labels, origin, favorite, thread_id, COALESCE(workspace, ''), created_at FROM sm_memory_meta WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export sm_memory_meta: %w", err)
+	}
+	for mmRows.Next() {
+		var r MemoryMetaRow
+		if err := mmRows.Scan(&r.Doc, &r.Revision, &r.EID, &r.Title, &r.UnitType, &r.Importance, &r.Labels, &r.Origin, &r.Favorite, &r.ThreadID, &r.Workspace, &r.CreatedAt); err != nil {
+			mmRows.Close()
+			return Bundle{}, fmt.Errorf("scan sm_memory_meta: %w", err)
+		}
+		b.MemoryMeta = append(b.MemoryMeta, r)
+	}
+	mmRows.Close()
+	if err := mmRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows sm_memory_meta: %w", err)
+	}
+
+	tRows, err := tx.Query(ctx, `SELECT thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, metadata FROM sm_threads WHERE scope=$1`, scope)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("export sm_threads: %w", err)
 	}
@@ -837,13 +909,14 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 	if err := tRows.Err(); err != nil {
 		return Bundle{}, fmt.Errorf("rows sm_threads: %w", err)
 	}
+
 	var hasThreadSourcesTbl bool
-	if err := db.QueryRow(ctx, `SELECT to_regclass('sm_thread_sources') IS NOT NULL`).Scan(&hasThreadSourcesTbl); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('sm_thread_sources') IS NOT NULL`).Scan(&hasThreadSourcesTbl); err != nil {
 		return Bundle{}, fmt.Errorf("check sm_thread_sources table: %w", err)
 	}
 	if hasThreadSourcesTbl {
 		var hasTSWorkspace bool
-		if err := db.QueryRow(ctx, `
+		if err := tx.QueryRow(ctx, `
 			SELECT EXISTS (
 				SELECT 1 FROM pg_attribute
 				WHERE attrelid = 'sm_thread_sources'::regclass AND attname = 'workspace' AND NOT attisdropped
@@ -854,7 +927,7 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 		if hasTSWorkspace {
 			tsQuery = `SELECT thread_id, session_id, source_id, COALESCE(workspace, ''), created_at FROM sm_thread_sources WHERE scope=$1 ORDER BY thread_id, session_id, source_id`
 		}
-		tsRows, err := db.Query(ctx, tsQuery, scope)
+		tsRows, err := tx.Query(ctx, tsQuery, scope)
 		if err != nil {
 			return Bundle{}, fmt.Errorf("export sm_thread_sources: %w", err)
 		}
@@ -904,59 +977,107 @@ func (svc *Service) ExportBundle(ctx context.Context) (Bundle, error) {
 			}
 		}
 	}
-	if rows, err := db.Query(ctx, `SELECT overlay_id, name, kind, description, enabled, color FROM sm_overlays WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r OverlayRow
-			if rows.Scan(&r.OverlayID, &r.Name, &r.Kind, &r.Description, &r.Enabled, &r.Color) == nil {
-				b.Overlays = append(b.Overlays, r)
-			}
-		}
-		rows.Close()
+
+	ovRows, err := tx.Query(ctx, `SELECT overlay_id, name, kind, description, enabled, color FROM sm_overlays WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export sm_overlays: %w", err)
 	}
-	if rows, err := db.Query(ctx, `SELECT overlay_id, node_id, label, node_type, anchor_layer, anchor_id, properties FROM sm_overlay_nodes WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r OverlayNodeRow
-			if rows.Scan(&r.OverlayID, &r.NodeID, &r.Label, &r.NodeType, &r.AnchorLayer, &r.AnchorID, &r.Properties) == nil {
-				b.OverlayNodes = append(b.OverlayNodes, r)
-			}
+	for ovRows.Next() {
+		var r OverlayRow
+		if err := ovRows.Scan(&r.OverlayID, &r.Name, &r.Kind, &r.Description, &r.Enabled, &r.Color); err != nil {
+			ovRows.Close()
+			return Bundle{}, fmt.Errorf("scan sm_overlays: %w", err)
 		}
-		rows.Close()
+		b.Overlays = append(b.Overlays, r)
 	}
-	if rows, err := db.Query(ctx, `SELECT overlay_id, src_node_id, dst_node_id, relation, properties FROM sm_overlay_edges WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r OverlayEdgeRow
-			if rows.Scan(&r.OverlayID, &r.SrcNodeID, &r.DstNodeID, &r.Relation, &r.Properties) == nil {
-				b.OverlayEdges = append(b.OverlayEdges, r)
-			}
-		}
-		rows.Close()
+	ovRows.Close()
+	if err := ovRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows sm_overlays: %w", err)
 	}
-	if rows, err := db.Query(ctx, `SELECT name, description, color, propagates_closure, directed FROM sm_ext_edge_types WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r ExtEdgeTypeRow
-			if rows.Scan(&r.Name, &r.Description, &r.Color, &r.PropagatesClosure, &r.Directed) == nil {
-				b.ExtEdgeTypes = append(b.ExtEdgeTypes, r)
-			}
-		}
-		rows.Close()
+
+	ovnRows, err := tx.Query(ctx, `SELECT overlay_id, node_id, label, node_type, anchor_layer, anchor_id, properties FROM sm_overlay_nodes WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export sm_overlay_nodes: %w", err)
 	}
-	if rows, err := db.Query(ctx, `SELECT src_layer, src_id, dst_layer, dst_id, edge_type, weight, metadata FROM sm_ext_links WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r ExtLinkRow
-			if rows.Scan(&r.SrcLayer, &r.SrcID, &r.DstLayer, &r.DstID, &r.EdgeType, &r.Weight, &r.Metadata) == nil {
-				b.ExtLinks = append(b.ExtLinks, r)
-			}
+	for ovnRows.Next() {
+		var r OverlayNodeRow
+		if err := ovnRows.Scan(&r.OverlayID, &r.NodeID, &r.Label, &r.NodeType, &r.AnchorLayer, &r.AnchorID, &r.Properties); err != nil {
+			ovnRows.Close()
+			return Bundle{}, fmt.Errorf("scan sm_overlay_nodes: %w", err)
 		}
-		rows.Close()
+		b.OverlayNodes = append(b.OverlayNodes, r)
 	}
-	if rows, err := db.Query(ctx, `SELECT day_key, content, source, updated_at FROM sm_working_memory WHERE scope=$1`, scope); err == nil {
-		for rows.Next() {
-			var r WorkingMemRow
-			if rows.Scan(&r.DayKey, &r.Content, &r.Source, &r.UpdatedAt) == nil {
-				b.WorkingMemory = append(b.WorkingMemory, r)
-			}
+	ovnRows.Close()
+	if err := ovnRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows sm_overlay_nodes: %w", err)
+	}
+
+	oveRows, err := tx.Query(ctx, `SELECT overlay_id, src_node_id, dst_node_id, relation, properties FROM sm_overlay_edges WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export sm_overlay_edges: %w", err)
+	}
+	for oveRows.Next() {
+		var r OverlayEdgeRow
+		if err := oveRows.Scan(&r.OverlayID, &r.SrcNodeID, &r.DstNodeID, &r.Relation, &r.Properties); err != nil {
+			oveRows.Close()
+			return Bundle{}, fmt.Errorf("scan sm_overlay_edges: %w", err)
 		}
-		rows.Close()
+		b.OverlayEdges = append(b.OverlayEdges, r)
+	}
+	oveRows.Close()
+	if err := oveRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows sm_overlay_edges: %w", err)
+	}
+
+	etRows, err := tx.Query(ctx, `SELECT name, description, color, propagates_closure, directed FROM sm_ext_edge_types WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export sm_ext_edge_types: %w", err)
+	}
+	for etRows.Next() {
+		var r ExtEdgeTypeRow
+		if err := etRows.Scan(&r.Name, &r.Description, &r.Color, &r.PropagatesClosure, &r.Directed); err != nil {
+			etRows.Close()
+			return Bundle{}, fmt.Errorf("scan sm_ext_edge_types: %w", err)
+		}
+		b.ExtEdgeTypes = append(b.ExtEdgeTypes, r)
+	}
+	etRows.Close()
+	if err := etRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows sm_ext_edge_types: %w", err)
+	}
+
+	elRows, err := tx.Query(ctx, `SELECT src_layer, src_id, dst_layer, dst_id, edge_type, weight, metadata FROM sm_ext_links WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export sm_ext_links: %w", err)
+	}
+	for elRows.Next() {
+		var r ExtLinkRow
+		if err := elRows.Scan(&r.SrcLayer, &r.SrcID, &r.DstLayer, &r.DstID, &r.EdgeType, &r.Weight, &r.Metadata); err != nil {
+			elRows.Close()
+			return Bundle{}, fmt.Errorf("scan sm_ext_links: %w", err)
+		}
+		b.ExtLinks = append(b.ExtLinks, r)
+	}
+	elRows.Close()
+	if err := elRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows sm_ext_links: %w", err)
+	}
+
+	wmRows, err := tx.Query(ctx, `SELECT day_key, content, source, updated_at FROM sm_working_memory WHERE scope=$1`, scope)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("export sm_working_memory: %w", err)
+	}
+	for wmRows.Next() {
+		var r WorkingMemRow
+		if err := wmRows.Scan(&r.DayKey, &r.Content, &r.Source, &r.UpdatedAt); err != nil {
+			wmRows.Close()
+			return Bundle{}, fmt.Errorf("scan sm_working_memory: %w", err)
+		}
+		b.WorkingMemory = append(b.WorkingMemory, r)
+	}
+	wmRows.Close()
+	if err := wmRows.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("rows sm_working_memory: %w", err)
 	}
 	return b, nil
 }
@@ -985,60 +1106,10 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 	}
 
 	// Pre-verify every chunk and every chunked source manifest before beginning DB writes.
-	chunkMap := make(map[string]SourceChunkRow, len(b.SourceChunks))
-	for _, c := range b.SourceChunks {
-		if len(c.ChunkSHA256) != 32 || c.ByteLength <= 0 || len(c.Data) != c.ByteLength {
-			return MergeStats{}, fmt.Errorf("invalid source chunk metadata in sync bundle")
-		}
-		sum := sha256.Sum256(c.Data)
-		if !bytes.Equal(sum[:], c.ChunkSHA256) {
-			return MergeStats{}, fmt.Errorf("corrupted source chunk sha256 in sync bundle")
-		}
-		chunkMap[string(c.ChunkSHA256)] = c
-	}
-	manifestsBySource := make(map[string][]SourceManifestRow)
-	for _, m := range b.SourceManifests {
-		manifestsBySource[m.SourceID] = append(manifestsBySource[m.SourceID], m)
-	}
-	for _, r := range b.Sources {
-		if r.StorageMode != pgstore.SourceStorageChunked {
-			continue
-		}
-		if len(r.Body) != 0 || r.BodyBytes < 0 || len(r.BodySHA256) != 32 {
-			return MergeStats{}, fmt.Errorf("invalid chunked source metadata for %s", r.SourceID)
-		}
-		refs := manifestsBySource[r.SourceID]
-		h := sha256.New()
-		cursor := 0
-		for idx, m := range refs {
-			if m.ChunkIdx != idx || m.ByteStart != cursor || m.ByteEnd <= m.ByteStart {
-				return MergeStats{}, fmt.Errorf("non-contiguous manifest for chunked source %s at idx %d", r.SourceID, m.ChunkIdx)
-			}
-			c, ok := chunkMap[string(m.ChunkSHA256)]
-			if !ok || c.ByteLength != (m.ByteEnd-m.ByteStart) {
-				return MergeStats{}, fmt.Errorf("missing or mismatched chunk for %s idx %d", r.SourceID, m.ChunkIdx)
-			}
-			_, _ = h.Write(c.Data)
-			cursor = m.ByteEnd
-		}
-		if cursor != r.BodyBytes || !bytes.Equal(h.Sum(nil), r.BodySHA256) {
-			return MergeStats{}, fmt.Errorf("chunked source %s failed full sha256 verification", r.SourceID)
-		}
-	}
-
-	hasChunkSchema, err := svc.store.PG().HasSourceChunkSchema(ctx)
+	manifestsBySource, err := verifyChunkedBundleSources(b.Sources, b.SourceChunks, b.SourceManifests)
 	if err != nil {
-		return MergeStats{}, fmt.Errorf("check source chunk schema: %w", err)
+		return MergeStats{}, err
 	}
-	if hasChunkedPayload && !hasChunkSchema {
-		return MergeStats{}, fmt.Errorf("sync bundle contains chunked M0 sources but target database lacks pm_source_chunks; run Migrate first")
-	}
-
-	hasContentReuse, err := svc.store.PG().HasContentReuseSchema(ctx)
-	if err != nil {
-		return MergeStats{}, fmt.Errorf("check content reuse schema: %w", err)
-	}
-	useSharedContent := hasContentReuse && !svc.store.PG().ContentReuseDisabled()
 
 	scope := svc.store.Scope()
 	tx, err := svc.store.DB().Begin(ctx)
@@ -1046,6 +1117,21 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		return MergeStats{}, err
 	}
 	defer tx.Rollback(ctx)
+	txPG := svc.store.PG().WithTx(tx)
+
+	hasChunkSchema, err := txPG.HasSourceChunkSchema(ctx)
+	if err != nil {
+		return MergeStats{}, fmt.Errorf("check source chunk schema: %w", err)
+	}
+	if hasChunkedPayload && !hasChunkSchema {
+		return MergeStats{}, fmt.Errorf("sync bundle contains chunked M0 sources but target database lacks pm_source_chunks; run Migrate first")
+	}
+
+	hasContentReuse, err := txPG.HasContentReuseSchema(ctx)
+	if err != nil {
+		return MergeStats{}, fmt.Errorf("check content reuse schema: %w", err)
+	}
+	useSharedContent := hasContentReuse && !svc.store.PG().ContentReuseDisabled()
 
 	// Acquire per-thread advisory locks in deterministic sorted order before preflighting
 	// so concurrent imports/captures and sync merges on the same thread serialize cleanly.
@@ -1058,6 +1144,41 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 	for _, r := range b.ThreadSources {
 		if r.ThreadID != "" {
 			lockThreadSet[r.ThreadID] = struct{}{}
+		}
+	}
+	inSessLockSet := map[string]struct{}{}
+	for _, r := range b.HGArtifacts {
+		if r.SessionID != "" {
+			inSessLockSet[r.SessionID] = struct{}{}
+		}
+	}
+	for _, r := range b.HGHyperedges {
+		if r.SessionID != "" {
+			inSessLockSet[r.SessionID] = struct{}{}
+		}
+	}
+	if len(inSessLockSet) > 0 {
+		sessIDs := make([]string, 0, len(inSessLockSet))
+		for sid := range inSessLockSet {
+			sessIDs = append(sessIDs, sid)
+		}
+		lrows, err := tx.Query(ctx, `SELECT thread_id FROM sm_threads WHERE scope=$1 AND session_id = ANY($2)`, scope, sessIDs)
+		if err != nil {
+			return MergeStats{}, fmt.Errorf("lookup threads for session locks: %w", err)
+		}
+		for lrows.Next() {
+			var tid string
+			if err := lrows.Scan(&tid); err != nil {
+				lrows.Close()
+				return MergeStats{}, fmt.Errorf("scan thread lock id: %w", err)
+			}
+			if tid != "" {
+				lockThreadSet[tid] = struct{}{}
+			}
+		}
+		lrows.Close()
+		if err := lrows.Err(); err != nil {
+			return MergeStats{}, fmt.Errorf("rows thread lock ids: %w", err)
 		}
 	}
 	if len(lockThreadSet) > 0 {
@@ -1073,9 +1194,10 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		}
 	}
 
-	// Pre-write divergence verification: reject any conflicting M0/E/D records atomically
-	// BEFORE performing any writes so divergent peers never silently mix partial sessions.
-	if err := preflightBundleConflicts(ctx, tx, scope, b, hasChunkSchema, hasContentReuse); err != nil {
+	// Pre-write referential integrity, divergence verification, and coherent thread head planning:
+	// reject incomplete/torn bundles or conflicting M0/E/D records atomically BEFORE any writes.
+	preflight, err := preflightBundleConflicts(ctx, tx, scope, b, hasChunkSchema, hasContentReuse)
+	if err != nil {
 		return MergeStats{}, err
 	}
 
@@ -1335,10 +1457,12 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		if lbls == nil {
 			lbls = []string{}
 		}
-		_, _ = tx.Exec(ctx, `INSERT INTO sm_memory_meta (scope, doc, revision, eid, title, unit_type, importance, labels, origin, favorite, thread_id, workspace, created_at)
+		if _, err := tx.Exec(ctx, `INSERT INTO sm_memory_meta (scope, doc, revision, eid, title, unit_type, importance, labels, origin, favorite, thread_id, workspace, created_at)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 			ON CONFLICT (scope, doc, revision, eid) DO NOTHING`,
-			scope, r.Doc, r.Revision, r.EID, r.Title, r.UnitType, r.Importance, lbls, r.Origin, r.Favorite, r.ThreadID, r.Workspace, r.CreatedAt)
+			scope, r.Doc, r.Revision, r.EID, r.Title, r.UnitType, r.Importance, lbls, r.Origin, r.Favorite, r.ThreadID, r.Workspace, r.CreatedAt); err != nil {
+			return st, fmt.Errorf("merge sm_memory_meta %s@%d#%s: %w", r.Doc, r.Revision, r.EID, err)
+		}
 	}
 	var hasThreadSourcesTbl bool
 	if err := tx.QueryRow(ctx, `SELECT to_regclass('sm_thread_sources') IS NOT NULL`).Scan(&hasThreadSourcesTbl); err != nil {
@@ -1357,20 +1481,47 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		if len(meta) == 0 {
 			meta = []byte("{}")
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO sm_threads (scope, thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),$14)
-			ON CONFLICT (scope, thread_id) DO UPDATE SET
-				source_id=EXCLUDED.source_id, session_id=EXCLUDED.session_id, title=EXCLUDED.title,
-				workspace=EXCLUDED.workspace, source_path=EXCLUDED.source_path,
-				turn_count=EXCLUDED.turn_count, artifact_count=EXCLUDED.artifact_count,
-				updated_at=EXCLUDED.updated_at, metadata=EXCLUDED.metadata
-			WHERE EXCLUDED.updated_at > sm_threads.updated_at`,
-			scope, r.ThreadID, r.SourceKind, r.SourceID, r.SessionID, r.Title, r.Workspace, r.SourcePath,
-			r.TurnCount, r.ArtifactCount, r.Favorite, r.StartedAt, r.UpdatedAt, meta)
-		if err != nil {
-			return st, fmt.Errorf("merge sm_threads %s: %w", r.ThreadID, err)
+		act := preflight.threadActions[r.ThreadID]
+		var merged bool
+		switch act {
+		case threadActionInsert:
+			if _, err := tx.Exec(ctx, `INSERT INTO sm_threads (scope, thread_id, source_kind, source_id, session_id, title, workspace, source_path, turn_count, artifact_count, favorite, started_at, updated_at, imported_at, metadata)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),$14)`,
+				scope, r.ThreadID, r.SourceKind, r.SourceID, r.SessionID, r.Title, r.Workspace, r.SourcePath,
+				r.TurnCount, r.ArtifactCount, r.Favorite, r.StartedAt, r.UpdatedAt, meta); err != nil {
+				return st, fmt.Errorf("insert sm_threads %s: %w", r.ThreadID, err)
+			}
+			merged = true
+		case threadActionUpdate:
+			if _, err := tx.Exec(ctx, `UPDATE sm_threads SET
+					source_kind=$3, source_id=$4, session_id=$5, title=$6,
+					workspace=$7, source_path=$8, turn_count=$9, artifact_count=$10,
+					favorite=(sm_threads.favorite OR $11), started_at=$12, updated_at=$13, metadata=$14
+				WHERE scope=$1 AND thread_id=$2`,
+				scope, r.ThreadID, r.SourceKind, r.SourceID, r.SessionID, r.Title, r.Workspace, r.SourcePath,
+				r.TurnCount, r.ArtifactCount, r.Favorite, r.StartedAt, r.UpdatedAt, meta); err != nil {
+				return st, fmt.Errorf("update sm_threads %s: %w", r.ThreadID, err)
+			}
+			merged = true
+		case threadActionFastForward:
+			// Same-session verifiable fast-forward: advance head/source/counts to the longer
+			// linear extension while keeping updated_at monotonic (GREATEST) across clock skew.
+			if _, err := tx.Exec(ctx, `UPDATE sm_threads SET
+					source_kind=$3, source_id=$4, session_id=$5, title=$6,
+					workspace=$7, source_path=$8, turn_count=$9, artifact_count=$10,
+					favorite=(sm_threads.favorite OR $11), started_at=$12,
+					updated_at=GREATEST(sm_threads.updated_at, $13), metadata=$14
+				WHERE scope=$1 AND thread_id=$2`,
+				scope, r.ThreadID, r.SourceKind, r.SourceID, r.SessionID, r.Title, r.Workspace, r.SourcePath,
+				r.TurnCount, r.ArtifactCount, r.Favorite, r.StartedAt, r.UpdatedAt, meta); err != nil {
+				return st, fmt.Errorf("fast-forward sm_threads %s: %w", r.ThreadID, err)
+			}
+			merged = true
+		case threadActionKeepLocal:
+			// Keep local head and local sm_ingest_checkpoints untouched (never regress same-session
+			// head to a shorter prefix or overwrite a newer disjoint session).
 		}
-		if tag.RowsAffected() > 0 {
+		if merged {
 			st.ThreadsMerged++
 			if hasCheckpointsTbl {
 				if _, err := tx.Exec(ctx, `DELETE FROM sm_ingest_checkpoints WHERE scope=$1 AND thread_id=$2`, scope, r.ThreadID); err != nil {
@@ -1378,7 +1529,7 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 				}
 			}
 		}
-		if hasThreadSourcesTbl && len(b.ThreadSources) == 0 && r.SourceID != "" {
+		if hasThreadSourcesTbl && r.SourceID != "" {
 			if _, err := tx.Exec(ctx, `INSERT INTO sm_thread_sources (scope, thread_id, session_id, source_id, workspace, created_at)
 				VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (scope, thread_id, session_id, source_id) DO NOTHING`,
 				scope, r.ThreadID, r.SessionID, r.SourceID, store.NormalizeWorkspacePath(r.Workspace), r.UpdatedAt); err != nil {
@@ -1396,9 +1547,12 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		}
 	}
 	for _, r := range b.Overlays {
-		tag, _ := tx.Exec(ctx, `INSERT INTO sm_overlays (scope, overlay_id, name, kind, description, enabled, color)
+		tag, err := tx.Exec(ctx, `INSERT INTO sm_overlays (scope, overlay_id, name, kind, description, enabled, color)
 			VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (scope, overlay_id) DO NOTHING`,
 			scope, r.OverlayID, r.Name, r.Kind, r.Description, r.Enabled, r.Color)
+		if err != nil {
+			return st, fmt.Errorf("merge sm_overlays %s: %w", r.OverlayID, err)
+		}
 		if tag.RowsAffected() > 0 {
 			st.OverlaysMerged++
 		}
@@ -1408,14 +1562,18 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 		if len(props) == 0 {
 			props = []byte("{}")
 		}
-		_, _ = tx.Exec(ctx, `INSERT INTO sm_overlay_nodes (scope, overlay_id, node_id, label, node_type, anchor_layer, anchor_id, properties)
+		if _, err := tx.Exec(ctx, `INSERT INTO sm_overlay_nodes (scope, overlay_id, node_id, label, node_type, anchor_layer, anchor_id, properties)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope, overlay_id, node_id) DO NOTHING`,
-			scope, r.OverlayID, r.NodeID, r.Label, r.NodeType, r.AnchorLayer, r.AnchorID, props)
+			scope, r.OverlayID, r.NodeID, r.Label, r.NodeType, r.AnchorLayer, r.AnchorID, props); err != nil {
+			return st, fmt.Errorf("merge sm_overlay_nodes %s/%s: %w", r.OverlayID, r.NodeID, err)
+		}
 	}
 	for _, r := range b.ExtEdgeTypes {
-		_, _ = tx.Exec(ctx, `INSERT INTO sm_ext_edge_types (scope, name, description, color, propagates_closure, directed)
+		if _, err := tx.Exec(ctx, `INSERT INTO sm_ext_edge_types (scope, name, description, color, propagates_closure, directed)
 			VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (scope, name) DO NOTHING`,
-			scope, r.Name, r.Description, r.Color, r.PropagatesClosure, r.Directed)
+			scope, r.Name, r.Description, r.Color, r.PropagatesClosure, r.Directed); err != nil {
+			return st, fmt.Errorf("merge sm_ext_edge_types %s: %w", r.Name, err)
+		}
 	}
 	for _, r := range b.WorkingMemory {
 		tag, err := tx.Exec(ctx, `INSERT INTO sm_working_memory (scope, day_key, content, source, updated_at)
@@ -1423,7 +1581,10 @@ func (svc *Service) ApplyBundle(ctx context.Context, b Bundle) (MergeStats, erro
 			ON CONFLICT (scope, day_key) DO UPDATE SET content=EXCLUDED.content, source=EXCLUDED.source, updated_at=EXCLUDED.updated_at
 			WHERE EXCLUDED.updated_at > sm_working_memory.updated_at`,
 			scope, r.DayKey, r.Content, r.Source, r.UpdatedAt)
-		if err == nil && tag.RowsAffected() > 0 {
+		if err != nil {
+			return st, fmt.Errorf("merge sm_working_memory %s: %w", r.DayKey, err)
+		}
+		if tag.RowsAffected() > 0 {
 			st.WorkingMemoryMerged++
 		}
 	}
