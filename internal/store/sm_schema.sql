@@ -261,24 +261,50 @@ SET list_summary = left(COALESCE(metadata->>'summary', ''), 280),
     agent_name   = left(COALESCE(metadata->>'agent_name', ''), 120)
 WHERE list_summary IS NULL OR agent_name IS NULL;
 
--- Tracks every M0 source_id contributing to a thread (including prefix sources reused across
--- incremental appends) so workspace-scoped M0 search, graph enrichment, and withdrawal checks stay exact.
+-- Tracks every M0 source_id contributing to a thread/session (including prefix sources reused across
+-- incremental appends) together with the exact workspace of that session version so workspace-scoped
+-- M0 search, memory workspace inference, graph enrichment, and withdrawal checks never bleed across
+-- rewritten versions.
 CREATE TABLE IF NOT EXISTS sm_thread_sources (
     scope      TEXT NOT NULL,
     thread_id  TEXT NOT NULL,
     session_id TEXT NOT NULL DEFAULT '',
     source_id  TEXT NOT NULL,
+    workspace  TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (scope, thread_id, source_id)
+    PRIMARY KEY (scope, thread_id, session_id, source_id)
 );
+ALTER TABLE sm_thread_sources ADD COLUMN IF NOT EXISTS workspace TEXT NOT NULL DEFAULT '';
+
+DO $$
+DECLARE
+    pk_cols text;
+BEGIN
+    SELECT string_agg(a.attname, ',' ORDER BY k.ord) INTO pk_cols
+    FROM pg_constraint c
+    JOIN unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) ON true
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+    WHERE c.conrelid = 'sm_thread_sources'::regclass AND c.contype = 'p';
+    IF pk_cols = 'scope,thread_id,source_id' THEN
+        ALTER TABLE sm_thread_sources DROP CONSTRAINT sm_thread_sources_pkey;
+        ALTER TABLE sm_thread_sources ADD PRIMARY KEY (scope, thread_id, session_id, source_id);
+    END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS sm_thread_sources_source_idx ON sm_thread_sources (scope, source_id);
 CREATE INDEX IF NOT EXISTS sm_thread_sources_session_idx ON sm_thread_sources (scope, thread_id, session_id);
 
-INSERT INTO sm_thread_sources (scope, thread_id, session_id, source_id, created_at)
-SELECT scope, thread_id, session_id, source_id, COALESCE(updated_at, now())
+INSERT INTO sm_thread_sources (scope, thread_id, session_id, source_id, workspace, created_at)
+SELECT scope, thread_id, session_id, source_id, workspace, COALESCE(updated_at, now())
 FROM sm_threads
 WHERE source_id <> ''
-ON CONFLICT (scope, thread_id, source_id) DO NOTHING;
+ON CONFLICT (scope, thread_id, session_id, source_id) DO NOTHING;
+
+UPDATE sm_thread_sources ts
+SET workspace = t.workspace
+FROM sm_threads t
+WHERE ts.scope = t.scope AND ts.thread_id = t.thread_id AND ts.session_id = t.session_id
+  AND ts.workspace = '' AND t.workspace <> '';
 
 -- Per-thread incremental ingest checkpoint storing exact prefix SHA-256 verification state and Layer-E tip.
 CREATE TABLE IF NOT EXISTS sm_ingest_checkpoints (

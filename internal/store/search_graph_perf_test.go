@@ -96,7 +96,7 @@ func seedSearchAndGraphDataset(t *testing.T, ctx context.Context, s *store.Store
 		}); err != nil {
 			t.Fatalf("UpsertThread %s: %v", srcID, err)
 		}
-		if err := s.RecordThreadSource(ctx, fmt.Sprintf("pi:perf-%02d", si), fmt.Sprintf("sess-perf-%02d", si), srcID); err != nil {
+		if err := s.RecordThreadSource(ctx, fmt.Sprintf("pi:perf-%02d", si), fmt.Sprintf("sess-perf-%02d", si), srcID, ws); err != nil {
 			t.Fatalf("RecordThreadSource: %v", err)
 		}
 		for _, sp := range specs {

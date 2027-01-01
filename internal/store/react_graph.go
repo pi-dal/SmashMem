@@ -199,6 +199,11 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 		FROM sm_threads t
 		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
 		WHERE t.scope=$1 AND NOT s.withdrawn AND t.artifact_count > 0
+		  AND NOT EXISTS (
+		      SELECT 1 FROM sm_thread_sources ts
+		      JOIN pm_sources ws ON ws.scope=ts.scope AND ws.source_id=ts.source_id
+		      WHERE ts.scope=t.scope AND ts.thread_id=t.thread_id AND ts.session_id=t.session_id AND ws.withdrawn
+		  )
 		ORDER BY t.updated_at DESC, t.thread_id DESC
 		LIMIT 18`, s.scope)
 	if err != nil {
@@ -232,7 +237,12 @@ func (s *Store) BuildReActGraph(ctx context.Context, threadID, mode string, offs
 			FROM sm_threads t
 			JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
 			WHERE t.scope=$1 AND (t.thread_id=$2 OR t.source_id=$2 OR 'M0:'||t.source_id=$2)
-			  AND NOT s.withdrawn`, s.scope, threadID)
+			  AND NOT s.withdrawn
+			  AND NOT EXISTS (
+			      SELECT 1 FROM sm_thread_sources ts
+			      JOIN pm_sources ws ON ws.scope=ts.scope AND ws.source_id=ts.source_id
+			      WHERE ts.scope=t.scope AND ts.thread_id=t.thread_id AND ts.session_id=t.session_id AND ws.withdrawn
+			  )`, s.scope, threadID)
 		if err := row.Scan(&out.Thread.ThreadID, &out.Thread.SourceKind, &out.Thread.SourceID, &out.Thread.SessionID,
 			&out.Thread.Title, &out.Thread.Workspace, &out.Thread.TurnCount, &out.Thread.ArtifactCount,
 			&out.Thread.StartedAt, &out.Thread.UpdatedAt, &agentName); err != nil {
@@ -835,6 +845,11 @@ func (s *Store) BuildMergedReActGraph(ctx context.Context, mode string, maxSessi
 		FROM sm_threads t
 		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
 		WHERE t.scope=$1 AND NOT s.withdrawn AND t.artifact_count > 0
+		  AND NOT EXISTS (
+		      SELECT 1 FROM sm_thread_sources ts
+		      JOIN pm_sources ws ON ws.scope=ts.scope AND ws.source_id=ts.source_id
+		      WHERE ts.scope=t.scope AND ts.thread_id=t.thread_id AND ts.session_id=t.session_id AND ws.withdrawn
+		  )
 		ORDER BY t.updated_at DESC, t.thread_id DESC
 		LIMIT $2`, s.scope, fetchLimit)
 	if err != nil {

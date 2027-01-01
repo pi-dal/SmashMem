@@ -531,13 +531,18 @@ func (s *Store) GetMemory(ctx context.Context, doc string, rev int, eid string) 
 			COALESCE(mm.labels, '{}'), COALESCE(mm.origin, 'manual'), COALESCE(mm.thread_id, ''),
 			COALESCE(
 				NULLIF(mm.workspace, ''),
-				(SELECT t.workspace FROM sm_threads t WHERE t.scope=e.scope AND t.thread_id=mm.thread_id AND t.workspace <> '' LIMIT 1),
-				(SELECT t.workspace FROM pm_entry_manifest em
+				(SELECT COALESCE(
+					NULLIF((SELECT t.workspace FROM sm_threads t WHERE t.scope=p.scope AND t.source_id=p.source_id AND t.workspace <> '' LIMIT 1), ''),
+					NULLIF((SELECT ts.workspace FROM sm_thread_sources ts WHERE ts.scope=p.scope AND ts.source_id=p.source_id AND ts.workspace <> '' ORDER BY ts.created_at DESC LIMIT 1), '')
+				 ) FROM pm_entry_manifest em
 				 JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
-				 LEFT JOIN sm_thread_sources ts ON ts.scope=p.scope AND ts.source_id=p.source_id
-				 JOIN sm_threads t ON t.scope=p.scope AND (t.source_id=p.source_id OR t.thread_id=ts.thread_id)
-				 WHERE em.scope=e.scope AND em.doc_id=e.doc_id AND em.revision=e.revision AND em.eid=e.eid AND t.workspace <> ''
+				 WHERE em.scope=e.scope AND em.doc_id=e.doc_id AND em.revision=e.revision AND em.eid=e.eid
+				   AND (
+				       EXISTS (SELECT 1 FROM sm_threads t WHERE t.scope=p.scope AND t.source_id=p.source_id AND t.workspace <> '')
+				       OR EXISTS (SELECT 1 FROM sm_thread_sources ts WHERE ts.scope=p.scope AND ts.source_id=p.source_id AND ts.workspace <> '')
+				   )
 				 LIMIT 1),
+				(SELECT t.workspace FROM sm_threads t WHERE t.scope=e.scope AND t.thread_id=mm.thread_id AND t.workspace <> '' LIMIT 1),
 				''
 			),
 			COALESCE(mm.created_at, now()),
@@ -662,21 +667,29 @@ func MatchesWorkspace(candidate, filter string) bool {
 
 func (s *Store) inferMemoryWorkspace(ctx context.Context, threadID string, manifest []string) string {
 	var ws string
+	if len(manifest) > 0 {
+		_ = s.db.QueryRow(ctx, `
+			SELECT COALESCE(
+				NULLIF((SELECT t.workspace FROM sm_threads t WHERE t.scope=p.scope AND t.source_id=p.source_id AND t.workspace <> '' LIMIT 1), ''),
+				NULLIF((SELECT ts.workspace FROM sm_thread_sources ts WHERE ts.scope=p.scope AND ts.source_id=p.source_id AND ts.workspace <> '' ORDER BY ts.created_at DESC LIMIT 1), '')
+			)
+			FROM pm_projections p
+			WHERE p.scope=$1 AND p.projection_id = ANY($2)
+			  AND (
+			      EXISTS (SELECT 1 FROM sm_threads t WHERE t.scope=p.scope AND t.source_id=p.source_id AND t.workspace <> '')
+			      OR EXISTS (SELECT 1 FROM sm_thread_sources ts WHERE ts.scope=p.scope AND ts.source_id=p.source_id AND ts.workspace <> '')
+			  )
+			LIMIT 1`, s.scope, manifest).Scan(&ws)
+		if ws != "" {
+			return NormalizeWorkspacePath(ws)
+		}
+	}
 	if strings.TrimSpace(threadID) != "" {
 		_ = s.db.QueryRow(ctx, `SELECT workspace FROM sm_threads WHERE scope=$1 AND thread_id=$2 AND workspace <> '' LIMIT 1`,
 			s.scope, strings.TrimSpace(threadID)).Scan(&ws)
 		if ws != "" {
 			return NormalizeWorkspacePath(ws)
 		}
-	}
-	if len(manifest) > 0 {
-		_ = s.db.QueryRow(ctx, `
-			SELECT t.workspace
-			FROM pm_projections p
-			LEFT JOIN sm_thread_sources ts ON ts.scope=p.scope AND ts.source_id=p.source_id
-			JOIN sm_threads t ON t.scope=p.scope AND (t.source_id=p.source_id OR t.thread_id=ts.thread_id)
-			WHERE p.scope=$1 AND p.projection_id = ANY($2) AND t.workspace <> ''
-			LIMIT 1`, s.scope, manifest).Scan(&ws)
 	}
 	return NormalizeWorkspacePath(ws)
 }
@@ -767,7 +780,7 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 			SELECT d.doc_id, d.head_revision, e.eid, e.body, e.status,
 				COALESCE(mm.title, ''), COALESCE(mm.unit_type, 'fact'), COALESCE(mm.importance, 0.6),
 				COALESCE(mm.labels, '{}'), COALESCE(mm.origin, 'manual'), COALESCE(mm.thread_id, ''),
-				COALESCE(NULLIF(mm.workspace, ''), t.workspace, ''),
+				COALESCE(mm.workspace, ''), COALESCE(t.workspace, ''),
 				COALESCE(mm.created_at, now())
 			FROM pm_documents d
 			JOIN pm_entries e ON e.scope=d.scope AND e.doc_id=d.doc_id AND e.revision=d.head_revision
@@ -782,12 +795,14 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 			return nil, err
 		}
 		var page []Memory
+		var pageThreadWS []string
 		var anchors []pgstore.Anchor
 		for rows.Next() {
 			var m Memory
+			var threadWS string
 			if err := rows.Scan(&m.Doc, &m.Revision, &m.EID, &m.Body, &m.Status,
 				&m.Title, &m.UnitType, &m.Importance, &m.Labels, &m.Origin, &m.ThreadID,
-				&m.Workspace, &m.CreatedAt); err != nil {
+				&m.Workspace, &threadWS, &m.CreatedAt); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -797,6 +812,7 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 				m.Title = firstLine(m.Body, 80)
 			}
 			page = append(page, m)
+			pageThreadWS = append(pageThreadWS, threadWS)
 			anchors = append(anchors, a)
 		}
 		rows.Close()
@@ -812,9 +828,11 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 			return nil, err
 		}
 
-		// Collect visible candidates from this page and resolve workspace fallback
-		// via manifest->projection->sm_threads only when mm.workspace & thread_id missed.
+		// Collect visible candidates from this page and resolve workspace from manifest
+		// evidence source first (preserving historical workspace on thread reassignment)
+		// before falling back to sm_threads.workspace by thread_id.
 		var visiblePage []Memory
+		var visibleThreadWS []string
 		var needWSDocs []string
 		for i := range page {
 			if reasons[anchors[i]] != "" {
@@ -825,17 +843,24 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 				needWSDocs = append(needWSDocs, page[i].Doc)
 			}
 			visiblePage = append(visiblePage, page[i])
+			visibleThreadWS = append(visibleThreadWS, pageThreadWS[i])
 		}
 		if len(needWSDocs) > 0 {
 			wsByDoc := map[string]string{}
 			wrows, werr := s.db.Query(ctx, `
-				SELECT DISTINCT ON (em.doc_id) em.doc_id, t.workspace
+				SELECT DISTINCT ON (em.doc_id) em.doc_id,
+					COALESCE(
+						NULLIF((SELECT t.workspace FROM sm_threads t WHERE t.scope=p.scope AND t.source_id=p.source_id AND t.workspace <> '' LIMIT 1), ''),
+						NULLIF((SELECT ts.workspace FROM sm_thread_sources ts WHERE ts.scope=p.scope AND ts.source_id=p.source_id AND ts.workspace <> '' ORDER BY ts.created_at DESC LIMIT 1), '')
+					) AS ws
 				FROM pm_entry_manifest em
 				JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
 				JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
-				LEFT JOIN sm_thread_sources ts ON ts.scope=p.scope AND ts.source_id=p.source_id
-				JOIN sm_threads t ON t.scope=p.scope AND (t.source_id=p.source_id OR t.thread_id=ts.thread_id)
-				WHERE em.scope=$1 AND em.doc_id = ANY($2) AND t.workspace <> ''`, s.scope, needWSDocs)
+				WHERE em.scope=$1 AND em.doc_id = ANY($2)
+				  AND (
+				      EXISTS (SELECT 1 FROM sm_threads t WHERE t.scope=p.scope AND t.source_id=p.source_id AND t.workspace <> '')
+				      OR EXISTS (SELECT 1 FROM sm_thread_sources ts WHERE ts.scope=p.scope AND ts.source_id=p.source_id AND ts.workspace <> '')
+				  )`, s.scope, needWSDocs)
 			if werr == nil {
 				for wrows.Next() {
 					var doc, ws string
@@ -847,7 +872,11 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 			}
 			for i := range visiblePage {
 				if visiblePage[i].Workspace == "" {
-					visiblePage[i].Workspace = wsByDoc[visiblePage[i].Doc]
+					if ws := wsByDoc[visiblePage[i].Doc]; ws != "" {
+						visiblePage[i].Workspace = ws
+					} else {
+						visiblePage[i].Workspace = visibleThreadWS[i]
+					}
 				}
 			}
 		}
@@ -1015,6 +1044,7 @@ func (s *Store) hydrateFTSHits(ctx context.Context, hits []pgstore.Hit) ([]Memor
 		origin     string
 		threadID   string
 		workspace  string
+		threadWS   string
 		createdAt  time.Time
 		headStatus string
 	}
@@ -1027,7 +1057,7 @@ func (s *Store) hydrateFTSHits(ctx context.Context, hits []pgstore.Hit) ([]Memor
 		SELECT e.doc_id, e.revision, e.eid, e.body, e.status,
 			COALESCE(mm.title, ''), COALESCE(mm.unit_type, 'fact'), COALESCE(mm.importance, 0.6),
 			COALESCE(mm.labels, '{}'), COALESCE(mm.origin, 'manual'), COALESCE(mm.thread_id, ''),
-			COALESCE(NULLIF(mm.workspace, ''), t.workspace, ''),
+			COALESCE(mm.workspace, ''), COALESCE(t.workspace, ''),
 			COALESCE(mm.created_at, now()),
 			COALESCE((SELECT h.status FROM pm_entries h WHERE h.scope=e.scope AND h.doc_id=e.doc_id AND h.eid=e.eid ORDER BY h.revision DESC LIMIT 1), '')
 		FROM req r
@@ -1043,7 +1073,7 @@ func (s *Store) hydrateFTSHits(ctx context.Context, hits []pgstore.Hit) ([]Memor
 		var hm hitMeta
 		if err := rows.Scan(&a.Doc, &a.Revision, &a.EID, &hm.body, &hm.status,
 			&hm.title, &hm.unitType, &hm.importance, &hm.labels, &hm.origin, &hm.threadID,
-			&hm.workspace, &hm.createdAt, &hm.headStatus); err != nil {
+			&hm.workspace, &hm.threadWS, &hm.createdAt, &hm.headStatus); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -1060,6 +1090,7 @@ func (s *Store) hydrateFTSHits(ctx context.Context, hits []pgstore.Hit) ([]Memor
 	}
 
 	out := make([]Memory, 0, len(hits))
+	outThreadWS := make([]string, 0, len(hits))
 	var needWSDocs []string
 	seenWS := map[string]bool{}
 	for _, h := range hits {
@@ -1104,18 +1135,25 @@ func (s *Store) hydrateFTSHits(ctx context.Context, hits []pgstore.Hit) ([]Memor
 			}
 		}
 		out = append(out, m)
+		outThreadWS = append(outThreadWS, hm.threadWS)
 	}
 
 	if len(needWSDocs) > 0 {
 		wsByDoc := map[string]string{}
 		wrows, werr := s.db.Query(ctx, `
-			SELECT DISTINCT ON (em.doc_id) em.doc_id, t.workspace
+			SELECT DISTINCT ON (em.doc_id) em.doc_id,
+				COALESCE(
+					NULLIF((SELECT t.workspace FROM sm_threads t WHERE t.scope=p.scope AND t.source_id=p.source_id AND t.workspace <> '' LIMIT 1), ''),
+					NULLIF((SELECT ts.workspace FROM sm_thread_sources ts WHERE ts.scope=p.scope AND ts.source_id=p.source_id AND ts.workspace <> '' ORDER BY ts.created_at DESC LIMIT 1), '')
+				) AS ws
 			FROM pm_entry_manifest em
 			JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
 			JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
-			LEFT JOIN sm_thread_sources ts ON ts.scope=p.scope AND ts.source_id=p.source_id
-			JOIN sm_threads t ON t.scope=p.scope AND (t.source_id=p.source_id OR t.thread_id=ts.thread_id)
-			WHERE em.scope=$1 AND em.doc_id = ANY($2) AND t.workspace <> ''`, s.scope, needWSDocs)
+			WHERE em.scope=$1 AND em.doc_id = ANY($2)
+			  AND (
+			      EXISTS (SELECT 1 FROM sm_threads t WHERE t.scope=p.scope AND t.source_id=p.source_id AND t.workspace <> '')
+			      OR EXISTS (SELECT 1 FROM sm_thread_sources ts WHERE ts.scope=p.scope AND ts.source_id=p.source_id AND ts.workspace <> '')
+			  )`, s.scope, needWSDocs)
 		if werr == nil {
 			for wrows.Next() {
 				var doc, ws string
@@ -1127,7 +1165,11 @@ func (s *Store) hydrateFTSHits(ctx context.Context, hits []pgstore.Hit) ([]Memor
 		}
 		for i := range out {
 			if out[i].Visible && out[i].Workspace == "" {
-				out[i].Workspace = wsByDoc[out[i].Doc]
+				if ws := wsByDoc[out[i].Doc]; ws != "" {
+					out[i].Workspace = ws
+				} else {
+					out[i].Workspace = outThreadWS[i]
+				}
 			}
 		}
 	}

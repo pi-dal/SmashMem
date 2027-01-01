@@ -584,51 +584,57 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 	sess.RawBody = rawBody
 
 	canonicalThreadID := sess.SourceKind + ":" + sess.ThreadID
-	revSuffix := store.SHA256Hex(rawBody)[:8]
+	fullSHA := store.SHA256Hex(rawBody)
+	revSuffix := fullSHA[:8]
 	baseSourceID := "src-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID)
 
-	previous, err := m.store.ThreadSourceID(ctx, canonicalThreadID)
+	tx, err := m.store.DB().Begin(ctx)
+	if err != nil {
+		return ingestOutcome{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	if err := m.store.LockThreadTx(ctx, tx, canonicalThreadID); err != nil {
+		return ingestOutcome{}, err
+	}
+
+	previous, curSess, curWS, headExists, err := m.store.ThreadHeadTx(ctx, tx, canonicalThreadID)
 	if err != nil {
 		return ingestOutcome{}, err
 	}
 	// Refuse to silently resurrect a withdrawn M0 source (including any reused prefix source) on ordinary re-ingestion.
-	if err := m.checkThreadSourcesNotWithdrawn(ctx, canonicalThreadID, baseSourceID, previous); err != nil {
+	if err := m.checkThreadSourcesNotWithdrawnTx(ctx, tx, canonicalThreadID, baseSourceID, previous); err != nil {
 		return ingestOutcome{}, err
 	}
 
+	hadCP := false
 	if !m.isIncrementalReuseDisabled() {
-		incOut, usedInc, hadCP, incErr := m.tryIncrementalIngestFromFull(ctx, sess, rawBody, spans, piTip)
+		incOut, threadObj, suffixBytes, usedInc, seenCP, incErr := m.tryIncrementalIngestFromFullTx(ctx, tx, sess, rawBody, spans, previous, curSess, curWS, headExists, piTip)
 		if incErr != nil {
 			return ingestOutcome{}, incErr
 		}
+		hadCP = seenCP
 		if usedInc {
+			if err := tx.Commit(ctx); err != nil {
+				return ingestOutcome{}, err
+			}
+			m.store.PostUpsertThread(ctx, threadObj)
+			m.recordIncrementalReuse(suffixBytes)
 			return incOut, nil
 		}
-		if hadCP {
-			m.recordIncrementalFallback()
-		}
-	}
-
-	sourceID := baseSourceID
-	if previous != "" {
-		sourceID = baseSourceID + "-" + revSuffix
-	}
-	sessionID := "sess-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID) + "-" + revSuffix
-
-	// 1. M0 source (immutable byte-anchored root).
-	if err := m.store.PG().PutSource(ctx, m.store.Scope(), sourceID, rawBody); err != nil {
-		return ingestOutcome{}, fmt.Errorf("PutSource %s: %w", sourceID, err)
 	}
 
 	// Group co-emitted invocation turns (same non-empty BatchID with Kind in {HGMessage, HGToolCall})
 	// into a single logical execution step so parallel tool calls share one Hyperedge Out(m).
-	// Compute planSuffix over rawBody digest + planned (step, subIdx, kind) layout so:
-	// - same-plan retries resume idempotently across 23505 unique conflicts, AND
-	// - upgraded importer retries after an earlier mid-session crash never collide with stale step_idx rows.
+	// Compute deterministic base planSuffix over rawBody digest + planned layout, then verify
+	// inside the atomic tx that the resulting (session_id, projection_id) is unused — minting a
+	// fresh generation suffix whenever an earlier session with the same base hash was grown or
+	// superseded (e.g. exact rewind 4->6->4 and subsequent re-fork).
 	sanThread := sanitizeID(sess.ThreadID)
+	sanKindThread := sanitizeID(sess.SourceKind + "-" + sess.ThreadID)
 	var planSig strings.Builder
 	planSig.WriteString("v2|")
-	planSig.WriteString(store.SHA256Hex(rawBody))
+	planSig.WriteString(fullSHA)
 	tmpStep := 0
 	lastBatch := ""
 	lastEmittable := false
@@ -649,8 +655,48 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 		lastEmittable = em
 		fmt.Fprintf(&planSig, "|%d:%s:%d:%d", tmpStep, k, sp.start, sp.end)
 	}
-	planSuffix := store.SHA256Hex([]byte(planSig.String()))[:8]
-	sessionID = "sess-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID) + "-" + planSuffix
+	basePlanSig := planSig.String()
+	planSuffix := store.SHA256Hex([]byte(basePlanSig))[:8]
+	sessionID := "sess-" + sanKindThread + "-" + planSuffix
+
+	// Exact idempotent replay of the already-published head session (same bytes, turns, workspace, tip).
+	if headExists && len(sess.Delegations) == 0 && curSess == sessionID &&
+		store.NormalizeWorkspacePath(curWS) == store.NormalizeWorkspacePath(sess.Workspace) {
+		if cp, okCP, cpErr := m.store.GetIngestCheckpointTx(ctx, tx, canonicalThreadID); cpErr == nil && okCP &&
+			cp.SessionID == sessionID && cp.RawSHA256 == fullSHA && cp.TurnCount == totalTurns && cp.LastStep == tmpStep {
+			if tipOK, tipErr := m.store.VerifySessionTipTx(ctx, tx, sessionID, cp.ArtifactCount, cp.LastStep, cp.LastEmittedEdge); tipErr == nil && tipOK {
+				return ingestOutcome{sessionID: sessionID}, nil
+			}
+		}
+	}
+
+	for gen := 0; ; gen++ {
+		firstProj := ""
+		if len(spans) > 0 {
+			firstProj = fmt.Sprintf("proj-%s-%s-s0001-00", sanThread, planSuffix)
+		}
+		exists, err := m.store.SessionOrProjectionExistsTx(ctx, tx, sessionID, firstProj)
+		if err != nil {
+			return ingestOutcome{}, err
+		}
+		if !exists {
+			break
+		}
+		planSuffix = store.SHA256Hex([]byte(fmt.Sprintf("%s|gen:%d", basePlanSig, gen+1)))[:8]
+		sessionID = "sess-" + sanKindThread + "-" + planSuffix
+	}
+
+	sourceID, err := m.allocateUniqueSourceIDTx(ctx, tx, baseSourceID, previous, revSuffix, planSuffix)
+	if err != nil {
+		return ingestOutcome{}, err
+	}
+
+	txPG := m.store.PG().WithTx(tx)
+
+	// 1. M0 source (immutable byte-anchored root, inside atomic tx).
+	if err := txPG.PutSource(ctx, m.store.Scope(), sourceID, rawBody); err != nil {
+		return ingestOutcome{}, fmt.Errorf("PutSource %s: %w", sourceID, err)
+	}
 
 	var nodes []plannedNode
 	step := 0
@@ -751,7 +797,7 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 	for _, nd := range nodes {
 		for _, pa := range nd.arts {
 			sp := spans[pa.idx]
-			if err := m.persistTurnProjections(ctx, sourceID, rawBody, pa, sp); err != nil {
+			if err := m.persistTurnProjectionsTx(ctx, txPG, sourceID, rawBody, pa, sp); err != nil {
 				return ingestOutcome{}, err
 			}
 
@@ -764,14 +810,14 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 			for i, e := range ents {
 				entsSafe[i] = pgTextSafe(e)
 			}
-			if err := m.store.PG().PutArtifact(ctx, m.store.Scope(), sessionID, pgstore.HGArtifact{
+			if err := txPG.PutArtifact(ctx, m.store.Scope(), sessionID, pgstore.HGArtifact{
 				ID:           pa.artID,
 				Kind:         pa.kind,
 				Step:         pa.step,
 				Body:         bodySafe,
 				Entities:     entsSafe,
 				ProjectionID: pa.projID,
-			}); err != nil && !isUniqueViolation(err) {
+			}); err != nil {
 				return ingestOutcome{}, fmt.Errorf("PutArtifact %s: %w", pa.artID, err)
 			}
 			totalArtifacts++
@@ -1051,7 +1097,7 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 			}
 			sumHash := sha256.Sum256([]byte(cpArt.body))
 			covHash := sha256.Sum256([]byte(subgraphMaterial.String()))
-			if err := m.store.PG().AppendCheckpoint(ctx, m.store.Scope(), sessionID, pgstore.Checkpoint{
+			if err := txPG.AppendCheckpoint(ctx, m.store.Scope(), sessionID, pgstore.Checkpoint{
 				ID:                  ckptID,
 				Revision:            checkpointRev,
 				PrevCheckpointID:    prevCkptID,
@@ -1060,7 +1106,7 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 				CoveredSubgraphHash: covHash[:],
 				LastMessageRef:      lastRef,
 				FrontierRefs:        frontier,
-			}); err != nil && !isUniqueViolation(err) {
+			}); err != nil {
 				return ingestOutcome{}, fmt.Errorf("AppendCheckpoint %s: %w", ckptID, err)
 			}
 			checkpointIDByNode[idx] = ckptID
@@ -1181,7 +1227,7 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 			he.Vis = visIDs
 		}
 
-		if err := m.store.PG().AppendHyperedge(ctx, m.store.Scope(), sessionID, he); err != nil && !isUniqueViolation(err) {
+		if err := txPG.AppendHyperedge(ctx, m.store.Scope(), sessionID, he); err != nil {
 			return ingestOutcome{}, fmt.Errorf("AppendHyperedge %s: %w", he.ID, err)
 		}
 		emittedEdgeIDByNode[idx] = he.ID
@@ -1232,7 +1278,7 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 		title = store.FormatSessionDisplayTitle("", sess.Workspace, sess.SourceKind, agentRole, fb)
 	}
 
-	if err := m.store.UpsertThread(ctx, store.Thread{
+	threadObj := store.Thread{
 		ThreadID:      canonicalThreadID,
 		SourceKind:    sess.SourceKind,
 		SourceID:      sourceID,
@@ -1245,16 +1291,24 @@ func (m *Manager) ingestSessionInternal(ctx context.Context, sess *NormalizedSes
 		StartedAt:     sess.StartedAt,
 		UpdatedAt:     sess.UpdatedAt,
 		Metadata:      sess.Metadata,
-	}); err != nil {
+	}
+	if err := m.store.UpsertThreadTx(ctx, tx, threadObj); err != nil {
 		return ingestOutcome{}, err
 	}
-	if err := m.store.RecordThreadSource(ctx, canonicalThreadID, sessionID, sourceID); err != nil {
+	if err := m.store.RecordThreadSourceTx(ctx, tx, canonicalThreadID, sessionID, sourceID, sess.Workspace); err != nil {
 		return ingestOutcome{}, err
 	}
-	if err := m.saveFullIngestCheckpoint(ctx, sess, sourceID, sessionID, planSuffix, title, rawBody,
+	if err := m.saveFullIngestCheckpointTx(ctx, tx, sess, sourceID, sessionID, planSuffix, title, rawBody,
 		totalTurns, totalArtifacts, step, nodes, emittedEdgeIDByNode, emittedOutIDsByNode,
 		checkpointIDByNode, checkpointRev, toolOutcomes, callArtByCallKey, returnByCallKey, piTip); err != nil {
 		return ingestOutcome{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ingestOutcome{}, err
+	}
+	m.store.PostUpsertThread(ctx, threadObj)
+	if hadCP {
+		m.recordIncrementalFallback()
 	}
 	return ingestOutcome{
 		sessionID:        sessionID,
@@ -1274,34 +1328,67 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 		return ingestOutcome{}, fmt.Errorf("VerifyProjections %s: %w", sess.ThreadID, err)
 	}
 
-	revSuffix := store.SHA256Hex(rawBody)[:8]
+	fullSHA := store.SHA256Hex(rawBody)
+	revSuffix := fullSHA[:8]
 	sanThread := sanitizeID(sess.ThreadID)
-	baseSourceID := "src-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID)
+	sanKindThread := sanitizeID(sess.SourceKind + "-" + sess.ThreadID)
+	baseSourceID := "src-" + sanKindThread
 	canonicalThreadID := sess.SourceKind + ":" + sess.ThreadID
 
-	previous, err := m.store.ThreadSourceID(ctx, canonicalThreadID)
+	tx, err := m.store.DB().Begin(ctx)
 	if err != nil {
 		return ingestOutcome{}, err
 	}
-	if err := m.checkThreadSourcesNotWithdrawn(ctx, canonicalThreadID, baseSourceID, previous); err != nil {
+	defer tx.Rollback(ctx)
+	if err := m.store.LockThreadTx(ctx, tx, canonicalThreadID); err != nil {
 		return ingestOutcome{}, err
 	}
-	sourceID := baseSourceID
-	if previous != "" {
-		sourceID = baseSourceID + "-" + revSuffix
-	}
-	sessionID := "sess-" + sanitizeID(sess.SourceKind+"-"+sess.ThreadID) + "-" + revSuffix
 
-	if err := m.store.PG().PutSource(ctx, m.store.Scope(), sourceID, rawBody); err != nil {
+	previous, _, _, _, err := m.store.ThreadHeadTx(ctx, tx, canonicalThreadID)
+	if err != nil {
+		return ingestOutcome{}, err
+	}
+	if err := m.checkThreadSourcesNotWithdrawnTx(ctx, tx, canonicalThreadID, baseSourceID, previous); err != nil {
+		return ingestOutcome{}, err
+	}
+
+	planSuffix := revSuffix
+	sessionID := "sess-" + sanKindThread + "-" + planSuffix
+	for gen := 0; ; gen++ {
+		firstProj := ""
+		if len(lifted.Projections) > 0 {
+			p0 := fmt.Sprintf("proj-%s-%s-%s", sanThread, planSuffix, lifted.Projections[0].ProjectionID)
+			if len(p0) > 120 {
+				p0 = p0[:80] + "-" + store.SHA256Hex([]byte(p0))[:16]
+			}
+			firstProj = p0
+		}
+		exists, err := m.store.SessionOrProjectionExistsTx(ctx, tx, sessionID, firstProj)
+		if err != nil {
+			return ingestOutcome{}, err
+		}
+		if !exists {
+			break
+		}
+		planSuffix = store.SHA256Hex([]byte(fmt.Sprintf("%s|lifted-gen:%d", fullSHA, gen+1)))[:8]
+		sessionID = "sess-" + sanKindThread + "-" + planSuffix
+	}
+	sourceID, err := m.allocateUniqueSourceIDTx(ctx, tx, baseSourceID, previous, revSuffix, planSuffix)
+	if err != nil {
+		return ingestOutcome{}, err
+	}
+
+	txPG := m.store.PG().WithTx(tx)
+	if err := txPG.PutSource(ctx, m.store.Scope(), sourceID, rawBody); err != nil {
 		return ingestOutcome{}, fmt.Errorf("PutSource %s: %w", sourceID, err)
 	}
 
-	// Namespace projection IDs per (thread, rev) because pm_projections PK is (scope, projection_id),
+	// Namespace projection IDs per (thread, planSuffix) because pm_projections PK is (scope, projection_id),
 	// preventing collisions across parent/child ATIF files that share step_id "1".
 	projIDMap := make(map[string]string, len(lifted.Projections))
 	projByOrigID := make(map[string]tracelift.LiftedProjection, len(lifted.Projections))
 	for _, lp := range lifted.Projections {
-		nsProj := fmt.Sprintf("proj-%s-%s-%s", sanThread, revSuffix, lp.ProjectionID)
+		nsProj := fmt.Sprintf("proj-%s-%s-%s", sanThread, planSuffix, lp.ProjectionID)
 		if len(nsProj) > 120 {
 			nsProj = nsProj[:80] + "-" + store.SHA256Hex([]byte(nsProj))[:16]
 		}
@@ -1324,7 +1411,7 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 			BranchState: normalizeTurnBranchState(lp.BranchState),
 		}
 		sp := canonicalSpan{start: lp.ByteStart, end: lp.ByteEnd}
-		if err := m.putProjectionSafe(ctx, p, plannedArtifact{role: "turn", body: body}, rawBody, sp); err != nil {
+		if err := m.putProjectionSafeTx(ctx, txPG, p, plannedArtifact{role: "turn", body: body}, rawBody, sp); err != nil {
 			return ingestOutcome{}, err
 		}
 	}
@@ -1415,14 +1502,14 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 			entsSafe[i] = pgTextSafe(e)
 		}
 
-		if err := m.store.PG().PutArtifact(ctx, m.store.Scope(), sessionID, pgstore.HGArtifact{
+		if err := txPG.PutArtifact(ctx, m.store.Scope(), sessionID, pgstore.HGArtifact{
 			ID:           la.ArtifactID,
 			Kind:         kind,
 			Step:         st,
 			Body:         bodySafe,
 			Entities:     entsSafe,
 			ProjectionID: projIDMap[la.ProjectionID],
-		}); err != nil && !isUniqueViolation(err) {
+		}); err != nil {
 			return ingestOutcome{}, fmt.Errorf("PutArtifact %s: %w", la.ArtifactID, err)
 		}
 
@@ -1473,7 +1560,7 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 		if prevCkptID != "" && normalizeTurnBranchState(cp.BranchState) == pgstore.BranchActive {
 			prevForThis = prevCkptID
 		}
-		if err := m.store.PG().AppendCheckpoint(ctx, m.store.Scope(), sessionID, pgstore.Checkpoint{
+		if err := txPG.AppendCheckpoint(ctx, m.store.Scope(), sessionID, pgstore.Checkpoint{
 			ID:                  cp.CheckpointID,
 			Revision:            ckptRev,
 			PrevCheckpointID:    prevForThis,
@@ -1482,7 +1569,7 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 			CoveredSubgraphHash: covHash[:],
 			LastMessageRef:      cp.LastMessageRef,
 			FrontierRefs:        frontier,
-		}); err != nil && !isUniqueViolation(err) {
+		}); err != nil {
 			return ingestOutcome{}, fmt.Errorf("AppendCheckpoint %s: %w", cp.CheckpointID, err)
 		}
 		if normalizeTurnBranchState(cp.BranchState) == pgstore.BranchActive {
@@ -1686,7 +1773,7 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 			pgHE.Vis = visIDs
 		}
 
-		if err := m.store.PG().AppendHyperedge(ctx, m.store.Scope(), sessionID, pgHE); err != nil && !isUniqueViolation(err) {
+		if err := txPG.AppendHyperedge(ctx, m.store.Scope(), sessionID, pgHE); err != nil {
 			return ingestOutcome{}, fmt.Errorf("AppendHyperedge %s: %w", he.HyperedgeID, err)
 		}
 
@@ -1738,7 +1825,7 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 		title = sess.ThreadID
 	}
 
-	if err := m.store.UpsertThread(ctx, store.Thread{
+	threadObj := store.Thread{
 		ThreadID:      canonicalThreadID,
 		SourceKind:    sess.SourceKind,
 		SourceID:      sourceID,
@@ -1751,12 +1838,17 @@ func (m *Manager) ingestLiftedSession(ctx context.Context, sess *NormalizedSessi
 		StartedAt:     sess.StartedAt,
 		UpdatedAt:     sess.UpdatedAt,
 		Metadata:      sess.Metadata,
-	}); err != nil {
+	}
+	if err := m.store.UpsertThreadTx(ctx, tx, threadObj); err != nil {
 		return ingestOutcome{}, err
 	}
-	if err := m.store.RecordThreadSource(ctx, canonicalThreadID, sessionID, sourceID); err != nil {
+	if err := m.store.RecordThreadSourceTx(ctx, tx, canonicalThreadID, sessionID, sourceID, sess.Workspace); err != nil {
 		return ingestOutcome{}, err
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return ingestOutcome{}, err
+	}
+	m.store.PostUpsertThread(ctx, threadObj)
 
 	return ingestOutcome{
 		sessionID:        sessionID,
@@ -1942,12 +2034,12 @@ func deriveTurnEntities(toolName, body string) []string {
 // Every child chunk either slices an exact verbatim UTF-8 byte sub-range of rawBody[sp.start:sp.end]
 // or uniformly pins the true whole-record span [sp.start, sp.end) with an explicit [extracted_fragment ...]
 // header when JSON escapes or extracted image blocks prevent 1:1 raw byte identity — never fabricating sub-ranges.
-func (m *Manager) persistTurnProjections(ctx context.Context, sourceID string, rawBody []byte, pa plannedArtifact, sp canonicalSpan) error {
+func (m *Manager) persistTurnProjectionsTx(ctx context.Context, pg *pgstore.Store, sourceID string, rawBody []byte, pa plannedArtifact, sp canonicalSpan) error {
 	rawSlice := rawBody[sp.start:sp.end]
 	hasGiantBase64 := hasLargeBase64Run(rawSlice, 8192)
 
 	if len(rawSlice) <= maxProjectionTSVBytes && !hasGiantBase64 {
-		return m.putProjectionSafe(ctx, pgstore.Projection{
+		return m.putProjectionSafeTx(ctx, pg, pgstore.Projection{
 			ID:          pa.projID,
 			Source:      sourceID,
 			Start:       sp.start,
@@ -1961,7 +2053,7 @@ func (m *Manager) persistTurnProjections(ctx context.Context, sourceID string, r
 	// Oversized or base64-heavy record:
 	// 1. Root projection pins the ENTIRE raw byte window [sp.start, sp.end) with role-preserving metadata + head excerpt.
 	rootBody := buildTSVSafeRootBody(rawSlice, pa, pa.role, maxProjectionTSVBytes/2)
-	if err := m.putProjectionSafe(ctx, pgstore.Projection{
+	if err := m.putProjectionSafeTx(ctx, pg, pgstore.Projection{
 		ID:          pa.projID,
 		Source:      sourceID,
 		Start:       sp.start,
@@ -2018,7 +2110,7 @@ func (m *Manager) persistTurnProjections(ctx context.Context, sourceID string, r
 				idx+1, numChunks, sp.start, sp.end, chunkText)
 		}
 
-		if err := m.putProjectionSafe(ctx, pgstore.Projection{
+		if err := m.putProjectionSafeTx(ctx, pg, pgstore.Projection{
 			ID:          chunkProjID,
 			Source:      sourceID,
 			Parent:      pa.projID, // strictly depth 1 (< 16 limit in pm_projection_reason)
@@ -2085,17 +2177,21 @@ func pgTextSafe(s string) string {
 	return strings.ReplaceAll(s, "\x00", "")
 }
 
-// putProjectionSafe inserts p idempotently (tolerating 23505 on retries) and automatically halves p.Body
-// on SQLSTATE 54000 (program_limit_exceeded / tsvector > 1 MiB) while strictly preserving authentic raw byte spans.
-func (m *Manager) putProjectionSafe(ctx context.Context, p pgstore.Projection, pa plannedArtifact, rawBody []byte, sp canonicalSpan) error {
+// putProjectionSafeTx inserts p inside pg (never swallowing 23505 unique conflicts!) and
+// automatically halves p.Body on SQLSTATE 54000 (program_limit_exceeded / tsvector > 1 MiB)
+// while strictly preserving authentic raw byte spans.
+func (m *Manager) putProjectionSafeTx(ctx context.Context, pg *pgstore.Store, p pgstore.Projection, pa plannedArtifact, rawBody []byte, sp canonicalSpan) error {
+	if pg == nil {
+		pg = m.store.PG()
+	}
 	cur := p
 	cur.Body = pgTextSafe(cur.Body)
 	budget := len(cur.Body)
 	rawSlice := rawBody[sp.start:sp.end]
 	for attempt := 0; attempt < 6; attempt++ {
 		cur.Body = pgTextSafe(cur.Body)
-		err := m.store.PG().PutProjection(ctx, m.store.Scope(), cur)
-		if err == nil || isUniqueViolation(err) {
+		err := pg.PutProjection(ctx, m.store.Scope(), cur)
+		if err == nil {
 			return nil
 		}
 		if !isTsvectorLimitExceeded(err) {
@@ -2126,7 +2222,7 @@ func (m *Manager) putProjectionSafe(ctx context.Context, p pgstore.Projection, p
 			cur.Body = trimmed
 		}
 	}
-	if err := m.store.PG().PutProjection(ctx, m.store.Scope(), cur); err != nil && !isUniqueViolation(err) {
+	if err := pg.PutProjection(ctx, m.store.Scope(), cur); err != nil {
 		return fmt.Errorf("PutProjection %s: %w", cur.ID, err)
 	}
 	return nil

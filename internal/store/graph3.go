@@ -533,7 +533,7 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 						UNION
 						SELECT t.session_id FROM sm_threads t WHERE t.scope=$1 AND $6 <> '' AND 'M0:'||t.source_id=$6 AND t.session_id <> ''
 						UNION
-						SELECT t.session_id FROM sm_thread_sources ts JOIN sm_threads t ON t.scope=ts.scope AND t.thread_id=ts.thread_id WHERE ts.scope=$1 AND $6 <> '' AND 'M0:'||ts.source_id=$6 AND t.session_id <> ''
+						SELECT ts.session_id FROM sm_thread_sources ts WHERE ts.scope=$1 AND $6 <> '' AND 'M0:'||ts.source_id=$6 AND ts.session_id <> ''
 						UNION
 						SELECT a.session_id FROM pm_hg_artifacts a WHERE a.scope=$1 AND a.projection_id IN (SELECT projection_id FROM focus_projs)
 						UNION
@@ -544,9 +544,9 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 					SELECT a.session_id, a.artifact_id, a.kind, a.step_idx, a.body,
 						COALESCE(a.projection_id, '') AS projection_id,
 						COALESCE(p.source_id, '') AS source_id,
-						COALESCE(t.thread_id, '') AS thread_id,
+						COALESCE(t.thread_id, ts_hist.thread_id, '') AS thread_id,
 						COALESCE(t.source_kind, '') AS source_kind,
-						COALESCE(t.workspace, '') AS workspace,
+						COALESCE(NULLIF(t.workspace, ''), ts_hist.workspace, '') AS workspace,
 						COALESCE(t.title, '') AS thread_title,
 						t.updated_at,
 						COALESCE(p.byte_start, 0) AS byte_start,
@@ -556,9 +556,16 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 					FROM `+artTbl+` a
 					LEFT JOIN pm_projections p ON p.scope=a.scope AND p.projection_id=a.projection_id
 					LEFT JOIN sm_threads t ON t.scope=a.scope AND t.session_id=a.session_id
+					LEFT JOIN LATERAL (
+						SELECT ts.thread_id, ts.workspace
+						FROM sm_thread_sources ts
+						WHERE ts.scope=a.scope AND ts.session_id=a.session_id
+						ORDER BY ts.created_at DESC
+						LIMIT 1
+					) ts_hist ON t.session_id IS NULL
 					WHERE a.scope=$1
 						AND ($3 <> '' OR a.session_id IN (SELECT session_id FROM focus_sessions) OR (SELECT COUNT(*) FROM focus_sessions) = 0)
-						AND ($3='' OR strpos(lower(concat_ws(' ',a.artifact_id,a.body,a.session_id,a.kind,t.workspace,t.title,t.source_kind)),$3)>0)
+						AND ($3='' OR strpos(lower(concat_ws(' ',a.artifact_id,a.body,a.session_id,a.kind,COALESCE(NULLIF(t.workspace, ''), ts_hist.workspace, ''),t.title,t.source_kind)),$3)>0)
 						AND COALESCE(p.is_meta, false) = false
 				),
 				page_e AS MATERIALIZED (
@@ -733,13 +740,19 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 				FROM pm_sources s
 				WHERE s.scope=$1
 			),
+			thread_historical_sources AS MATERIALIZED (
+				SELECT DISTINCT ts.source_id
+				FROM sm_thread_sources ts
+				JOIN sm_threads t ON t.scope=ts.scope AND t.thread_id=ts.thread_id
+				WHERE ts.scope=$1 AND ts.source_id <> t.source_id
+			),
 			page AS MATERIALIZED (
 				SELECT s.source_id, s.withdrawn,
 					COALESCE(t.source_kind, '') AS source_kind,
 					COALESCE(t.title, '') AS title,
-					COALESCE(t.workspace, '') AS workspace,
-					COALESCE(t.thread_id, '') AS thread_id,
-					COALESCE(t.session_id, '') AS session_id,
+					COALESCE(NULLIF(t.workspace, ''), ts_meta.workspace, '') AS workspace,
+					COALESCE(t.thread_id, ts_meta.thread_id, '') AS thread_id,
+					COALESCE(t.session_id, ts_meta.session_id, '') AS session_id,
 					COALESCE(t.metadata->>'agent_name', '') AS agent_name,
 					COALESCE(t.turn_count, 0) AS turn_count,
 					t.updated_at,
@@ -747,16 +760,24 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 					(fs.source_id IS NOT NULL) AS in_focus
 				FROM sources_with_stem s
 				LEFT JOIN sm_threads t ON t.scope=$1 AND t.source_id=s.source_id
+				LEFT JOIN LATERAL (
+					SELECT ts.thread_id, ts.session_id, ts.workspace
+					FROM sm_thread_sources ts
+					WHERE ts.scope=$1 AND ts.source_id=s.source_id
+					ORDER BY ts.created_at DESC
+					LIMIT 1
+				) ts_meta ON t.source_id IS NULL
 				LEFT JOIN pinned_sources ps ON ps.source_id=s.source_id
 				LEFT JOIN focus_sources fs ON fs.source_id=s.source_id
 				LEFT JOIN thread_stems ts ON ts.stem=s.stem
+				LEFT JOIN thread_historical_sources ths ON ths.source_id=s.source_id
 				WHERE (
 						t.source_id IS NOT NULL
 						OR ($4 <> '' AND 'M0:'||s.source_id = $4)
 						OR ps.source_id IS NOT NULL
-						OR ts.stem IS NULL
+						OR (ts.stem IS NULL AND ths.source_id IS NULL)
 					)
-					AND ($3='' OR (NOT s.withdrawn AND strpos(lower(concat_ws(' ',t.title,s.source_id,t.workspace,t.source_kind,t.metadata->>'agent_name')),$3)>0))
+					AND ($3='' OR (NOT s.withdrawn AND strpos(lower(concat_ws(' ',t.title,s.source_id,COALESCE(NULLIF(t.workspace, ''), ts_meta.workspace, ''),t.source_kind,t.metadata->>'agent_name')),$3)>0))
 				ORDER BY ($4 <> '' AND 'M0:'||s.source_id=$4) DESC,
 					(fs.source_id IS NOT NULL) DESC,
 					(t.source_id IS NOT NULL) DESC,

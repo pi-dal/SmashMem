@@ -83,13 +83,15 @@ func (s *Store) SearchM0Paged(ctx context.Context, req M0SearchRequest) (M0Searc
 	var allowedSources map[string]bool
 	if wsFilter != "" {
 		allowedSources = map[string]bool{}
+		// Map only the currently active session's head and prefix sources to its active workspace;
+		// superseded historical versions from another workspace must NEVER bleed into wsFilter.
 		tRows, err := s.db.Query(ctx, `
 			SELECT source_id, workspace FROM sm_threads WHERE scope=$1 AND workspace <> ''
 			UNION
-			SELECT ts.source_id, t.workspace
+			SELECT ts.source_id, COALESCE(NULLIF(ts.workspace, ''), t.workspace)
 			FROM sm_thread_sources ts
-			JOIN sm_threads t ON t.scope = ts.scope AND t.thread_id = ts.thread_id
-			WHERE ts.scope = $1 AND t.workspace <> ''`, s.scope)
+			JOIN sm_threads t ON t.scope = ts.scope AND t.thread_id = ts.thread_id AND t.session_id = ts.session_id
+			WHERE ts.scope = $1 AND COALESCE(NULLIF(ts.workspace, ''), t.workspace) <> ''`, s.scope)
 		if err != nil {
 			return M0SearchResult{}, err
 		}
@@ -327,15 +329,25 @@ func (s *Store) ThreadRewoundContrasts(ctx context.Context, threadID string) ([]
 	}
 	sessionID := threadID
 	var resolved string
+	var anyWithdrawn bool
 	err := s.db.QueryRow(ctx, `
-		SELECT t.session_id
+		SELECT t.session_id,
+		       (s.withdrawn OR EXISTS (
+		           SELECT 1 FROM sm_thread_sources ts
+		           JOIN pm_sources ws ON ws.scope=ts.scope AND ws.source_id=ts.source_id
+		           WHERE ts.scope=t.scope AND ts.thread_id=t.thread_id AND ts.session_id=t.session_id AND ws.withdrawn
+		       )) AS any_withdrawn
 		FROM sm_threads t
 		JOIN pm_sources s ON s.scope=t.scope AND s.source_id=t.source_id
-		WHERE t.scope=$1 AND (t.thread_id=$2 OR t.source_id=$2 OR 'M0:'||t.source_id=$2)
-		  AND NOT s.withdrawn`, s.scope, threadID).Scan(&resolved)
-	if err == nil && resolved != "" {
-		sessionID = resolved
-	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		WHERE t.scope=$1 AND (t.thread_id=$2 OR t.source_id=$2 OR 'M0:'||t.source_id=$2)`, s.scope, threadID).Scan(&resolved, &anyWithdrawn)
+	if err == nil {
+		if anyWithdrawn {
+			return nil, ErrThreadWithheld
+		}
+		if resolved != "" {
+			sessionID = resolved
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
 

@@ -171,7 +171,7 @@ func (m *Manager) CaptureConversation(ctx context.Context, req CaptureRequest) (
 	}
 	rawBody, _ := buildCanonicalTranscript(sess)
 	sess.RawBody = rawBody
-	hash := store.SHA256Hex(rawBody)
+	hash := store.SHA256Hex(append([]byte(ws+"\x00"), rawBody...))
 
 	cur, exists, err := m.store.GetSyncCursor(ctx, sourceKind, cursorKey)
 	if err == nil && exists && cur.ContentHash == hash && hash != "" {

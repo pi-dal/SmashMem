@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
+	"github.com/jackc/pgx/v5"
 	"github.com/pi-dal/smashmem/internal/store"
 )
 
@@ -178,20 +179,20 @@ func intMetaValue(meta map[string]any, key string) int {
 	return 0
 }
 
-func (m *Manager) checkThreadSourcesNotWithdrawn(ctx context.Context, canonicalThreadID, baseSourceID, previous string) error {
-	if wd, err := m.store.IsSourceWithdrawn(ctx, baseSourceID); err != nil {
+func (m *Manager) checkThreadSourcesNotWithdrawnTx(ctx context.Context, tx pgx.Tx, canonicalThreadID, baseSourceID, previous string) error {
+	if wd, err := m.store.IsSourceWithdrawnTx(ctx, tx, baseSourceID); err != nil {
 		return fmt.Errorf("check withdrawn source %s: %w", baseSourceID, err)
 	} else if wd {
 		return fmt.Errorf("%s: %w", baseSourceID, store.ErrSourceWithdrawn)
 	}
 	if previous != "" {
-		if wd, err := m.store.IsSourceWithdrawn(ctx, previous); err != nil {
+		if wd, err := m.store.IsSourceWithdrawnTx(ctx, tx, previous); err != nil {
 			return err
 		} else if wd {
 			return fmt.Errorf("%s: %w", previous, store.ErrSourceWithdrawn)
 		}
 	}
-	if wd, err := m.store.AnyThreadSourceWithdrawn(ctx, canonicalThreadID); err != nil {
+	if wd, err := m.store.AnyThreadSourceWithdrawnTx(ctx, tx, canonicalThreadID); err != nil {
 		return fmt.Errorf("check thread sources withdrawn %s: %w", canonicalThreadID, err)
 	} else if wd {
 		return fmt.Errorf("%s: %w", canonicalThreadID, store.ErrSourceWithdrawn)
@@ -199,23 +200,85 @@ func (m *Manager) checkThreadSourcesNotWithdrawn(ctx context.Context, canonicalT
 	return nil
 }
 
+// allocateUniqueSourceIDTx selects an immutable, unused M0 source_id inside tx,
+// refusing to resurrect any withdrawn candidate and disambiguating collisions on
+// rewinds or workspace reassignments so each version owns disjoint M0 source IDs.
+func (m *Manager) allocateUniqueSourceIDTx(ctx context.Context, tx pgx.Tx, baseSourceID, previous, revSuffix, extraTag string) (string, error) {
+	cand := baseSourceID
+	if previous != "" {
+		cand = baseSourceID + "-" + revSuffix
+	}
+	for attempt := 0; ; attempt++ {
+		if wd, err := m.store.IsSourceWithdrawnTx(ctx, tx, cand); err != nil {
+			return "", fmt.Errorf("check withdrawn source %s: %w", cand, err)
+		} else if wd {
+			return "", fmt.Errorf("%s: %w", cand, store.ErrSourceWithdrawn)
+		}
+		exists, err := m.store.SourceExistsTx(ctx, tx, cand)
+		if err != nil {
+			return "", fmt.Errorf("check source exists %s: %w", cand, err)
+		}
+		if !exists {
+			return cand, nil
+		}
+		if attempt == 0 && extraTag != "" {
+			cand = fmt.Sprintf("%s-%s-%s", baseSourceID, revSuffix, extraTag)
+		} else {
+			cand = fmt.Sprintf("%s-%s-g%d", baseSourceID, revSuffix, attempt+1)
+		}
+	}
+}
+
 // ingestIncrementalAppend persists an IncrementalAppend (already verified and tail-parsed by an
-// IncrementalSessionAdapter) without touching or re-writing prefix projections/artifacts/hyperedges.
-// Returns (outcome, true, nil) on success, or (zero, false, nil) if DB tip verification requires full fallback.
+// IncrementalSessionAdapter) inside ONE atomic PostgreSQL transaction holding a per-thread
+// advisory lock. Any error or cancellation rolls back all M0, E, sm_threads, sm_thread_sources,
+// and sm_ingest_checkpoints writes so the previously published session remains completely intact.
+// Returns (outcome, true, nil) on success, or (zero, false, nil) if DB state changed concurrently
+// or requires a full fallback.
 func (m *Manager) ingestIncrementalAppend(ctx context.Context, inc *IncrementalAppend) (ingestOutcome, bool, error) {
 	if inc == nil || len(inc.SuffixSpans) == 0 || len(inc.RawBody) == 0 {
 		return ingestOutcome{}, false, nil
 	}
 	canonicalThreadID := inc.SourceKind + ":" + inc.RawThreadID
 	baseSourceID := "src-" + sanitizeID(inc.SourceKind+"-"+inc.RawThreadID)
-	previous, err := m.store.ThreadSourceID(ctx, canonicalThreadID)
+
+	tx, err := m.store.DB().Begin(ctx)
 	if err != nil {
 		return ingestOutcome{}, false, err
 	}
-	if err := m.checkThreadSourcesNotWithdrawn(ctx, canonicalThreadID, baseSourceID, previous); err != nil {
+	defer tx.Rollback(ctx)
+
+	if err := m.store.LockThreadTx(ctx, tx, canonicalThreadID); err != nil {
 		return ingestOutcome{}, false, err
 	}
-	ok, err := m.store.VerifySessionTip(ctx, inc.Checkpoint.SessionID, inc.Checkpoint.ArtifactCount, inc.Checkpoint.LastStep, inc.Checkpoint.LastEmittedEdge)
+
+	prevSrc, curSess, curWS, headExists, err := m.store.ThreadHeadTx(ctx, tx, canonicalThreadID)
+	if err != nil {
+		return ingestOutcome{}, false, err
+	}
+	if err := m.checkThreadSourcesNotWithdrawnTx(ctx, tx, canonicalThreadID, baseSourceID, prevSrc); err != nil {
+		return ingestOutcome{}, false, err
+	}
+
+	// Re-verify checkpoint & published head inside the lock to stay 100% safe under concurrency.
+	liveCP, hasCP, err := m.store.GetIngestCheckpointTx(ctx, tx, canonicalThreadID)
+	if err != nil {
+		return ingestOutcome{}, false, err
+	}
+	if !headExists || !hasCP ||
+		curSess != inc.Checkpoint.SessionID ||
+		liveCP.SessionID != inc.Checkpoint.SessionID ||
+		liveCP.RawSHA256 != inc.Checkpoint.RawSHA256 ||
+		liveCP.RawBytes != inc.Checkpoint.RawBytes ||
+		liveCP.ArtifactCount != inc.Checkpoint.ArtifactCount ||
+		liveCP.LastStep != inc.Checkpoint.LastStep ||
+		liveCP.LastEmittedEdge != inc.Checkpoint.LastEmittedEdge {
+		return ingestOutcome{}, false, nil
+	}
+	if store.NormalizeWorkspacePath(curWS) != store.NormalizeWorkspacePath(inc.Workspace) {
+		return ingestOutcome{}, false, nil
+	}
+	ok, err := m.store.VerifySessionTipTx(ctx, tx, liveCP.SessionID, liveCP.ArtifactCount, liveCP.LastStep, liveCP.LastEmittedEdge)
 	if err != nil {
 		return ingestOutcome{}, false, err
 	}
@@ -223,55 +286,71 @@ func (m *Manager) ingestIncrementalAppend(ctx context.Context, inc *IncrementalA
 		return ingestOutcome{}, false, nil
 	}
 
-	out, err := m.appendIncrementalSuffix(ctx, inc)
+	out, threadObj, err := m.appendIncrementalSuffixTx(ctx, tx, prevSrc, inc)
 	if err != nil {
 		return ingestOutcome{}, false, err
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return ingestOutcome{}, false, err
+	}
+	m.store.PostUpsertThread(ctx, threadObj)
 	m.recordIncrementalReuse(inc.SuffixBytesParsed)
 	return out, true, nil
 }
 
-// tryIncrementalIngestFromFull attempts safe prefix reuse for callers supplying a complete NormalizedSession
-// (such as CaptureConversation, Codex, Claude, or Pi fallback after non-incremental Parse).
-// Returns (outcome, usedIncremental, hadPriorCheckpoint, err).
-func (m *Manager) tryIncrementalIngestFromFull(
+// tryIncrementalIngestFromFullTx attempts safe prefix reuse inside an already-locked ingest tx
+// for callers supplying a complete NormalizedSession (such as CaptureConversation, Codex, Claude,
+// or Pi fallback after non-incremental Parse).
+// Returns (outcome, threadObj, suffixBytes, usedIncremental, hadPriorCheckpoint, err).
+func (m *Manager) tryIncrementalIngestFromFullTx(
 	ctx context.Context,
+	tx pgx.Tx,
 	sess *NormalizedSession,
 	rawBody []byte,
 	spans []canonicalSpan,
+	prevSrc, curSess, curWS string,
+	headExists bool,
 	piTip *piParseTip,
-) (ingestOutcome, bool, bool, error) {
+) (ingestOutcome, store.Thread, int64, bool, bool, error) {
 	canonicalThreadID := sess.SourceKind + ":" + sess.ThreadID
-	cp, hasCP, err := m.store.GetIngestCheckpoint(ctx, canonicalThreadID)
+	cp, hasCP, err := m.store.GetIngestCheckpointTx(ctx, tx, canonicalThreadID)
 	if err != nil || !hasCP {
-		return ingestOutcome{}, false, false, err
+		return ingestOutcome{}, store.Thread{}, 0, false, false, err
+	}
+	if !headExists || curSess != cp.SessionID {
+		return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 	}
 	if len(sess.ContextEdits) > 0 || len(sess.Delegations) > 0 {
-		return ingestOutcome{}, false, true, nil
+		return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 	}
 	if cp.RawBytes <= 0 || cp.RawSHA256 == "" || cp.LastEmittedEdge == "" || cp.LastEntryID == "" {
-		return ingestOutcome{}, false, true, nil
+		return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 	}
 	if int64(len(rawBody)) <= cp.RawBytes || len(spans) <= cp.TurnCount || cp.TurnCount <= 0 {
-		return ingestOutcome{}, false, true, nil
+		return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 	}
 	if store.SHA256Hex(rawBody[:cp.RawBytes]) != cp.RawSHA256 {
-		return ingestOutcome{}, false, true, nil
+		return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 	}
 
 	var tip ingestTipMeta
 	if err := json.Unmarshal(cp.TipMetaJSON, &tip); err != nil {
-		return ingestOutcome{}, false, true, nil
+		return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 	}
 	if tip.FormatVersion != ingestTipFormatVersion || tip.HasActiveContextEdits ||
 		tip.PendingHasCheckpoint || tip.LastEmittedHasFromEntry ||
 		tip.LastEmittedBranchState != pgstore.BranchActive {
-		return ingestOutcome{}, false, true, nil
+		return ingestOutcome{}, store.Thread{}, 0, false, true, nil
+	}
+	// Never incrementally reuse a prefix across a workspace reassignment!
+	if store.NormalizeWorkspacePath(sess.Workspace) != store.NormalizeWorkspacePath(tip.Workspace) ||
+		store.NormalizeWorkspacePath(sess.Workspace) != store.NormalizeWorkspacePath(curWS) {
+		return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 	}
 
 	suffixSpans := spans[cp.TurnCount:]
 	if len(suffixSpans) == 0 || suffixSpans[0].start < int(cp.RawBytes) {
-		return ingestOutcome{}, false, true, nil
+		return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 	}
 
 	// Verify linear active suffix with no compaction, branch_summary, inactive branch, batch continuation,
@@ -285,7 +364,7 @@ func (m *Manager) tryIncrementalIngestFromFull(
 		firstBatch = suffixSpans[0].turn.BatchID
 	}
 	if firstBatch != "" && firstBatch == cp.LastBatchKey {
-		return ingestOutcome{}, false, true, nil
+		return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 	}
 
 	suffixCalls := map[string]bool{}
@@ -293,17 +372,17 @@ func (m *Manager) tryIncrementalIngestFromFull(
 	prevNodeEntry := ""
 	for i, sp := range suffixSpans {
 		if sp.start < int(cp.RawBytes) {
-			return ingestOutcome{}, false, true, nil
+			return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 		}
 		k := sp.turn.Kind
 		if k == "" {
 			k = pgstore.HGMessage
 		}
 		if k == pgstore.HGCheckpoint || sp.turn.FromEntryID != "" || normalizeTurnBranchState(sp.turn.BranchState) != pgstore.BranchActive {
-			return ingestOutcome{}, false, true, nil
+			return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 		}
 		if sp.turn.HasExplicitTree != cp.HasExplicitTree {
-			return ingestOutcome{}, false, true, nil
+			return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 		}
 		if k == pgstore.HGToolCall && sp.turn.CallID != "" {
 			suffixCalls[sp.turn.CallID] = true
@@ -311,10 +390,10 @@ func (m *Manager) tryIncrementalIngestFromFull(
 		if k == pgstore.HGToolReturn {
 			if sp.turn.CallID == "" {
 				if tip.HasOpenToolCalls {
-					return ingestOutcome{}, false, true, nil
+					return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 				}
 			} else if !suffixCalls[sp.turn.CallID] {
-				return ingestOutcome{}, false, true, nil
+				return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 			}
 		}
 		if sp.turn.HasExplicitTree {
@@ -322,25 +401,24 @@ func (m *Manager) tryIncrementalIngestFromFull(
 			if eID == "" {
 				eID = fmt.Sprintf("__turn_%d", cp.TurnCount+i+1)
 			}
-			// Co-emitted turns from the same entry share EntryID and ParentEntryID.
 			if prevNodeEntry != "" && eID == prevNodeEntry {
 				continue
 			}
 			if sp.turn.ParentEntryID != curTip {
-				return ingestOutcome{}, false, true, nil
+				return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 			}
 			curTip = eID
 			prevNodeEntry = eID
 		}
 	}
 
-	// Verify DB session tip still matches checkpoint before mutating/appending.
-	ok, err := m.store.VerifySessionTip(ctx, cp.SessionID, cp.ArtifactCount, cp.LastStep, cp.LastEmittedEdge)
+	// Verify DB session tip still matches checkpoint inside the locked tx before appending.
+	ok, err := m.store.VerifySessionTipTx(ctx, tx, cp.SessionID, cp.ArtifactCount, cp.LastStep, cp.LastEmittedEdge)
 	if err != nil {
-		return ingestOutcome{}, false, true, err
+		return ingestOutcome{}, store.Thread{}, 0, false, true, err
 	}
 	if !ok {
-		return ingestOutcome{}, false, true, nil
+		return ingestOutcome{}, store.Thread{}, 0, false, true, nil
 	}
 
 	title := tip.Title
@@ -358,6 +436,7 @@ func (m *Manager) tryIncrementalIngestFromFull(
 	if startedAt.IsZero() {
 		startedAt = sess.StartedAt
 	}
+	suffixBytes := int64(len(rawBody)) - cp.RawBytes
 	inc := &IncrementalAppend{
 		Checkpoint:        cp,
 		TipMeta:           tip,
@@ -371,22 +450,21 @@ func (m *Manager) tryIncrementalIngestFromFull(
 		UpdatedAt:         sess.UpdatedAt,
 		RawBody:           rawBody,
 		SuffixSpans:       suffixSpans,
-		SuffixBytesParsed: int64(len(rawBody)) - cp.RawBytes,
+		SuffixBytesParsed: suffixBytes,
 		NextPiTip:         piTip,
 	}
 	if sess.Metadata != nil {
 		inc.FilteredNoiseDelta = max(0, intMetaValue(sess.Metadata, "filtered_noise_events")-tip.FilteredNoiseEvents)
 		inc.DedupDelta = max(0, intMetaValue(sess.Metadata, "deduplicated_events")-tip.DeduplicatedEvents)
 	}
-	out, err := m.appendIncrementalSuffix(ctx, inc)
+	out, threadObj, err := m.appendIncrementalSuffixTx(ctx, tx, prevSrc, inc)
 	if err != nil {
-		return ingestOutcome{}, false, true, err
+		return ingestOutcome{}, store.Thread{}, 0, false, true, err
 	}
-	m.recordIncrementalReuse(inc.SuffixBytesParsed)
-	return out, true, true, nil
+	return out, threadObj, suffixBytes, true, true, nil
 }
 
-func (m *Manager) appendIncrementalSuffix(ctx context.Context, inc *IncrementalAppend) (ingestOutcome, error) {
+func (m *Manager) appendIncrementalSuffixTx(ctx context.Context, tx pgx.Tx, prevSrc string, inc *IncrementalAppend) (ingestOutcome, store.Thread, error) {
 	cp := inc.Checkpoint
 	tip := inc.TipMeta
 	rawBody := inc.RawBody
@@ -394,16 +472,22 @@ func (m *Manager) appendIncrementalSuffix(ctx context.Context, inc *IncrementalA
 	sanThread := sanitizeID(inc.RawThreadID)
 	revSuffix := store.SHA256Hex(rawBody)[:8]
 	baseSourceID := "src-" + sanitizeID(inc.SourceKind+"-"+inc.RawThreadID)
-	sourceID := baseSourceID + "-" + revSuffix
 	sessionID := cp.SessionID
 	planSuffix := cp.PlanSuffix
 
-	// 1. Write new full immutable M0 source (chunk-deduped in SMASH #50).
-	if err := m.store.PG().PutSource(ctx, m.store.Scope(), sourceID, rawBody); err != nil {
-		return ingestOutcome{}, fmt.Errorf("PutSource %s: %w", sourceID, err)
+	sourceID, err := m.allocateUniqueSourceIDTx(ctx, tx, baseSourceID, prevSrc, revSuffix, fmt.Sprintf("s%04d", cp.LastStep+1))
+	if err != nil {
+		return ingestOutcome{}, store.Thread{}, err
 	}
-	if err := m.store.RecordThreadSource(ctx, canonicalThreadID, sessionID, sourceID); err != nil {
-		return ingestOutcome{}, fmt.Errorf("RecordThreadSource %s: %w", sourceID, err)
+
+	txPG := m.store.PG().WithTx(tx)
+
+	// 1. Write new full immutable M0 source inside the atomic tx (chunk-deduped in SMASH #50).
+	if err := txPG.PutSource(ctx, m.store.Scope(), sourceID, rawBody); err != nil {
+		return ingestOutcome{}, store.Thread{}, fmt.Errorf("PutSource %s: %w", sourceID, err)
+	}
+	if err := m.store.RecordThreadSourceTx(ctx, tx, canonicalThreadID, sessionID, sourceID, inc.Workspace); err != nil {
+		return ingestOutcome{}, store.Thread{}, fmt.Errorf("RecordThreadSource %s: %w", sourceID, err)
 	}
 
 	// 2. Plan ONLY suffix nodes continuing step numbering & planSuffix from checkpoint tip.
@@ -495,15 +579,15 @@ func (m *Manager) appendIncrementalSuffix(ctx context.Context, inc *IncrementalA
 		prevEntryID = entryID
 	}
 
-	// 3. Persist ONLY suffix M0 projections and Layer-E artifacts.
+	// 3. Persist ONLY suffix M0 projections and Layer-E artifacts (never swallowing 23505 conflicts!).
 	returnByCallKey := map[string][]plannedArtifact{}
 	callArtByCallKey := map[string]string{}
 	addedArtifacts := 0
 	for _, nd := range nodes {
 		for _, pa := range nd.arts {
 			sp := inc.SuffixSpans[pa.idx]
-			if err := m.persistTurnProjections(ctx, sourceID, rawBody, pa, sp); err != nil {
-				return ingestOutcome{}, err
+			if err := m.persistTurnProjectionsTx(ctx, txPG, sourceID, rawBody, pa, sp); err != nil {
+				return ingestOutcome{}, store.Thread{}, err
 			}
 			ents := sp.turn.Entities
 			if len(ents) == 0 {
@@ -514,15 +598,15 @@ func (m *Manager) appendIncrementalSuffix(ctx context.Context, inc *IncrementalA
 			for j, e := range ents {
 				entsSafe[j] = pgTextSafe(e)
 			}
-			if err := m.store.PG().PutArtifact(ctx, m.store.Scope(), sessionID, pgstore.HGArtifact{
+			if err := txPG.PutArtifact(ctx, m.store.Scope(), sessionID, pgstore.HGArtifact{
 				ID:           pa.artID,
 				Kind:         pa.kind,
 				Step:         pa.step,
 				Body:         bodySafe,
 				Entities:     entsSafe,
 				ProjectionID: pa.projID,
-			}); err != nil && !isUniqueViolation(err) {
-				return ingestOutcome{}, fmt.Errorf("PutArtifact %s: %w", pa.artID, err)
+			}); err != nil {
+				return ingestOutcome{}, store.Thread{}, fmt.Errorf("PutArtifact %s: %w", pa.artID, err)
 			}
 			addedArtifacts++
 
@@ -615,8 +699,8 @@ func (m *Manager) appendIncrementalSuffix(ctx context.Context, inc *IncrementalA
 			Out:         outIDs,
 			FnEdges:     fnEdges,
 		}
-		if err := m.store.PG().AppendHyperedge(ctx, m.store.Scope(), sessionID, he); err != nil && !isUniqueViolation(err) {
-			return ingestOutcome{}, fmt.Errorf("AppendHyperedge %s: %w", he.ID, err)
+		if err := txPG.AppendHyperedge(ctx, m.store.Scope(), sessionID, he); err != nil {
+			return ingestOutcome{}, store.Thread{}, fmt.Errorf("AppendHyperedge %s: %w", he.ID, err)
 		}
 
 		curBaseEdgeID = he.ID
@@ -625,7 +709,7 @@ func (m *Manager) appendIncrementalSuffix(ctx context.Context, inc *IncrementalA
 		pendingBetween = nil
 	}
 
-	// 5. Merge metadata, update sm_threads and sm_ingest_checkpoints.
+	// 5. Merge metadata, update sm_threads and sm_ingest_checkpoints inside the same tx.
 	nextMeta := mergeExtraMeta(tip.ExtraMeta, nil)
 	filteredNoise := tip.FilteredNoiseEvents + inc.FilteredNoiseDelta
 	dedupEvents := tip.DeduplicatedEvents + inc.DedupDelta
@@ -643,7 +727,7 @@ func (m *Manager) appendIncrementalSuffix(ctx context.Context, inc *IncrementalA
 	totalTurns := cp.TurnCount + len(inc.SuffixSpans)
 	totalArtifacts := cp.ArtifactCount + addedArtifacts
 
-	if err := m.store.UpsertThread(ctx, store.Thread{
+	threadObj := store.Thread{
 		ThreadID:      canonicalThreadID,
 		SourceKind:    inc.SourceKind,
 		SourceID:      sourceID,
@@ -656,8 +740,9 @@ func (m *Manager) appendIncrementalSuffix(ctx context.Context, inc *IncrementalA
 		StartedAt:     inc.StartedAt,
 		UpdatedAt:     inc.UpdatedAt,
 		Metadata:      nextMeta,
-	}); err != nil {
-		return ingestOutcome{}, err
+	}
+	if err := m.store.UpsertThreadTx(ctx, tx, threadObj); err != nil {
+		return ingestOutcome{}, store.Thread{}, err
 	}
 
 	hasOpenCalls := tip.HasOpenToolCalls
@@ -696,7 +781,7 @@ func (m *Manager) appendIncrementalSuffix(ctx context.Context, inc *IncrementalA
 		PiTip:                   inc.NextPiTip,
 	}
 	tipJSON, _ := json.Marshal(nextTip)
-	if err := m.store.PutIngestCheckpoint(ctx, store.IngestCheckpoint{
+	if err := m.store.PutIngestCheckpointTx(ctx, tx, store.IngestCheckpoint{
 		ThreadID:        canonicalThreadID,
 		SourceKind:      inc.SourceKind,
 		SourceKey:       inc.SourceKey,
@@ -714,7 +799,7 @@ func (m *Manager) appendIncrementalSuffix(ctx context.Context, inc *IncrementalA
 		HasExplicitTree: cp.HasExplicitTree,
 		TipMetaJSON:     tipJSON,
 	}); err != nil {
-		return ingestOutcome{}, err
+		return ingestOutcome{}, store.Thread{}, err
 	}
 
 	return ingestOutcome{
@@ -722,7 +807,7 @@ func (m *Manager) appendIncrementalSuffix(ctx context.Context, inc *IncrementalA
 		lastActiveOutID:  lastActiveOutID,
 		callArtByCallKey: callArtByCallKey,
 		returnByCallKey:  returnByCallKey,
-	}, nil
+	}, threadObj, nil
 }
 
 // buildLinearVisSpec mirrors tryIncrementalVisSpec bit-for-bit across linear active continuations.
@@ -787,8 +872,9 @@ func buildLinearVisSpec(baseEdgeID string, baseOuts, baseVisOuts, pendingBetween
 	}
 }
 
-func (m *Manager) saveFullIngestCheckpoint(
+func (m *Manager) saveFullIngestCheckpointTx(
 	ctx context.Context,
+	tx pgx.Tx,
 	sess *NormalizedSession,
 	sourceID, sessionID, planSuffix, title string,
 	rawBody []byte,
@@ -876,7 +962,7 @@ func (m *Manager) saveFullIngestCheckpoint(
 		PiTip:                   piTip,
 	}
 	tipJSON, _ := json.Marshal(tip)
-	return m.store.PutIngestCheckpoint(ctx, store.IngestCheckpoint{
+	return m.store.PutIngestCheckpointTx(ctx, tx, store.IngestCheckpoint{
 		ThreadID:        sess.SourceKind + ":" + sess.ThreadID,
 		SourceKind:      sess.SourceKind,
 		SourceKey:       sess.SourcePath,
