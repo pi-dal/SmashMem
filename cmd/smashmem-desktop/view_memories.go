@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -12,6 +14,7 @@ import (
 )
 
 func (a *application) refreshMemories() {
+	a.cancelMemoryRequest()
 	a.memoryRequest++
 	req := a.memoryRequest
 	a.memoryLoading = true
@@ -24,15 +27,20 @@ func (a *application) refreshMemories() {
 		a.memHistory = nil
 		path = "/api/v1/memories/" + url.PathEscape(detail.Doc) + "/history"
 	}
+	reqCtx, cancel := context.WithCancel(context.Background())
+	a.memoryCancel = cancel
 	go func() {
 		var out struct{ Memories, Revisions []store.Memory }
-		err := a.getJSON(path, &out)
+		err := a.getJSONCtx(reqCtx, path, &out)
 		a.post(func() {
 			if req != a.memoryRequest {
 				return
 			}
 			a.memoryLoading = false
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
 				a.errMsg = err.Error()
 				return
 			}

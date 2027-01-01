@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -38,19 +40,25 @@ func collectionPath(page, escapedQuery string) string {
 }
 
 func (a *application) refreshCollection() {
+	a.cancelCollectionRequest()
 	a.collectionRequest++
 	req := a.collectionRequest
 	a.collection = nil
 	a.errMsg = ""
 	path := collectionPath(a.page, url.QueryEscape(a.collectionQuery))
+	reqCtx, cancel := context.WithCancel(context.Background())
+	a.collectionCancel = cancel
 	go func() {
 		var g store.ThreeLayerGraph
-		err := a.getJSON(path, &g)
+		err := a.getJSONCtx(reqCtx, path, &g)
 		a.post(func() {
 			if req != a.collectionRequest {
 				return
 			}
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
 				a.errMsg = err.Error()
 				return
 			}

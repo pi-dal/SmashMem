@@ -117,9 +117,13 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 	if opt.IncludeD {
 		res.Layers = append(res.Layers, "D")
 	}
-	artTbl, err := s.artifactReadTable(ctx)
-	if err != nil {
-		return res, err
+	var artTbl string
+	if opt.IncludeE || opt.IncludeM0 {
+		var err error
+		artTbl, err = s.artifactReadTable(ctx)
+		if err != nil {
+			return res, err
+		}
 	}
 	if opt.IncludeE {
 		res.Layers = append(res.Layers, "E")
@@ -137,8 +141,12 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 		edgeTypeClosure[et.Name] = et.PropagatesClosure
 	}
 
-	overlays, _ := s.ListOverlays(ctx)
-	res.Overlays = overlays
+	skipOverlays := len(opt.IncludeOverlays) == 1 && opt.IncludeOverlays[0] == "__none__"
+	var overlays []OverlayDef
+	if !skipOverlays {
+		overlays, _ = s.ListOverlays(ctx)
+		res.Overlays = overlays
+	}
 
 	nodeSet := map[string]bool{}
 	addNode := func(n GraphNode) {
@@ -311,6 +319,18 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 			}
 		} else {
 			dQuery := dBaseQuery
+			if qFilter != "" {
+				// Push case-insensitive text prefilter into SQL so non-matching TOAST bodies
+				// never cross the wire; withheld entries still undergo fail-closed filtering below.
+				qArgIdx := len(dArgs) + 1
+				dArgs = append(dArgs, qFilter)
+				orderIdx := strings.LastIndex(dQuery, "\n\t\t\t\tORDER BY ")
+				if orderIdx > 0 {
+					dQuery = dQuery[:orderIdx] + fmt.Sprintf(
+						"\n\t\t\t\tAND (strpos(lower(d.doc_id), $%d) > 0 OR strpos(lower(COALESCE(mm.title, '') || ' ' || e.body), $%d) > 0)",
+						qArgIdx, qArgIdx) + dQuery[orderIdx:]
+				}
+			}
 			if qFilter == "" && !opt.VisibleDiaryOnly && dLimit < 10000 {
 				dQuery += fmt.Sprintf(" LIMIT %d", dLimit+1)
 			}
@@ -399,10 +419,6 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 	// artifact tables load in tens of milliseconds instead of timing out.
 	eProjToArt := map[string][]string{}
 	eAliases := map[string]string{}
-	artTbl, artTblErr := s.artifactReadTable(ctx)
-	if artTblErr != nil {
-		return res, artTblErr
-	}
 	if opt.IncludeE {
 		diversify := opt.Focus == "" && !opt.IncludeD
 		type rawERow struct {
@@ -852,14 +868,16 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 
 	// 4. Pluggable Overlays (sm_overlay_nodes + sm_overlay_edges)
 	enabledOverlays := map[string]bool{}
-	if len(opt.IncludeOverlays) > 0 {
-		for _, id := range opt.IncludeOverlays {
-			enabledOverlays[id] = true
-		}
-	} else {
-		for _, ov := range overlays {
-			if ov.Enabled {
-				enabledOverlays[ov.OverlayID] = true
+	if !skipOverlays {
+		if len(opt.IncludeOverlays) > 0 {
+			for _, id := range opt.IncludeOverlays {
+				enabledOverlays[id] = true
+			}
+		} else {
+			for _, ov := range overlays {
+				if ov.Enabled {
+					enabledOverlays[ov.OverlayID] = true
+				}
 			}
 		}
 	}
@@ -926,34 +944,58 @@ func (s *Store) BuildThreeLayerGraph(ctx context.Context, opt GraphQueryOptions)
 
 	// 5. Intra-D SMASH Typed Links (pm_links), distinguishing explicitly authored
 	// links from Feynman/LLM inferred links recorded in sm_proposals.
+	// Scope queries to loaded D doc_ids so bounded stages (e.g. Stage 1 limit=80)
+	// never scan links between unloaded documents.
 	if opt.IncludeD {
-		inferredReason := map[string]string{}
-		if prows, perr := s.db.Query(ctx, `
-			SELECT link_src, link_kind, link_dst, COALESCE(body, '')
-			FROM sm_proposals
-			WHERE scope=$1 AND kind='link' AND status='approved'`, s.scope); perr == nil {
-			for prows.Next() {
-				var lsrc, lkind, ldst, lbody string
-				if prows.Scan(&lsrc, &lkind, &ldst, &lbody) == nil {
-					inferredReason[lsrc+"|"+lkind+"|"+ldst] = lbody
-				}
+		var dDocs []string
+		for _, n := range res.Nodes {
+			if n.Layer == "D" {
+				dDocs = append(dDocs, n.RawID)
 			}
-			prows.Close()
 		}
-		if err := s.forEachDiaryLink(ctx, func(src, kind string, dst pgstore.Anchor) {
-			before := len(res.Edges)
-			addEdge("D:"+src, "D:"+dst.Doc, kind, false, edgeTypeClosure[kind], edgeTypeColor[kind])
-			if len(res.Edges) > before {
-				res.Edges[before].TargetAnchor = dst.String()
-				if reason, ok := inferredReason[src+"|"+kind+"|"+dst.Doc]; ok {
-					res.Edges[before].Origin = "inferred"
-					res.Edges[before].Reason = reason
-				} else {
-					res.Edges[before].Origin = "authored"
+		if len(dDocs) > 0 {
+			inferredReason := map[string]string{}
+			if prows, perr := s.db.Query(ctx, `
+				SELECT link_src, link_kind, link_dst, COALESCE(body, '')
+				FROM sm_proposals
+				WHERE scope=$1 AND kind='link' AND status='approved'
+				  AND link_src = ANY($2) AND link_dst = ANY($2)`, s.scope, dDocs); perr == nil {
+				for prows.Next() {
+					var lsrc, lkind, ldst, lbody string
+					if prows.Scan(&lsrc, &lkind, &ldst, &lbody) == nil {
+						inferredReason[lsrc+"|"+lkind+"|"+ldst] = lbody
+					}
 				}
+				prows.Close()
 			}
-		}); err != nil {
-			return res, err
+			lrows, lerr := s.db.Query(ctx, `
+				SELECT l.doc_id, l.kind, l.dst_doc, l.dst_revision, l.dst_eid
+				FROM pm_links l
+				JOIN pm_documents d ON d.scope=l.scope AND d.doc_id=l.doc_id AND d.head_revision=l.revision
+				WHERE l.scope=$1 AND l.doc_id = ANY($2) AND l.dst_doc = ANY($2)
+				ORDER BY l.doc_id ASC, l.src_eid ASC, l.kind ASC, l.dst_doc ASC, l.dst_revision ASC, l.dst_eid ASC`,
+				s.scope, dDocs)
+			if lerr != nil {
+				return res, lerr
+			}
+			var src, kind string
+			var dst pgstore.Anchor
+			if _, err := pgx.ForEachRow(lrows, []any{&src, &kind, &dst.Doc, &dst.Revision, &dst.EID}, func() error {
+				before := len(res.Edges)
+				addEdge("D:"+src, "D:"+dst.Doc, kind, false, edgeTypeClosure[kind], edgeTypeColor[kind])
+				if len(res.Edges) > before {
+					res.Edges[before].TargetAnchor = dst.String()
+					if reason, ok := inferredReason[src+"|"+kind+"|"+dst.Doc]; ok {
+						res.Edges[before].Origin = "inferred"
+						res.Edges[before].Reason = reason
+					} else {
+						res.Edges[before].Origin = "authored"
+					}
+				}
+				return nil
+			}); err != nil {
+				return res, err
+			}
 		}
 	}
 

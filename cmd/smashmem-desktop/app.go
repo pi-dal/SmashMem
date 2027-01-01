@@ -166,6 +166,9 @@ type application struct {
 	graphExpandErr                         string
 	graphPreserveViewport                  bool
 	graphCancel                            context.CancelFunc
+	searchCancel                           context.CancelFunc
+	memoryCancel                           context.CancelFunc
+	collectionCancel                       context.CancelFunc
 	pressedGraphNode                       string
 	graphFailed                            bool
 	graphSearch                            string
@@ -603,7 +606,9 @@ func (a *application) moveTo(index int) {
 	}
 	a.memLinkOpen, a.memComposer = false, false
 	a.memLinkDst = ""
+	a.cancelMemoryRequest()
 	a.memoryRequest++
+	a.cancelCollectionRequest()
 	a.collectionRequest++
 	a.cancelGraphRequest()
 	a.graphRequest++
@@ -612,7 +617,7 @@ func (a *application) moveTo(index int) {
 	a.graphPreserveViewport = false
 	a.clearAnalysis()
 	a.collectionQuery = dest.collectionQuery
-	a.searchOpen = false
+	a.closeGlobalSearch()
 	a.cancelThreadRequests()
 	a.threadRequest++
 	a.threadSteps, a.threadArtifacts, a.threadSmashHits = nil, nil, nil
@@ -1067,7 +1072,36 @@ func (a *application) loadPageData(p string, request uint64) {
 	}
 }
 
+func (a *application) cancelSearchRequest() {
+	if a.searchCancel != nil {
+		a.searchCancel()
+		a.searchCancel = nil
+	}
+}
+
+func (a *application) closeGlobalSearch() {
+	a.cancelSearchRequest()
+	a.searchRequest++
+	a.searchLoading = false
+	a.searchOpen = false
+}
+
+func (a *application) cancelMemoryRequest() {
+	if a.memoryCancel != nil {
+		a.memoryCancel()
+		a.memoryCancel = nil
+	}
+}
+
+func (a *application) cancelCollectionRequest() {
+	if a.collectionCancel != nil {
+		a.collectionCancel()
+		a.collectionCancel = nil
+	}
+}
+
 func (a *application) runGlobalSearch() {
+	a.cancelSearchRequest()
 	a.searchRequest++
 	req := a.searchRequest
 	q := url.QueryEscape(strings.TrimSpace(a.searchQuery))
@@ -1075,6 +1109,8 @@ func (a *application) runGlobalSearch() {
 	a.searchResults, a.searchThreads, a.searchNodes = nil, nil, nil
 	a.searchError = ""
 	tab := a.searchTab
+	reqCtx, cancel := context.WithCancel(context.Background())
+	a.searchCancel = cancel
 	go func() {
 		var out struct {
 			Memories []store.Memory
@@ -1088,13 +1124,16 @@ func (a *application) runGlobalSearch() {
 		case pageLibrary, pageArtifacts:
 			path = collectionPath(tab, q)
 		}
-		err := a.getJSON(path, &out)
+		err := a.getJSONCtx(reqCtx, path, &out)
 		a.post(func() {
 			if req != a.searchRequest {
 				return
 			}
 			a.searchLoading = false
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return
+				}
 				a.searchError = err.Error()
 			}
 			a.searchResults = out.Memories

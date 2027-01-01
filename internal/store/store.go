@@ -713,9 +713,17 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 			if err != nil {
 				return nil, err
 			}
-			for _, h := range page.Hits {
-				m, err := s.GetMemory(ctx, h.Anchor.Doc, h.Anchor.Revision, h.Anchor.EID)
-				if err != nil || !m.Visible {
+			if len(page.Hits) == 0 {
+				break
+			}
+			// Batch-hydrate metadata, workspace, and entry-level Visible_T verification in O(1)
+			// SQL round-trips instead of an N+1 GetMemory loop per FTS hit.
+			hydrated, err := s.hydrateFTSHits(ctx, page.Hits)
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range hydrated {
+				if !m.Visible {
 					continue
 				}
 				if opts.UnitType != "" && m.UnitType != opts.UnitType {
@@ -736,6 +744,9 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 				break
 			}
 			after = page.Next
+		}
+		if err := s.hydrateMemoryAttachments(ctx, out); err != nil {
+			return nil, err
 		}
 		return out, nil
 	}
@@ -857,8 +868,18 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 		return out, nil
 	}
 
-	// Batch-hydrate Projections, ProjectionSources, and Links for the final page
-	// in 2 single queries instead of 4*N sequential GetMemory calls.
+	if err := s.hydrateMemoryAttachments(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// hydrateMemoryAttachments batch-populates Projections, ProjectionSources, and Links
+// for a final page of Memories in 2 SQL queries instead of N sequential GetMemory calls.
+func (s *Store) hydrateMemoryAttachments(ctx context.Context, out []Memory) error {
+	if len(out) == 0 {
+		return nil
+	}
 	docs := make([]string, len(out))
 	byAnchor := make(map[pgstore.Anchor]int, len(out))
 	for i := range out {
@@ -872,14 +893,14 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 		WHERE em.scope=$1 AND em.doc_id = ANY($2)
 		ORDER BY em.doc_id, em.revision, em.eid, em.projection_id`, s.scope, docs)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for prows.Next() {
 		var a pgstore.Anchor
 		var pid, source string
 		if err := prows.Scan(&a.Doc, &a.Revision, &a.EID, &pid, &source); err != nil {
 			prows.Close()
-			return nil, err
+			return err
 		}
 		idx, ok := byAnchor[a]
 		if !ok {
@@ -895,7 +916,52 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 	}
 	prows.Close()
 	if err := prows.Err(); err != nil {
-		return nil, err
+		return err
+	}
+
+	// Fallback to document-revision pm_manifest for revisions committed without pm_entry_manifest rows.
+	var missingManifestDocs []string
+	for i := range out {
+		if len(out[i].Projections) == 0 {
+			missingManifestDocs = append(missingManifestDocs, out[i].Doc)
+		}
+	}
+	if len(missingManifestDocs) > 0 {
+		mrows, merr := s.db.Query(ctx, `
+			SELECT m.doc_id, m.revision, m.projection_id, COALESCE(p.source_id, '')
+			FROM pm_manifest m
+			LEFT JOIN pm_projections p USING (scope, projection_id)
+			WHERE m.scope=$1 AND m.doc_id = ANY($2)
+			ORDER BY m.doc_id, m.revision, m.projection_id`, s.scope, missingManifestDocs)
+		if merr == nil {
+			type dr struct {
+				doc string
+				rev int
+			}
+			byDocRev := map[dr][]int{}
+			for i := range out {
+				if len(out[i].Projections) == 0 {
+					k := dr{doc: out[i].Doc, rev: out[i].Revision}
+					byDocRev[k] = append(byDocRev[k], i)
+				}
+			}
+			for mrows.Next() {
+				var k dr
+				var pid, source string
+				if mrows.Scan(&k.doc, &k.rev, &pid, &source) == nil {
+					for _, idx := range byDocRev[k] {
+						out[idx].Projections = append(out[idx].Projections, pid)
+						if out[idx].Visible && source != "" {
+							if out[idx].ProjectionSources == nil {
+								out[idx].ProjectionSources = make(map[string]string)
+							}
+							out[idx].ProjectionSources[pid] = source
+						}
+					}
+				}
+			}
+			mrows.Close()
+		}
 	}
 
 	lrows, err := s.db.Query(ctx, `
@@ -903,7 +969,7 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 		FROM pm_links
 		WHERE scope=$1 AND doc_id = ANY($2)`, s.scope, docs)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for lrows.Next() {
 		var doc string
@@ -911,15 +977,159 @@ func (s *Store) ListMemoriesWithOpts(ctx context.Context, opts ListMemoriesOptio
 		var l pgstore.Link
 		if err := lrows.Scan(&doc, &rev, &l.Src, &l.Kind, &l.Dst.Doc, &l.Dst.Revision, &l.Dst.EID); err != nil {
 			lrows.Close()
-			return nil, err
+			return err
 		}
 		if idx, ok := byAnchor[pgstore.Anchor{Doc: doc, Revision: rev, EID: l.Src}]; ok {
 			out[idx].Links = append(out[idx].Links, l)
 		}
 	}
 	lrows.Close()
-	if err := lrows.Err(); err != nil {
+	return lrows.Err()
+}
+
+// hydrateFTSHits batch-loads sm_memory_meta, workspace inference, head status, and
+// entry-level Visible_T proofs for a page of SearchFTS hits in O(1) SQL round-trips,
+// preserving exact field & visibility parity with GetMemory without an N+1 loop.
+func (s *Store) hydrateFTSHits(ctx context.Context, hits []pgstore.Hit) ([]Memory, error) {
+	if len(hits) == 0 {
+		return nil, nil
+	}
+	docs := make([]string, len(hits))
+	revs := make([]int, len(hits))
+	eids := make([]string, len(hits))
+	anchors := make([]pgstore.Anchor, len(hits))
+	for i, h := range hits {
+		docs[i] = h.Anchor.Doc
+		revs[i] = h.Anchor.Revision
+		eids[i] = h.Anchor.EID
+		anchors[i] = h.Anchor
+	}
+
+	type hitMeta struct {
+		body       string
+		status     string
+		title      string
+		unitType   string
+		importance float64
+		labels     []string
+		origin     string
+		threadID   string
+		workspace  string
+		createdAt  time.Time
+		headStatus string
+	}
+	metaByAnchor := make(map[pgstore.Anchor]hitMeta, len(hits))
+	rows, err := s.db.Query(ctx, `
+		WITH req AS (
+			SELECT doc_id, revision, eid
+			FROM unnest($2::text[], $3::int[], $4::text[]) AS u(doc_id, revision, eid)
+		)
+		SELECT e.doc_id, e.revision, e.eid, e.body, e.status,
+			COALESCE(mm.title, ''), COALESCE(mm.unit_type, 'fact'), COALESCE(mm.importance, 0.6),
+			COALESCE(mm.labels, '{}'), COALESCE(mm.origin, 'manual'), COALESCE(mm.thread_id, ''),
+			COALESCE(NULLIF(mm.workspace, ''), t.workspace, ''),
+			COALESCE(mm.created_at, now()),
+			COALESCE((SELECT h.status FROM pm_entries h WHERE h.scope=e.scope AND h.doc_id=e.doc_id AND h.eid=e.eid ORDER BY h.revision DESC LIMIT 1), '')
+		FROM req r
+		JOIN pm_entries e ON e.scope=$1 AND e.doc_id=r.doc_id AND e.revision=r.revision AND e.eid=r.eid
+		LEFT JOIN sm_memory_meta mm ON mm.scope=e.scope AND mm.doc=e.doc_id AND mm.revision=e.revision AND mm.eid=e.eid
+		LEFT JOIN sm_threads t ON t.scope=e.scope AND mm.thread_id <> '' AND t.thread_id=mm.thread_id`,
+		s.scope, docs, revs, eids)
+	if err != nil {
 		return nil, err
+	}
+	for rows.Next() {
+		var a pgstore.Anchor
+		var hm hitMeta
+		if err := rows.Scan(&a.Doc, &a.Revision, &a.EID, &hm.body, &hm.status,
+			&hm.title, &hm.unitType, &hm.importance, &hm.labels, &hm.origin, &hm.threadID,
+			&hm.workspace, &hm.createdAt, &hm.headStatus); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		metaByAnchor[a] = hm
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	reasons, err := s.entryReasonsBatch(ctx, s.db, anchors)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]Memory, 0, len(hits))
+	var needWSDocs []string
+	seenWS := map[string]bool{}
+	for _, h := range hits {
+		hm, exists := metaByAnchor[h.Anchor]
+		if !exists {
+			continue
+		}
+		m := Memory{
+			ID:         h.Anchor.String(),
+			Doc:        h.Anchor.Doc,
+			Revision:   h.Anchor.Revision,
+			EID:        h.Anchor.EID,
+			Title:      hm.title,
+			Body:       hm.body,
+			Status:     hm.status,
+			UnitType:   hm.unitType,
+			Importance: hm.importance,
+			Labels:     hm.labels,
+			Origin:     hm.origin,
+			ThreadID:   hm.threadID,
+			Workspace:  hm.workspace,
+			CreatedAt:  hm.createdAt,
+		}
+		if m.Title == "" {
+			m.Title = firstLine(m.Body, 80)
+		}
+		reason := reasons[h.Anchor]
+		if reason == "" && m.Status != "withdrawn" && hm.headStatus != "withdrawn" {
+			m.Visible = true
+			if m.Workspace == "" && !seenWS[m.Doc] {
+				seenWS[m.Doc] = true
+				needWSDocs = append(needWSDocs, m.Doc)
+			}
+		} else {
+			m.Visible = false
+			m.Body = ""
+			m.Title = "[withheld]"
+			if reason != "" {
+				m.WithheldWhy = reason
+			} else {
+				m.WithheldWhy = "withdrawn"
+			}
+		}
+		out = append(out, m)
+	}
+
+	if len(needWSDocs) > 0 {
+		wsByDoc := map[string]string{}
+		wrows, werr := s.db.Query(ctx, `
+			SELECT DISTINCT ON (em.doc_id) em.doc_id, t.workspace
+			FROM pm_entry_manifest em
+			JOIN pm_documents d ON d.scope=em.scope AND d.doc_id=em.doc_id AND d.head_revision=em.revision
+			JOIN pm_projections p ON p.scope=em.scope AND p.projection_id=em.projection_id
+			LEFT JOIN sm_thread_sources ts ON ts.scope=p.scope AND ts.source_id=p.source_id
+			JOIN sm_threads t ON t.scope=p.scope AND (t.source_id=p.source_id OR t.thread_id=ts.thread_id)
+			WHERE em.scope=$1 AND em.doc_id = ANY($2) AND t.workspace <> ''`, s.scope, needWSDocs)
+		if werr == nil {
+			for wrows.Next() {
+				var doc, ws string
+				if wrows.Scan(&doc, &ws) == nil {
+					wsByDoc[doc] = ws
+				}
+			}
+			wrows.Close()
+		}
+		for i := range out {
+			if out[i].Visible && out[i].Workspace == "" {
+				out[i].Workspace = wsByDoc[out[i].Doc]
+			}
+		}
 	}
 	return out, nil
 }

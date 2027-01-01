@@ -263,7 +263,7 @@ func (a *application) workspace(c *ui.Context) {
 		}
 	})
 	if a.searchOpen {
-		c.OnWindowShortcut(0, ui.KeyEscape, func() { a.searchOpen = false })
+		c.OnWindowShortcut(0, ui.KeyEscape, a.closeGlobalSearch)
 	}
 	p := desktopPalette(c.Theme().Dark)
 	ui.Column(c).Fill().MinWidth(0).MinHeight(0).Background(p.Canvas).Children(func() {
@@ -348,11 +348,11 @@ func (a *application) renderJobsPopover(c *ui.Context, p deskColors) {
 
 // Keep the search field and tabs fixed while results change.
 func (a *application) renderSearchModal(c *ui.Context, p deskColors) {
-	ui.Box(c.Key("search-backdrop")).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(p.Scrim.Alpha(.45)).AlignItems(ui.Center).Justify(ui.Center).OnClick(func() { a.searchOpen = false }).Children(func() {
+	ui.Box(c.Key("search-backdrop")).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(p.Scrim.Alpha(.45)).AlignItems(ui.Center).Justify(ui.Center).OnClick(a.closeGlobalSearch).Children(func() {
 		floatingPanel(c, ui.Column(c.Key("search-dialog")).Width(580).Height(434).Padding(18).Gap(12).OnClick(func() {}), func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 				components.TextBox(c, &a.searchQuery, components.TextBoxOptions{LeadingIcon: lucide.Search()}).AutoFocus().Label("Search workspace").Placeholder("Search " + a.searchTab + "…").Height(36).Radius(10).Grow(1).FontSize(15).OnChange(a.runGlobalSearch).OnSubmit(a.runGlobalSearch)
-				quietButton(c, p, nil, "Esc", func() { a.searchOpen = false })
+				quietButton(c, p, nil, "Esc", a.closeGlobalSearch)
 			})
 			ui.Row(c).Gap(6).Children(func() {
 				for _, tab := range []string{pageMemories, pageThreads, pageArtifacts, pageLibrary} {
