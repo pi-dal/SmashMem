@@ -2218,9 +2218,18 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 		return tt.HasText("Usage & Limits") && tt.HasText("Distill") && tt.HasText("ChatGPT")
 	})
 
-	// Check both light & dark themes at minimum 1040x680 viewport.
+	// Check both light & dark themes at standard 1280x800 and minimum 1040x680 viewports.
+	captureDir := os.Getenv("SMASHMEM_CAPTURE_DIR")
 	for _, dark := range []bool{false, true} {
 		tt.SetDark(dark)
+		tt.SetSize(1280, 800)
+		tt.Frame()
+		checkSurface(t, tt, fmt.Sprintf("ai-models-usage-1280-dark-%v", dark), dark)
+		if dark {
+			savePNG(t, captureDir, "ai-models-magpie-dark.png", tt)
+		} else {
+			savePNG(t, captureDir, "ai-models-magpie-light.png", tt)
+		}
 		tt.SetSize(1040, 680)
 		tt.Frame()
 		checkSurface(t, tt, fmt.Sprintf("ai-models-usage-dark-%v", dark), dark)
@@ -2254,19 +2263,28 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 	if a.cfgView.LLM.Limits.MaxTokens != 100_000 || a.cfgView.LLM.Limits.StopAtWindowPct != 80 {
 		t.Fatalf("saved limits mismatch: %+v", a.cfgView.LLM.Limits)
 	}
+	tt.Scroll(600, 400, 0, 220)
+	tt.Frame()
+	savePNG(t, captureDir, "ai-models-magpie-paused-compact-light.png", tt)
+	tt.Scroll(600, 400, 0, -220)
+	tt.Frame()
 
 	// Switch to OpenAI-Compatible with an unpriced endpoint and verify USD limit guidance is shown.
 	a.llmProvider = "openai"
 	a.llmBaseInput = "http://127.0.0.1:11434/v1"
 	a.llmUsage.Budget.PricedAvailable = false
+	tt.SetSize(1280, 800)
+	tt.Frame()
 	if err := tt.Click("OpenAI-Compatible"); err != nil {
 		t.Fatalf("Click OpenAI-Compatible: %v", err)
 	}
+	tt.Scroll(600, 400, 0, 260)
 	tt.Frame()
 	if !tt.HasText("Token limit only (unpriced endpoint)") {
 		t.Fatalf("expected unpriced USD limit hint on OpenAI-Compatible tab, texts=%v", tt.Texts())
 	}
 	checkSurface(t, tt, "ai-models-openai-usage-light", false)
+	savePNG(t, captureDir, "ai-models-openai-unpriced-light.png", tt)
 }
 
 func TestReviewFix10DesktopOffSkipsHiddenDraftValidationAndTabSync(t *testing.T) {
