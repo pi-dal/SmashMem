@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -62,6 +63,8 @@ type FeynmanReport struct {
 	CommittedLinks     int                               `json:"committed_links"`
 	PendingStrongLinks int                               `json:"pending_strong_links"`
 	RefreshedBrief     bool                              `json:"refreshed_brief"`
+	BudgetPaused       bool                              `json:"budget_paused,omitempty"`
+	PauseReason        string                            `json:"pause_reason,omitempty"`
 }
 
 // RunFeynmanBackfill imports all pending sessions across the configured sources and runs
@@ -131,6 +134,20 @@ func RunFeynmanBackfill(
 		rep.TotalThreadsFound = len(threadIDs)
 	}
 
+	var (
+		budgetTripped atomic.Bool
+		pauseMu       sync.Mutex
+		pauseReason   string
+	)
+	tripBudget := func(err error) {
+		budgetTripped.Store(true)
+		pauseMu.Lock()
+		if pauseReason == "" {
+			pauseReason = err.Error()
+		}
+		pauseMu.Unlock()
+	}
+
 	if len(threadIDs) > 0 {
 		var (
 			doneCount    atomic.Int64
@@ -155,12 +172,16 @@ func RunFeynmanBackfill(
 			go func() {
 				defer wg.Done()
 				for tid := range jobs {
-					if ctx.Err() != nil {
+					if ctx.Err() != nil || budgetTripped.Load() {
 						return
 					}
 					callCtx, cancel := context.WithTimeout(ctx, distillTimeout)
 					_, mems, derr := llmSvc.DistillAndCommit(callCtx, tid)
 					cancel()
+					if errors.Is(derr, llm.ErrLLMBudgetExceeded) {
+						tripBudget(derr)
+						return
+					}
 					if derr != nil {
 						errCnt.Add(1)
 						if opts.LogError != nil {
@@ -190,7 +211,7 @@ func RunFeynmanBackfill(
 	}
 
 	// Phase 3: Auto-link visible active Layer-D docs that have not yet run llm_links.
-	if !opts.SkipLinks && ctx.Err() == nil {
+	if !opts.SkipLinks && ctx.Err() == nil && !budgetTripped.Load() {
 		docs, err := listUnlinkedDocs(ctx, s, opts.MaxLinkDocs)
 		if err != nil {
 			return rep, fmt.Errorf("list unlinked docs: %w", err)
@@ -220,12 +241,16 @@ func RunFeynmanBackfill(
 				go func() {
 					defer wg.Done()
 					for doc := range jobs {
-						if ctx.Err() != nil {
+						if ctx.Err() != nil || budgetTripped.Load() {
 							return
 						}
 						callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 						props, lerr := llmSvc.SuggestLinks(callCtx, doc)
 						cancel()
+						if errors.Is(lerr, llm.ErrLLMBudgetExceeded) {
+							tripBudget(lerr)
+							return
+						}
 						if lerr != nil {
 							if strings.Contains(lerr.Error(), "independent, verified memory") {
 								skippedCnt.Add(1)
@@ -266,10 +291,12 @@ func RunFeynmanBackfill(
 	}
 
 	// Phase 4: Refresh today's Working Memory brief when new knowledge landed or forced.
-	if ctx.Err() == nil && (opts.ForceBrief || rep.CommittedMemories > 0 || rep.CommittedLinks > 0) {
+	if ctx.Err() == nil && !budgetTripped.Load() && (opts.ForceBrief || rep.CommittedMemories > 0 || rep.CommittedLinks > 0) {
 		briefCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		if _, berr := llmSvc.RefreshWorkingMemory(briefCtx, ""); berr == nil {
 			rep.RefreshedBrief = true
+		} else if errors.Is(berr, llm.ErrLLMBudgetExceeded) {
+			tripBudget(berr)
 		} else if opts.LogError != nil {
 			opts.LogError("brief", "today", berr)
 		}
@@ -283,6 +310,12 @@ func RunFeynmanBackfill(
 		})
 	}
 
+	if budgetTripped.Load() {
+		rep.BudgetPaused = true
+		pauseMu.Lock()
+		rep.PauseReason = pauseReason
+		pauseMu.Unlock()
+	}
 	rep.DurationMs = float64(time.Since(start).Milliseconds())
 	return rep, ctx.Err()
 }

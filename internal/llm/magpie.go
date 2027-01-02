@@ -190,6 +190,7 @@ func DiscoverMagpie(ctx context.Context) MagpieStatus {
 		all = append(all, mm)
 	}
 	st.Models = all
+	rememberSharedCatalog(st.BaseURL, all)
 
 	seen := map[string]bool{}
 	for _, id := range preferred {

@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -104,7 +105,17 @@ func (svc *Service) SuggestLinks(ctx context.Context, doc string) ([]store.Propo
 				o.Doc, sanitizeLocalPaths(o.Title, "", ""), sanitizeLocalPaths(o.Body, "", ""))
 		}
 		sys := `Identify up to 3 valid SMASH typed links from the source memory to candidate target memories based strictly on explicit semantic dependencies, prerequisites, boundary qualifiers, or evolutionary overrides. Never propose links merely from shared tags/labels. Allowed kinds: requires, corrects, supplements, related. Return ONLY JSON array: [{"dst_doc":"...","kind":"...","reason":"..."}].`
-		out, chatErr := svc.chatWithConfig(ctx, cfg, sys, sb.String())
+		out, chatErr := svc.chatForTask(ctx, cfg, "links", doc, sys, sb.String())
+		if errors.Is(chatErr, ErrLLMBudgetExceeded) {
+			_ = svc.store.RecordJob(ctx, store.Job{
+				Kind:      "llm_links",
+				Status:    "skipped",
+				Target:    doc,
+				Summary:   "deferred: " + chatErr.Error(),
+				ErrorText: "budget_exceeded",
+			})
+			return nil, chatErr
+		}
 		if chatErr == nil {
 			var rawDrafts []linkDraft
 			if json.Unmarshal([]byte(extractJSONBlock(out)), &rawDrafts) == nil {

@@ -119,3 +119,95 @@ func TestRunAutoMemoryPassDistillsLinksAndCommitsAutomatically(t *testing.T) {
 		t.Fatalf("expected idempotent second pass, got %+v", rep2)
 	}
 }
+
+func TestAutoMemoryPassShortCircuitsOnBudgetExceeded(t *testing.T) {
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+
+	srv, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srv.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srv.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "automem-budget")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	for i, tid := range []string{"pi:b-1", "pi:b-2", "pi:b-3"} {
+		srcID := "src-b-" + tid
+		sessID := "sess-b-" + tid
+		p1 := "p1-" + tid
+		p2 := "p2-" + tid
+		l1 := "[user step=1] Configure checkpoint_timeout on db.\n"
+		l2 := "[assistant step=2] Decision: set checkpoint_timeout=15min on postgres production nodes.\n"
+		raw := []byte(l1 + l2)
+		if err := s.PG().PutSource(ctx, s.Scope(), srcID, raw); err != nil {
+			t.Fatal(err)
+		}
+		_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: p1, Source: srcID, Start: 0, End: len(l1), Body: l1})
+		_ = s.PG().PutProjection(ctx, s.Scope(), pgstore.Projection{ID: p2, Source: srcID, Start: len(l1), End: len(raw), Body: l2})
+		_ = s.PG().PutArtifact(ctx, s.Scope(), sessID, pgstore.HGArtifact{ID: "a1", Kind: pgstore.HGMessage, Step: 1, Body: l1, ProjectionID: p1})
+		_ = s.PG().PutArtifact(ctx, s.Scope(), sessID, pgstore.HGArtifact{ID: "a2", Kind: pgstore.HGMessage, Step: 2, Body: l2, ProjectionID: p2})
+		if err := s.UpsertThread(ctx, store.Thread{
+			ThreadID: tid, SourceKind: "pi", SourceID: srcID, SessionID: sessID,
+			Title: "Checkpoint timeout", Workspace: "/repo/pg",
+			TurnCount: 2, ArtifactCount: 2,
+			UpdatedAt: time.Now().Add(-time.Duration(10-i) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Pre-record 600 tokens used today with a 500-token daily cap so thread 1 immediately hits Pre-Flight budget pause.
+	if err := s.RecordLLMUsage(ctx, store.LLMUsageEntry{
+		TaskKind:     "distill",
+		Provider:     "openai",
+		Model:        "gpt-4o-mini",
+		Status:       "ok",
+		InputTokens:  400,
+		OutputTokens: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	llmSvc := llm.New(s, config.LLMConfig{
+		Enabled:  true,
+		Provider: "openai",
+		BaseURL:  "http://127.0.0.1:9/v1", // unreachable — Pre-Flight must stop before touching network
+		APIKey:   "sk-test",
+		Model:    "gpt-4o-mini",
+		Limits: config.LLMLimitsConfig{
+			Enabled:   true,
+			Window:    "day",
+			MaxTokens: 500,
+		},
+	})
+
+	rep, err := daemon.RunAutoMemoryPass(ctx, s, llmSvc, 5, 5, 30*time.Second)
+	if err != nil {
+		t.Fatalf("RunAutoMemoryPass: %v", err)
+	}
+	if !rep.BudgetPaused || rep.PauseReason == "" {
+		t.Fatalf("expected BudgetPaused=true with PauseReason, got %+v", rep)
+	}
+	if rep.DistilledThreads != 0 || rep.CommittedMemories != 0 {
+		t.Fatalf("expected 0 distilled/committed under budget pause, got %+v", rep)
+	}
+
+	// Only the first thread should have been checked and marked 'skipped' (short-circuit spared threads 2 and 3),
+	// and ZERO threads may be marked 'done'.
+	var skippedCnt, doneCnt int
+	_ = s.DB().QueryRow(ctx, `SELECT COUNT(*) FROM sm_jobs WHERE scope=$1 AND kind='llm_distill' AND status='skipped'`, s.Scope()).Scan(&skippedCnt)
+	_ = s.DB().QueryRow(ctx, `SELECT COUNT(*) FROM sm_jobs WHERE scope=$1 AND kind='llm_distill' AND status='done'`, s.Scope()).Scan(&doneCnt)
+	if skippedCnt != 1 || doneCnt != 0 {
+		t.Fatalf("expected 1 skipped and 0 done sm_jobs after short-circuit, got skipped=%d done=%d", skippedCnt, doneCnt)
+	}
+}

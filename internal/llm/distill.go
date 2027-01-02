@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -227,7 +228,17 @@ func (svc *Service) DistillThread(ctx context.Context, threadID string) ([]store
 		actualMode, fallbackReason, needOfflineExtraction = "fallback-deterministic", "no_evidence_within_budget", true
 	} else if configured {
 		prompt := formatDistillPrompt(t.SourceKind, routeDec, selected)
-		out, chatErr := svc.chatWithConfig(ctx, cfg, distillInstructions, prompt)
+		out, chatErr := svc.chatForTask(ctx, cfg, "distill", threadID, distillInstructions, prompt)
+		if errors.Is(chatErr, ErrLLMBudgetExceeded) {
+			_ = svc.store.RecordJob(ctx, store.Job{
+				Kind:      "llm_distill",
+				Status:    "skipped",
+				Target:    threadID,
+				Summary:   "deferred: " + chatErr.Error(),
+				ErrorText: "budget_exceeded",
+			})
+			return nil, chatErr
+		}
 		if chatErr != nil {
 			actualMode = "fallback-deterministic"
 			fallbackReason = "llm_request_error"
@@ -1055,7 +1066,7 @@ func jaccardSimilarity(a, b map[string]bool) float64 {
 }
 
 var (
-	ephemeralTitleRe = regexp.MustCompile(`(?i)^(?:(?:focused|targeted|final|local|full|ci)\s+)?(?:validation|verification|checks?|tests?|test\s+suites?|audit|handoff|exact\s+reply|assistant\s+complied|review\s+verdict|review\s+scope)(?:\s+(?:checks?|results?|passed|completed|succeeded|sent|status|summary|verdict|scope|only|with\s+exact\s+reply|to\s+\S+|after\s+\S+|successfully|without\s+tests|across\s+.*|with\s+.*))?(?:[:;—–-].*)?$`)
+	ephemeralTitleRe   = regexp.MustCompile(`(?i)^(?:(?:focused|targeted|final|local|full|ci)\s+)?(?:validation|verification|checks?|tests?|test\s+suites?|audit|handoff|exact\s+reply|assistant\s+complied|review\s+verdict|review\s+scope)(?:\s+(?:checks?|results?|passed|completed|succeeded|sent|status|summary|verdict|scope|only|with\s+exact\s+reply|to\s+\S+|after\s+\S+|successfully|without\s+tests|across\s+.*|with\s+.*))?(?:[:;—–-].*)?$`)
 	ephemeralZhTitleRe = regexp.MustCompile(`^(?:已删除\s*(?:worktree|分支|临时)|验证通过|测试通过|校验通过|交接完成|审计完成)`)
 )
 

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
@@ -17,6 +18,8 @@ type AutoMemoryReport struct {
 	CommittedLinks     int
 	PendingStrongLinks int
 	RefreshedBrief     bool
+	BudgetPaused       bool
+	PauseReason        string
 }
 
 // startAutoMemoryLoop runs the background Feynman pipeline when the watcher and
@@ -107,6 +110,11 @@ func RunAutoMemoryPass(
 		passCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		_, mems, derr := llmSvc.DistillAndCommit(passCtx, tid)
 		cancel()
+		if errors.Is(derr, llm.ErrLLMBudgetExceeded) {
+			rep.BudgetPaused = true
+			rep.PauseReason = derr.Error()
+			return rep, nil
+		}
 		if derr != nil {
 			continue
 		}
@@ -166,6 +174,11 @@ func RunAutoMemoryPass(
 		passCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
 		committed, _, lerr := llmSvc.SuggestAndCommitLinks(passCtx, doc)
 		cancel()
+		if errors.Is(lerr, llm.ErrLLMBudgetExceeded) {
+			rep.BudgetPaused = true
+			rep.PauseReason = lerr.Error()
+			break
+		}
 		if lerr != nil {
 			continue
 		}
@@ -174,10 +187,13 @@ func RunAutoMemoryPass(
 	}
 
 	// 3. Auto-refresh today's Working Memory when new Layer-D knowledge landed.
-	if rep.CommittedMemories > 0 || rep.CommittedLinks > 0 {
+	if !rep.BudgetPaused && (rep.CommittedMemories > 0 || rep.CommittedLinks > 0) {
 		briefCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		if _, berr := llmSvc.RefreshWorkingMemory(briefCtx, ""); berr == nil {
 			rep.RefreshedBrief = true
+		} else if errors.Is(berr, llm.ErrLLMBudgetExceeded) {
+			rep.BudgetPaused = true
+			rep.PauseReason = berr.Error()
 		}
 		cancel()
 	}

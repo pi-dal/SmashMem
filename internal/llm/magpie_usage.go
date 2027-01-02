@@ -491,6 +491,53 @@ func (m *MagpieMonitor) FetchQuotas(ctx context.Context, baseURL, apiKey string,
 	return append([]MagpieQuotaCard(nil), cards...), nil
 }
 
+var sharedMagpieCatalogMu sync.RWMutex
+var sharedMagpieCatalog = map[string]cachedMagpieCatalog{}
+
+func rememberSharedCatalog(baseURL string, models []MagpieModel) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" || len(models) == 0 {
+		return
+	}
+	byID := make(map[string]MagpieModel, len(models))
+	for _, mm := range models {
+		byID[mm.ID] = mm
+	}
+	sharedMagpieCatalogMu.Lock()
+	sharedMagpieCatalog[base] = cachedMagpieCatalog{models: byID, fetchedAt: time.Now()}
+	sharedMagpieCatalogMu.Unlock()
+}
+
+// CachedCatalog returns an already-warmed /v1/models map for baseURL without making any network call.
+func (m *MagpieMonitor) CachedCatalog(baseURL string) (map[string]MagpieModel, bool) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return nil, false
+	}
+	m.mu.Lock()
+	if entry, ok := m.catalog[base]; ok && len(entry.models) > 0 {
+		out := make(map[string]MagpieModel, len(entry.models))
+		for k, v := range entry.models {
+			out[k] = v
+		}
+		m.mu.Unlock()
+		return out, true
+	}
+	m.mu.Unlock()
+
+	sharedMagpieCatalogMu.RLock()
+	entry, ok := sharedMagpieCatalog[base]
+	sharedMagpieCatalogMu.RUnlock()
+	if ok && len(entry.models) > 0 {
+		out := make(map[string]MagpieModel, len(entry.models))
+		for k, v := range entry.models {
+			out[k] = v
+		}
+		return out, true
+	}
+	return nil, false
+}
+
 // FetchCatalog queries GET /v1/models on baseURL (cached 30s) so pricing and routing-group
 // owned_by resolution never perform redundant per-call HTTP round-trips.
 func (m *MagpieMonitor) FetchCatalog(ctx context.Context, baseURL, apiKey string, refresh bool) (map[string]MagpieModel, error) {
@@ -577,6 +624,9 @@ func (m *MagpieMonitor) FetchCatalog(ctx context.Context, baseURL, apiKey string
 	m.mu.Lock()
 	m.catalog[base] = cachedMagpieCatalog{models: byID, fetchedAt: time.Now()}
 	m.mu.Unlock()
+	sharedMagpieCatalogMu.Lock()
+	sharedMagpieCatalog[base] = cachedMagpieCatalog{models: byID, fetchedAt: time.Now()}
+	sharedMagpieCatalogMu.Unlock()
 	out := make(map[string]MagpieModel, len(byID))
 	for k, v := range byID {
 		out[k] = v
