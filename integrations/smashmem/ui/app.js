@@ -667,7 +667,7 @@ function renderActivity(forceParticles = false) {
       const baseText = t("onlinePill", { mem, th });
       pill.textContent = llmNote ? `${baseText} · ${llmNote}` : baseText;
     } else {
-      const baseText = t("onlineReadyPill", { ver: state.daemonVersion || "0.1.32" });
+      const baseText = t("onlineReadyPill", { ver: state.daemonVersion || "0.1.33" });
       pill.textContent = llmNote ? `${baseText} · ${llmNote}` : baseText;
     }
     banner.hidden = true;
