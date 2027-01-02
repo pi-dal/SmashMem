@@ -252,10 +252,14 @@ func (m Model) renderStatusStrip(W int, zones *[]hitZone) string {
 	}
 	llmSummary := ""
 	if m.status.LLM.Enabled && (m.status.LLM.TodayTokens > 0 || m.status.LLM.TodayCostUSD > 0) {
+		kvPart := ""
+		if m.status.LLM.TodayCacheHitPct >= 0.5 {
+			kvPart = fmt.Sprintf(" · %.0f%% KV", m.status.LLM.TodayCacheHitPct)
+		}
 		if m.status.LLM.TodayCostUSD > 0 {
-			llmSummary = fmt.Sprintf(" LLM %s tok · $%.2f ·", formatCompactTokensTUI(m.status.LLM.TodayTokens), m.status.LLM.TodayCostUSD)
+			llmSummary = fmt.Sprintf(" LLM %s tok%s · $%.2f ·", formatCompactTokensTUI(m.status.LLM.TodayTokens), kvPart, m.status.LLM.TodayCostUSD)
 		} else {
-			llmSummary = fmt.Sprintf(" LLM %s tok ·", formatCompactTokensTUI(m.status.LLM.TodayTokens))
+			llmSummary = fmt.Sprintf(" LLM %s tok%s ·", formatCompactTokensTUI(m.status.LLM.TodayTokens), kvPart)
 		}
 	}
 	rightHint := llmSummary + " " + m.apiURL + " "

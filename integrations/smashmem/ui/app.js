@@ -631,6 +631,7 @@ function formatDaemonLLMSummary(llm, lang = state.lang) {
   if (!llm || !llm.enabled) return "";
   const rawTok = Number(llm.today_tokens) || 0;
   const cost = Number(llm.today_cost_usd) || 0;
+  const kvPct = Number(llm.today_cache_hit_pct) || 0;
   const tripped = Boolean(llm.budget_tripped);
   if (!tripped && rawTok <= 0 && cost <= 0) return "";
   const tokStr =
@@ -642,10 +643,11 @@ function formatDaemonLLMSummary(llm, lang = state.lang) {
   if (tripped) {
     return lang === "zh" ? `LLM ${tokStr} · 额度已挂起` : `LLM ${tokStr} tok · Budget paused`;
   }
+  const kvPart = kvPct >= 0.5 ? ` · ${Math.round(kvPct)}% KV` : "";
   if (cost > 0) {
-    return lang === "zh" ? `LLM ${tokStr} · $${cost.toFixed(2)}` : `LLM ${tokStr} tok · $${cost.toFixed(2)}`;
+    return lang === "zh" ? `LLM ${tokStr}${kvPart} · $${cost.toFixed(2)}` : `LLM ${tokStr} tok${kvPart} · $${cost.toFixed(2)}`;
   }
-  return lang === "zh" ? `LLM ${tokStr}` : `LLM ${tokStr} tok`;
+  return lang === "zh" ? `LLM ${tokStr}${kvPart}` : `LLM ${tokStr} tok${kvPart}`;
 }
 
 function renderActivity(forceParticles = false) {

@@ -11,56 +11,96 @@ var CanonicalLLMTasks = []string{"distill", "links", "brief", "ask"}
 
 // LLMUsageEntry records one Hybrid LLM request or pre-flight budget block in sm_llm_usage.
 type LLMUsageEntry struct {
-	ID              int64     `json:"id,omitempty"`
-	TaskKind        string    `json:"task_kind"` // distill | links | brief | ask
-	Provider        string    `json:"provider,omitempty"`
-	Model           string    `json:"model,omitempty"`
-	RequestedModel  string    `json:"requested_model,omitempty"`
-	TargetID        string    `json:"target_id,omitempty"`
-	Status          string    `json:"status"` // ok | error | budget_blocked
-	HTTPStatus      int       `json:"http_status,omitempty"`
-	InputTokens     int64     `json:"input_tokens"`
-	OutputTokens    int64     `json:"output_tokens"`
-	CacheReadTokens int64     `json:"cache_read_tokens,omitempty"`
-	ReasoningTokens int64     `json:"reasoning_tokens,omitempty"`
-	CostUSD         float64   `json:"cost_usd,omitempty"`
-	Priced          bool      `json:"priced,omitempty"`
-	DurationMs      float64   `json:"duration_ms,omitempty"`
-	ErrorCode       string    `json:"error_code,omitempty"`
-	CreatedAt       time.Time `json:"created_at,omitempty"`
+	ID               int64     `json:"id,omitempty"`
+	TaskKind         string    `json:"task_kind"` // distill | links | brief | ask
+	Provider         string    `json:"provider,omitempty"`
+	Model            string    `json:"model,omitempty"`
+	RequestedModel   string    `json:"requested_model,omitempty"`
+	TargetID         string    `json:"target_id,omitempty"`
+	Status           string    `json:"status"` // ok | error | budget_blocked
+	HTTPStatus       int       `json:"http_status,omitempty"`
+	InputTokens      int64     `json:"input_tokens"`
+	OutputTokens     int64     `json:"output_tokens"`
+	CacheReadTokens  int64     `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64     `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  int64     `json:"reasoning_tokens,omitempty"`
+	CostUSD          float64   `json:"cost_usd,omitempty"`
+	Priced           bool      `json:"priced,omitempty"`
+	DurationMs       float64   `json:"duration_ms,omitempty"`
+	ErrorCode        string    `json:"error_code,omitempty"`
+	CreatedAt        time.Time `json:"created_at,omitempty"`
 }
 
-// LLMTaskUsage aggregates LLM calls, tokens, cost, and latency for one task category over a window.
+// LLMTaskUsage aggregates LLM calls, tokens, KV cache hits, cost, and latency for one task category over a window.
 type LLMTaskUsage struct {
-	Task            string  `json:"task"`
-	Calls           int64   `json:"calls"`
-	Errors          int64   `json:"errors"`
-	BudgetBlocked   int64   `json:"budget_blocked"`
-	InputTokens     int64   `json:"input_tokens"`
-	OutputTokens    int64   `json:"output_tokens"`
-	CacheReadTokens int64   `json:"cache_read_tokens"`
-	ReasoningTokens int64   `json:"reasoning_tokens"`
-	TotalTokens     int64   `json:"total_tokens"`
-	CostUSD         float64 `json:"cost_usd"`
-	Priced          bool    `json:"priced"`
-	AvgLatencyMs    float64 `json:"avg_latency_ms"`
+	Task             string  `json:"task"`
+	Calls            int64   `json:"calls"`
+	Errors           int64   `json:"errors"`
+	BudgetBlocked    int64   `json:"budget_blocked"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	CacheReadTokens  int64   `json:"cache_read_tokens"`
+	CacheWriteTokens int64   `json:"cache_write_tokens"`
+	CacheHitPct      float64 `json:"cache_hit_pct"`
+	ReasoningTokens  int64   `json:"reasoning_tokens"`
+	TotalTokens      int64   `json:"total_tokens"`
+	CostUSD          float64 `json:"cost_usd"`
+	Priced           bool    `json:"priced"`
+	AvgLatencyMs     float64 `json:"avg_latency_ms"`
 }
 
 // LLMUsageSummary aggregates local sm_llm_usage metrics since a cutoff timestamp.
 type LLMUsageSummary struct {
-	Since           time.Time      `json:"since"`
-	Calls           int64          `json:"calls"`
-	Errors          int64          `json:"errors"`
-	BudgetBlocked   int64          `json:"budget_blocked"`
-	InputTokens     int64          `json:"input_tokens"`
-	OutputTokens    int64          `json:"output_tokens"`
-	CacheReadTokens int64          `json:"cache_read_tokens"`
-	ReasoningTokens int64          `json:"reasoning_tokens"`
-	TotalTokens     int64          `json:"total_tokens"`
-	CostUSD         float64        `json:"cost_usd"`
-	Priced          bool           `json:"priced"`
-	LastCallAt      time.Time      `json:"last_call_at,omitempty"`
-	ByTask          []LLMTaskUsage `json:"by_task"`
+	Since            time.Time      `json:"since"`
+	Calls            int64          `json:"calls"`
+	Errors           int64          `json:"errors"`
+	BudgetBlocked    int64          `json:"budget_blocked"`
+	InputTokens      int64          `json:"input_tokens"`
+	OutputTokens     int64          `json:"output_tokens"`
+	CacheReadTokens  int64          `json:"cache_read_tokens"`
+	CacheWriteTokens int64          `json:"cache_write_tokens"`
+	CacheHitPct      float64        `json:"cache_hit_pct"`
+	ReasoningTokens  int64          `json:"reasoning_tokens"`
+	TotalTokens      int64          `json:"total_tokens"`
+	CostUSD          float64        `json:"cost_usd"`
+	Priced           bool           `json:"priced"`
+	LastCallAt       time.Time      `json:"last_call_at,omitempty"`
+	ByTask           []LLMTaskUsage `json:"by_task"`
+}
+
+// AgentCacheImpact summarizes how SmashMem's gateway/MCP hooks preserved external coding agents'
+// prompt KV cache prefixes over a window (0-byte passthroughs vs bounded sticky verified injections).
+type AgentCacheImpact struct {
+	TotalChecks          int64   `json:"total_checks"`
+	ZeroBytePassthroughs int64   `json:"zero_byte_passthroughs"`
+	StickyInjections     int64   `json:"sticky_injections"`
+	AvgInjectedBytes     int64   `json:"avg_injected_bytes"`
+	PassthroughPct       float64 `json:"passthrough_pct"`
+}
+
+// ComputePromptCacheHitPct returns the KV cache hit percentage (0..100) for prompt tokens.
+// When inputExcludesCache is true (Magpie /v1/magpie/usage accounting), total prompt context is
+// input + cacheRead + cacheWrite; when false (OpenAI /chat/completions where prompt_tokens already
+// includes cached_tokens), total prompt context is max(input, cacheRead + cacheWrite).
+func ComputePromptCacheHitPct(input, cacheRead, cacheWrite int64, inputExcludesCache bool) float64 {
+	in := max(int64(0), input)
+	cr := max(int64(0), cacheRead)
+	cw := max(int64(0), cacheWrite)
+	if cr == 0 {
+		return 0
+	}
+	denom := in
+	if inputExcludesCache || cr+cw > in {
+		denom = in + cr + cw
+	}
+	if denom <= 0 {
+		return 0
+	}
+	pct := 100.0 * float64(cr) / float64(denom)
+	if pct > 100 {
+		return 100
+	}
+	return pct
 }
 
 func normalizeLLMTaskKind(raw string) string {
@@ -104,9 +144,9 @@ func (s *Store) RecordLLMUsage(ctx context.Context, in LLMUsageEntry) error {
 	_, err := s.DB().Exec(ctx, `
 		INSERT INTO sm_llm_usage (
 			scope, task_kind, provider, model, requested_model, target_id,
-			status, http_status, input_tokens, output_tokens, cache_read_tokens,
+			status, http_status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
 			reasoning_tokens, cost_usd, priced, duration_ms, error_code, created_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
 		s.Scope(),
 		task,
 		strings.TrimSpace(in.Provider),
@@ -118,6 +158,7 @@ func (s *Store) RecordLLMUsage(ctx context.Context, in LLMUsageEntry) error {
 		max(int64(0), in.InputTokens),
 		max(int64(0), in.OutputTokens),
 		max(int64(0), in.CacheReadTokens),
+		max(int64(0), in.CacheWriteTokens),
 		max(int64(0), in.ReasoningTokens),
 		max(0.0, in.CostUSD),
 		in.Priced,
@@ -152,6 +193,7 @@ func (s *Store) QueryLLMUsage(ctx context.Context, since time.Time) (LLMUsageSum
 			COALESCE(SUM(input_tokens), 0) AS input_tokens,
 			COALESCE(SUM(output_tokens), 0) AS output_tokens,
 			COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+			COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
 			COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
 			COALESCE(SUM(cost_usd) FILTER (WHERE priced), 0) AS cost_usd,
 			BOOL_OR(priced) AS any_priced,
@@ -181,6 +223,7 @@ func (s *Store) QueryLLMUsage(ctx context.Context, since time.Time) (LLMUsageSum
 			&row.InputTokens,
 			&row.OutputTokens,
 			&row.CacheReadTokens,
+			&row.CacheWriteTokens,
 			&row.ReasoningTokens,
 			&row.CostUSD,
 			&anyPrice,
@@ -192,6 +235,7 @@ func (s *Store) QueryLLMUsage(ctx context.Context, since time.Time) (LLMUsageSum
 		tk = normalizeLLMTaskKind(tk)
 		row.Task = tk
 		row.TotalTokens = row.InputTokens + row.OutputTokens
+		row.CacheHitPct = ComputePromptCacheHitPct(row.InputTokens, row.CacheReadTokens, row.CacheWriteTokens, false)
 		if anyPrice != nil && *anyPrice {
 			row.Priced = true
 		}
@@ -207,10 +251,12 @@ func (s *Store) QueryLLMUsage(ctx context.Context, since time.Time) (LLMUsageSum
 			dst.InputTokens += row.InputTokens
 			dst.OutputTokens += row.OutputTokens
 			dst.CacheReadTokens += row.CacheReadTokens
+			dst.CacheWriteTokens += row.CacheWriteTokens
 			dst.ReasoningTokens += row.ReasoningTokens
 			dst.TotalTokens += row.TotalTokens
 			dst.CostUSD += row.CostUSD
 			dst.Priced = dst.Priced || row.Priced
+			dst.CacheHitPct = ComputePromptCacheHitPct(dst.InputTokens, dst.CacheReadTokens, dst.CacheWriteTokens, false)
 			if dst.AvgLatencyMs == 0 {
 				dst.AvgLatencyMs = row.AvgLatencyMs
 			}
@@ -222,6 +268,7 @@ func (s *Store) QueryLLMUsage(ctx context.Context, since time.Time) (LLMUsageSum
 		out.InputTokens += row.InputTokens
 		out.OutputTokens += row.OutputTokens
 		out.CacheReadTokens += row.CacheReadTokens
+		out.CacheWriteTokens += row.CacheWriteTokens
 		out.ReasoningTokens += row.ReasoningTokens
 		out.TotalTokens += row.TotalTokens
 		out.CostUSD += row.CostUSD
@@ -233,9 +280,39 @@ func (s *Store) QueryLLMUsage(ctx context.Context, since time.Time) (LLMUsageSum
 	if err := rows.Err(); err != nil {
 		return out, err
 	}
+	out.CacheHitPct = ComputePromptCacheHitPct(out.InputTokens, out.CacheReadTokens, out.CacheWriteTokens, false)
 
 	for _, tk := range order {
 		out.ByTask = append(out.ByTask, *byTask[tk])
+	}
+	return out, nil
+}
+
+// QueryAgentCacheImpact summarizes SmashMem's prompt-cache preservation across external coding agent
+// hooks/MCP checks since `since` (0-byte passthrough checks vs bounded sticky verified injections).
+func (s *Store) QueryAgentCacheImpact(ctx context.Context, since time.Time) (AgentCacheImpact, error) {
+	var out AgentCacheImpact
+	var avgBytes float64
+	err := s.DB().QueryRow(ctx, `
+		SELECT
+			COUNT(*) FILTER (WHERE lane IN ('verified', 'passthrough')) AS total_checks,
+			COUNT(*) FILTER (WHERE lane = 'passthrough' OR (lane = 'verified' AND payload_bytes = 0)) AS zero_byte_passthroughs,
+			COUNT(*) FILTER (WHERE lane = 'verified' AND payload_bytes > 0) AS sticky_injections,
+			COALESCE(AVG(payload_bytes) FILTER (WHERE lane = 'verified' AND payload_bytes > 0), 0) AS avg_injected_bytes
+		FROM sm_agent_hits
+		WHERE scope = $1 AND created_at >= $2`,
+		s.Scope(), since).Scan(
+		&out.TotalChecks,
+		&out.ZeroBytePassthroughs,
+		&out.StickyInjections,
+		&avgBytes,
+	)
+	if err != nil {
+		return out, err
+	}
+	out.AvgInjectedBytes = int64(avgBytes + 0.5)
+	if out.TotalChecks > 0 {
+		out.PassthroughPct = 100.0 * float64(out.ZeroBytePassthroughs) / float64(out.TotalChecks)
 	}
 	return out, nil
 }

@@ -20,21 +20,23 @@ import (
 // Service executes optional Hybrid LLM jobs (session distillation, Working Memory briefing,
 // and typed link proposals) while gracefully falling back to deterministic output when unconfigured.
 type Service struct {
-	store             *store.Store
-	mu                sync.RWMutex
-	cfg               config.LLMConfig
-	client            *http.Client
-	magpie            *MagpieMonitor
-	magpieLimitSynced bool
-	latchSetAt        time.Time
-	latchUntil        time.Time
-	latchMessage      string
-	quickDayKey       string
-	quickTodayTokens  int64
-	quickTodayCost    float64
-	quickTripped      bool
-	quickTripReason   string
-	quickUpdatedAt    time.Time
+	store                 *store.Store
+	mu                    sync.RWMutex
+	cfg                   config.LLMConfig
+	client                *http.Client
+	magpie                *MagpieMonitor
+	magpieLimitSynced     bool
+	latchSetAt            time.Time
+	latchUntil            time.Time
+	latchMessage          string
+	quickDayKey           string
+	quickTodayTokens      int64
+	quickTodayCost        float64
+	quickTodayCacheRead   int64
+	quickTodayCacheHitPct float64
+	quickTripped          bool
+	quickTripReason       string
+	quickUpdatedAt        time.Time
 }
 
 func New(s *store.Store, cfg config.LLMConfig) *Service {
@@ -93,6 +95,8 @@ func (svc *Service) Status() map[string]any {
 	svc.mu.RLock()
 	todayTokens := svc.quickTodayTokens
 	todayCost := svc.quickTodayCost
+	todayCacheRead := svc.quickTodayCacheRead
+	todayCacheHitPct := svc.quickTodayCacheHitPct
 	tripped := svc.quickTripped || latched
 	reason := svc.quickTripReason
 	if latched && reason == "" {
@@ -101,18 +105,20 @@ func (svc *Service) Status() map[string]any {
 	svc.mu.RUnlock()
 
 	return map[string]any{
-		"enabled":          cfg.Enabled,
-		"configured":       configured,
-		"provider":         provider,
-		"base_url":         cfg.BaseURL,
-		"model":            cfg.Model,
-		"mode":             modeLabel(configured),
-		"limits_enabled":   cfg.Limits.Active(),
-		"today_tokens":     todayTokens,
-		"today_cost_usd":   todayCost,
-		"budget_tripped":   tripped,
-		"budget_reason":    reason,
-		"magpie_key_bound": cfg.MagpieKeyID != "",
+		"enabled":                 cfg.Enabled,
+		"configured":              configured,
+		"provider":                provider,
+		"base_url":                cfg.BaseURL,
+		"model":                   cfg.Model,
+		"mode":                    modeLabel(configured),
+		"limits_enabled":          cfg.Limits.Active(),
+		"today_tokens":            todayTokens,
+		"today_cost_usd":          todayCost,
+		"today_cache_read_tokens": todayCacheRead,
+		"today_cache_hit_pct":     todayCacheHitPct,
+		"budget_tripped":          tripped,
+		"budget_reason":           reason,
+		"magpie_key_bound":        cfg.MagpieKeyID != "",
 	}
 }
 
@@ -455,7 +461,8 @@ func (svc *Service) chatForTask(ctx context.Context, cfg config.LLMConfig, taskK
 			CacheCreationInput  int64    `json:"cache_creation_input_tokens"`
 			Cost                *float64 `json:"cost"`
 			PromptTokensDetails struct {
-				CachedTokens int64 `json:"cached_tokens"`
+				CachedTokens     int64 `json:"cached_tokens"`
+				CacheWriteTokens int64 `json:"cache_write_tokens"`
 			} `json:"prompt_tokens_details"`
 			CompletionTokensDetails struct {
 				ReasoningTokens int64 `json:"reasoning_tokens"`
@@ -471,15 +478,28 @@ func (svc *Service) chatForTask(ctx context.Context, cfg config.LLMConfig, taskK
 		servedModel = reqModel
 	}
 	cacheRead := parsed.Usage.PromptTokensDetails.CachedTokens
-	if cacheRead == 0 {
+	anthropicExclusivePrompt := false
+	if cacheRead == 0 && parsed.Usage.CacheReadInput > 0 {
 		cacheRead = parsed.Usage.CacheReadInput
+		anthropicExclusivePrompt = true
+	}
+	cacheWrite := parsed.Usage.PromptTokensDetails.CacheWriteTokens
+	if cacheWrite == 0 && parsed.Usage.CacheCreationInput > 0 {
+		cacheWrite = parsed.Usage.CacheCreationInput
+		if parsed.Usage.PromptTokensDetails.CachedTokens == 0 {
+			anthropicExclusivePrompt = true
+		}
+	}
+	promptTokens := parsed.Usage.PromptTokens
+	if anthropicExclusivePrompt {
+		promptTokens = parsed.Usage.PromptTokens + cacheRead + cacheWrite
 	}
 	var costUSD float64
 	priced := false
 	if parsed.Usage.Cost != nil && *parsed.Usage.Cost >= 0 {
 		costUSD = *parsed.Usage.Cost
 		priced = true
-	} else if svc.magpie != nil && strings.TrimSpace(cfg.BaseURL) != "" && (parsed.Usage.PromptTokens > 0 || parsed.Usage.CompletionTokens > 0) {
+	} else if svc.magpie != nil && strings.TrimSpace(cfg.BaseURL) != "" && (promptTokens > 0 || parsed.Usage.CompletionTokens > 0) {
 		cat, ok := svc.magpie.CachedCatalog(cfg.BaseURL)
 		if !ok {
 			cat, _ = svc.magpie.FetchCatalog(ctx, cfg.BaseURL, effectiveAuthKey(cfg), isMagpieConfig(cfg), false)
@@ -487,29 +507,30 @@ func (svc *Service) chatForTask(ctx context.Context, cfg config.LLMConfig, taskK
 		}
 		if ok {
 			if mm, found := cat[servedModel]; found && mm.Pricing.HasPricing {
-				costUSD, priced = mm.Pricing.EstimateCost(parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, cacheRead, parsed.Usage.CacheCreationInput)
+				costUSD, priced = mm.Pricing.EstimateCost(promptTokens, parsed.Usage.CompletionTokens, cacheRead, cacheWrite)
 			} else if mm, found := cat[reqModel]; found && mm.Pricing.HasPricing {
-				costUSD, priced = mm.Pricing.EstimateCost(parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, cacheRead, parsed.Usage.CacheCreationInput)
+				costUSD, priced = mm.Pricing.EstimateCost(promptTokens, parsed.Usage.CompletionTokens, cacheRead, cacheWrite)
 			}
 		}
 	}
 
 	if svc.store != nil {
 		_ = svc.store.RecordLLMUsage(ctx, store.LLMUsageEntry{
-			TaskKind:        taskKind,
-			Provider:        provider,
-			Model:           servedModel,
-			RequestedModel:  reqModel,
-			TargetID:        targetID,
-			Status:          "ok",
-			HTTPStatus:      resp.StatusCode,
-			InputTokens:     parsed.Usage.PromptTokens,
-			OutputTokens:    parsed.Usage.CompletionTokens,
-			CacheReadTokens: cacheRead,
-			ReasoningTokens: parsed.Usage.CompletionTokensDetails.ReasoningTokens,
-			CostUSD:         costUSD,
-			Priced:          priced,
-			DurationMs:      dtMs,
+			TaskKind:         taskKind,
+			Provider:         provider,
+			Model:            servedModel,
+			RequestedModel:   reqModel,
+			TargetID:         targetID,
+			Status:           "ok",
+			HTTPStatus:       resp.StatusCode,
+			InputTokens:      promptTokens,
+			OutputTokens:     parsed.Usage.CompletionTokens,
+			CacheReadTokens:  cacheRead,
+			CacheWriteTokens: cacheWrite,
+			ReasoningTokens:  parsed.Usage.CompletionTokensDetails.ReasoningTokens,
+			CostUSD:          costUSD,
+			Priced:           priced,
+			DurationMs:       dtMs,
 		})
 		svc.refreshQuickFromLocal(ctx)
 	}

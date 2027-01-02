@@ -853,6 +853,10 @@ test("status summary renders LLM usage and budget paused state in Magpie plugin 
     "LLM 15.4k tok · $0.34",
   );
   assert.equal(
+    sandbox.formatDaemonLLMSummary({ enabled: true, configured: true, today_tokens: 15400, today_cache_hit_pct: 42.3, today_cost_usd: 0.34, budget_tripped: false }, "en"),
+    "LLM 15.4k tok · 42% KV · $0.34",
+  );
+  assert.equal(
     sandbox.formatDaemonLLMSummary({ enabled: true, configured: true, today_tokens: 500000, today_cost_usd: 1.2, budget_tripped: true }, "en"),
     "LLM 500.0k tok · Budget paused",
   );

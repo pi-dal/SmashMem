@@ -38,15 +38,25 @@ func TestCLILLMUsageAndLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = s.RecordLLMUsage(ctx, store.LLMUsageEntry{
-		TaskKind:     "distill",
-		Provider:     "magpie",
-		Model:        "auto/gpt-5.4-mini",
-		Status:       "ok",
-		InputTokens:  12000,
-		OutputTokens: 3000,
-		CostUSD:      0.025,
-		Priced:       true,
-		DurationMs:   420,
+		TaskKind:         "distill",
+		Provider:         "magpie",
+		Model:            "auto/gpt-5.4-mini",
+		Status:           "ok",
+		InputTokens:      12000,
+		OutputTokens:     3000,
+		CacheReadTokens:  4800,
+		CacheWriteTokens: 1200,
+		ReasoningTokens:  2400,
+		CostUSD:          0.025,
+		Priced:           true,
+		DurationMs:       420,
+	})
+	_, _ = s.RecordAgentHit(ctx, store.AgentHitInput{
+		Agent:        "claude",
+		Transport:    "gateway",
+		Action:       "smash_recall",
+		Outcome:      "empty",
+		PayloadBytes: 0,
 	})
 
 	cfg := config.Default()
@@ -103,7 +113,7 @@ func TestCLILLMUsageAndLimit(t *testing.T) {
 		t.Fatalf("execLLMUsage: %v", err)
 	}
 	text := buf.String()
-	for _, want := range []string{"distill", "links", "brief", "ask", "15,000"} {
+	for _, want := range []string{"distill", "links", "brief", "ask", "15,000", "KV Cache:", "40.0%", "1,200 write", "2,400", "0-byte passthrough"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("CLI usage output missing %q:\n%s", want, text)
 		}

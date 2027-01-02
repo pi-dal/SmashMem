@@ -38,19 +38,21 @@ func (e *BudgetExceededError) Is(target error) bool {
 	return target == ErrLLMBudgetExceeded
 }
 
-// UsageTotals summarizes aggregated call, token, and USD metrics for a requested time window.
+// UsageTotals summarizes aggregated call, token, KV cache, reasoning, and USD metrics for a requested time window.
 type UsageTotals struct {
-	Calls           int64     `json:"calls"`
-	Errors          int64     `json:"errors"`
-	BudgetBlocked   int64     `json:"budget_blocked"`
-	InputTokens     int64     `json:"input_tokens"`
-	OutputTokens    int64     `json:"output_tokens"`
-	CacheReadTokens int64     `json:"cache_read_tokens"`
-	ReasoningTokens int64     `json:"reasoning_tokens"`
-	TotalTokens     int64     `json:"total_tokens"`
-	CostUSD         float64   `json:"cost_usd"`
-	Priced          bool      `json:"priced"`
-	LastCallAt      time.Time `json:"last_call_at,omitempty"`
+	Calls            int64     `json:"calls"`
+	Errors           int64     `json:"errors"`
+	BudgetBlocked    int64     `json:"budget_blocked"`
+	InputTokens      int64     `json:"input_tokens"`
+	OutputTokens     int64     `json:"output_tokens"`
+	CacheReadTokens  int64     `json:"cache_read_tokens"`
+	CacheWriteTokens int64     `json:"cache_write_tokens"`
+	CacheHitPct      float64   `json:"cache_hit_pct"`
+	ReasoningTokens  int64     `json:"reasoning_tokens"`
+	TotalTokens      int64     `json:"total_tokens"`
+	CostUSD          float64   `json:"cost_usd"`
+	Priced           bool      `json:"priced"`
+	LastCallAt       time.Time `json:"last_call_at,omitempty"`
 }
 
 // BudgetStatus reports the live evaluation of SmashMem's configured LLM guardrails and upstream 429 latch.
@@ -76,15 +78,18 @@ type BudgetStatus struct {
 
 // UsageSnapshot is the unified response payload for GET /api/v1/llm/usage, CLI, and Desktop Settings › AI Models.
 type UsageSnapshot struct {
-	Period   string               `json:"period"` // 5h | today | 7d | 30d
-	Since    time.Time            `json:"since"`
-	Provider string               `json:"provider"`
-	Model    string               `json:"model"`
-	Source   string               `json:"source"` // magpie+local | local
-	Totals   UsageTotals          `json:"totals"`
-	ByTask   []store.LLMTaskUsage `json:"by_task"`
-	Quotas   []MagpieQuotaCard    `json:"quotas,omitempty"`
-	Budget   BudgetStatus         `json:"budget"`
+	Period       string                  `json:"period"` // 5h | today | 7d | 30d
+	Since        time.Time               `json:"since"`
+	Provider     string                  `json:"provider"`
+	Model        string                  `json:"model"`
+	Source       string                  `json:"source"` // magpie+local | local
+	Totals       UsageTotals             `json:"totals"`
+	ByTask       []store.LLMTaskUsage    `json:"by_task"`
+	GatewayCache *MagpieCacheSummary     `json:"gateway_cache,omitempty"`
+	PeerAgents   []MagpiePeerCache       `json:"peer_agents,omitempty"`
+	AgentImpact  *store.AgentCacheImpact `json:"agent_impact,omitempty"`
+	Quotas       []MagpieQuotaCard       `json:"quotas,omitempty"`
+	Budget       BudgetStatus            `json:"budget"`
 }
 
 func isMagpieConfig(cfg config.LLMConfig) bool {
@@ -567,29 +572,42 @@ func (svc *Service) Usage(ctx context.Context, period string, refresh bool) (Usa
 		}
 		snap.ByTask = local.ByTask
 		snap.Totals = UsageTotals{
-			Calls:           local.Calls,
-			Errors:          local.Errors,
-			BudgetBlocked:   local.BudgetBlocked,
-			InputTokens:     local.InputTokens,
-			OutputTokens:    local.OutputTokens,
-			CacheReadTokens: local.CacheReadTokens,
-			ReasoningTokens: local.ReasoningTokens,
-			TotalTokens:     local.TotalTokens,
-			CostUSD:         local.CostUSD,
-			Priced:          local.Priced,
-			LastCallAt:      local.LastCallAt,
+			Calls:            local.Calls,
+			Errors:           local.Errors,
+			BudgetBlocked:    local.BudgetBlocked,
+			InputTokens:      local.InputTokens,
+			OutputTokens:     local.OutputTokens,
+			CacheReadTokens:  local.CacheReadTokens,
+			CacheWriteTokens: local.CacheWriteTokens,
+			CacheHitPct:      local.CacheHitPct,
+			ReasoningTokens:  local.ReasoningTokens,
+			TotalTokens:      local.TotalTokens,
+			CostUSD:          local.CostUSD,
+			Priced:           local.Priced,
+			LastCallAt:       local.LastCallAt,
+		}
+		if impact, ierr := svc.store.QueryAgentCacheImpact(ctx, since); ierr == nil && impact.TotalChecks > 0 {
+			snap.AgentImpact = &impact
 		}
 	}
 
 	if mpFound {
 		snap.Source = "magpie+local"
+		usedMagpiePrompt := mpUsage.InputTokens >= snap.Totals.InputTokens && mpUsage.CacheReadTokens >= snap.Totals.CacheReadTokens
 		snap.Totals.Calls = max(snap.Totals.Calls, mpUsage.Calls)
 		snap.Totals.Errors = max(snap.Totals.Errors, mpUsage.Errors)
 		snap.Totals.InputTokens = max(snap.Totals.InputTokens, mpUsage.InputTokens)
 		snap.Totals.OutputTokens = max(snap.Totals.OutputTokens, mpUsage.OutputTokens)
 		snap.Totals.CacheReadTokens = max(snap.Totals.CacheReadTokens, mpUsage.CacheReadTokens)
+		snap.Totals.CacheWriteTokens = max(snap.Totals.CacheWriteTokens, mpUsage.CacheWrite)
 		snap.Totals.ReasoningTokens = max(snap.Totals.ReasoningTokens, mpUsage.ReasoningTokens)
 		snap.Totals.TotalTokens = snap.Totals.InputTokens + snap.Totals.OutputTokens
+		snap.Totals.CacheHitPct = store.ComputePromptCacheHitPct(
+			snap.Totals.InputTokens,
+			snap.Totals.CacheReadTokens,
+			snap.Totals.CacheWriteTokens,
+			usedMagpiePrompt,
+		)
 		if mpUsage.CostUSD > snap.Totals.CostUSD {
 			snap.Totals.CostUSD = mpUsage.CostUSD
 		}
@@ -602,6 +620,17 @@ func (svc *Service) Usage(ctx context.Context, period string, refresh bool) (Usa
 	}
 
 	if isMP && strings.TrimSpace(cfg.BaseURL) != "" {
+		if normPeriod != "5h" {
+			if gw, peers, hasOverview, oerr := svc.magpie.FetchUsageOverview(ctx, cfg.BaseURL, authKey, normPeriod, false); oerr == nil && hasOverview {
+				if gw.Calls > 0 || gw.InputTokens+gw.CacheReadTokens+gw.CacheWriteTokens > 0 {
+					gwCopy := gw
+					snap.GatewayCache = &gwCopy
+				}
+				if len(peers) > 0 {
+					snap.PeerAgents = peers
+				}
+			}
+		}
 		if cards, err := svc.magpie.FetchQuotas(ctx, cfg.BaseURL, authKey, refresh); err == nil {
 			for _, c := range cards {
 				if len(c.Windows) > 0 {
@@ -615,18 +644,20 @@ func (svc *Service) Usage(ctx context.Context, period string, refresh bool) (Usa
 	snap.Budget = budget
 
 	if normPeriod == "today" {
-		svc.updateQuickSummary(now, snap.Totals.TotalTokens, snap.Totals.CostUSD, budget.Tripped, budget.TripReason)
+		svc.updateQuickSummary(now, snap.Totals.TotalTokens, snap.Totals.CostUSD, snap.Totals.CacheReadTokens, snap.Totals.CacheHitPct, budget.Tripped, budget.TripReason)
 	}
 	return snap, nil
 }
 
-func (svc *Service) updateQuickSummary(now time.Time, todayTokens int64, todayCost float64, tripped bool, reason string) {
+func (svc *Service) updateQuickSummary(now time.Time, todayTokens int64, todayCost float64, cacheRead int64, cacheHitPct float64, tripped bool, reason string) {
 	dayKey := startOfLocalDay(now).Format("2006-01-02")
 	svc.mu.Lock()
 	defer svc.mu.Unlock()
 	svc.quickDayKey = dayKey
 	svc.quickTodayTokens = todayTokens
 	svc.quickTodayCost = math.Max(0, todayCost)
+	svc.quickTodayCacheRead = max(int64(0), cacheRead)
+	svc.quickTodayCacheHitPct = math.Max(0, cacheHitPct)
 	svc.quickTripped = tripped
 	svc.quickTripReason = reason
 	svc.quickUpdatedAt = now
@@ -642,10 +673,14 @@ func (svc *Service) refreshQuickFromLocal(ctx context.Context) {
 
 	var todayTok int64
 	var todayCost float64
+	var todayCacheRead int64
+	var todayCacheHitPct float64
 	if svc.store != nil {
 		if localToday, err := svc.store.QueryLLMUsage(ctx, todayStart); err == nil {
 			todayTok = localToday.TotalTokens
 			todayCost = localToday.CostUSD
+			todayCacheRead = localToday.CacheReadTokens
+			todayCacheHitPct = localToday.CacheHitPct
 		}
 	}
 	if isMP && svc.magpie != nil {
@@ -655,6 +690,10 @@ func (svc *Service) refreshQuickFromLocal(ctx context.Context) {
 			}
 			if mpToday.CostUSD > todayCost {
 				todayCost = mpToday.CostUSD
+			}
+			if mpToday.CacheReadTokens >= todayCacheRead {
+				todayCacheRead = mpToday.CacheReadTokens
+				todayCacheHitPct = store.ComputePromptCacheHitPct(mpToday.InputTokens, mpToday.CacheReadTokens, mpToday.CacheWrite, true)
 			}
 		}
 	}
@@ -715,14 +754,11 @@ func (svc *Service) refreshQuickFromLocal(ctx context.Context) {
 	}
 
 	svc.mu.Lock()
-	if svc.quickDayKey != dayKey {
-		svc.quickDayKey = dayKey
-		svc.quickTodayTokens = todayTok
-		svc.quickTodayCost = todayCost
-	} else {
-		svc.quickTodayTokens = todayTok
-		svc.quickTodayCost = todayCost
-	}
+	svc.quickDayKey = dayKey
+	svc.quickTodayTokens = todayTok
+	svc.quickTodayCost = todayCost
+	svc.quickTodayCacheRead = todayCacheRead
+	svc.quickTodayCacheHitPct = todayCacheHitPct
 	svc.quickTripped = tripped
 	svc.quickTripReason = reason
 	svc.quickUpdatedAt = now

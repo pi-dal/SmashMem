@@ -168,3 +168,92 @@ func TestStoreLLMUsageRecordAndWindowBreakdown(t *testing.T) {
 		t.Fatalf("ask row = %+v", a)
 	}
 }
+
+func TestStoreLLMUsageCacheWriteHitPctAndAgentCacheImpact(t *testing.T) {
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "kv-cache-test")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	// OpenAI-inclusive prompt_tokens=2000 with 1200 cache_read and 300 cache_write -> 1200/2000 = 60.0% cache hit.
+	if err := s.RecordLLMUsage(ctx, store.LLMUsageEntry{
+		TaskKind:         "distill",
+		Provider:         "magpie",
+		Model:            "auto/claude-sonnet-5-5",
+		Status:           "ok",
+		HTTPStatus:       200,
+		InputTokens:      2000,
+		OutputTokens:     500,
+		CacheReadTokens:  1200,
+		CacheWriteTokens: 300,
+		ReasoningTokens:  400,
+		CostUSD:          0.008,
+		Priced:           true,
+		CreatedAt:        now.Add(-20 * time.Minute),
+	}); err != nil {
+		t.Fatalf("RecordLLMUsage: %v", err)
+	}
+
+	got, err := s.QueryLLMUsage(ctx, now.Add(-1*time.Hour))
+	if err != nil {
+		t.Fatalf("QueryLLMUsage: %v", err)
+	}
+	if got.CacheReadTokens != 1200 || got.CacheWriteTokens != 300 || got.ReasoningTokens != 400 {
+		t.Fatalf("got cache/reasoning = read:%d write:%d reasoning:%d, want 1200/300/400",
+			got.CacheReadTokens, got.CacheWriteTokens, got.ReasoningTokens)
+	}
+	if math.Abs(got.CacheHitPct-60.0) > 0.05 {
+		t.Fatalf("got.CacheHitPct = %.2f, want 60.0", got.CacheHitPct)
+	}
+	if math.Abs(got.ByTask[0].CacheHitPct-60.0) > 0.05 || got.ByTask[0].CacheWriteTokens != 300 {
+		t.Fatalf("distill task cache stats = %+v, want write=300 hitPct=60.0", got.ByTask[0])
+	}
+
+	// Record external agent context checks: 3 zero-byte passthroughs + 1 sticky verified brief (480 B) -> 75.0% zero-byte passthrough.
+	for i := 0; i < 3; i++ {
+		if _, err := s.RecordAgentHit(ctx, store.AgentHitInput{
+			Agent:        "claude",
+			Transport:    "gateway",
+			Action:       "smash_recall",
+			Outcome:      "empty",
+			PayloadBytes: 0,
+		}); err != nil {
+			t.Fatalf("RecordAgentHit passthrough: %v", err)
+		}
+	}
+	if _, err := s.RecordAgentHit(ctx, store.AgentHitInput{
+		Agent:        "codex",
+		Transport:    "gateway",
+		Action:       "smash_recall",
+		Outcome:      "hit",
+		MatchedDocs:  []string{"mem-1"},
+		PayloadBytes: 480,
+	}); err != nil {
+		t.Fatalf("RecordAgentHit sticky: %v", err)
+	}
+
+	impact, err := s.QueryAgentCacheImpact(ctx, now.Add(-1*time.Hour))
+	if err != nil {
+		t.Fatalf("QueryAgentCacheImpact: %v", err)
+	}
+	if impact.TotalChecks != 4 || impact.ZeroBytePassthroughs != 3 || impact.StickyInjections != 1 || impact.AvgInjectedBytes != 480 {
+		t.Fatalf("unexpected AgentCacheImpact: %+v", impact)
+	}
+	if math.Abs(impact.PassthroughPct-75.0) > 0.05 {
+		t.Fatalf("impact.PassthroughPct = %.2f, want 75.0", impact.PassthroughPct)
+	}
+}

@@ -2111,16 +2111,42 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 			})
 		case "/v1/magpie/usage":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"period": r.URL.Query().Get("period"),
-				"since":  "2027-01-01T00:00:00-08:00",
+				"period":      r.URL.Query().Get("period"),
+				"since":       "2027-01-01T00:00:00-08:00",
+				"calls":       392,
+				"input":       320000,
+				"output":      125000,
+				"cache_read":  1680000,
+				"cache_write": 15000,
+				"reasoning":   32000,
 				"agents": []map[string]any{
 					{
-						"id":     "SmashMem",
-						"name":   "SmashMem",
-						"calls":  42,
-						"input":  120000,
-						"output": 45000,
-						"cost":   0.30,
+						"id":         "pi",
+						"name":       "Pi",
+						"calls":      210,
+						"input":      100000,
+						"output":     50000,
+						"cache_read": 1500000,
+						"cost":       3.10,
+					},
+					{
+						"id":         "OpenAI",
+						"name":       "Codex",
+						"calls":      140,
+						"input":      100000,
+						"output":     30000,
+						"cache_read": 150000,
+						"cost":       1.20,
+					},
+					{
+						"id":         "SmashMem",
+						"name":       "SmashMem",
+						"calls":      42,
+						"input":      120000,
+						"output":     45000,
+						"cache_read": 30000,
+						"reasoning":  32000,
+						"cost":       0.30,
 					},
 				},
 			})
@@ -2170,24 +2196,50 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = s.RecordLLMUsage(ctx, store.LLMUsageEntry{
-		TaskKind:     "distill",
-		Provider:     "magpie",
-		Model:        "auto/gpt-5.4-mini",
-		Status:       "ok",
-		InputTokens:  90000,
-		OutputTokens: 30000,
-		CostUSD:      0.21,
-		Priced:       true,
+		TaskKind:        "distill",
+		Provider:        "magpie",
+		Model:           "auto/gpt-5.4-mini",
+		Status:          "ok",
+		InputTokens:     90000,
+		OutputTokens:    30000,
+		CacheReadTokens: 27000,
+		ReasoningTokens: 22000,
+		CostUSD:         0.21,
+		Priced:          true,
 	})
 	_ = s.RecordLLMUsage(ctx, store.LLMUsageEntry{
-		TaskKind:     "links",
-		Provider:     "magpie",
-		Model:        "auto/gpt-5.4-mini",
-		Status:       "ok",
-		InputTokens:  30000,
-		OutputTokens: 15000,
-		CostUSD:      0.09,
-		Priced:       true,
+		TaskKind:        "links",
+		Provider:        "magpie",
+		Model:           "auto/gpt-5.4-mini",
+		Status:          "ok",
+		InputTokens:     30000,
+		OutputTokens:    15000,
+		CacheReadTokens: 3000,
+		ReasoningTokens: 10000,
+		CostUSD:         0.09,
+		Priced:          true,
+	})
+	_, _ = s.RecordAgentHit(ctx, store.AgentHitInput{
+		Agent:        "pi",
+		Transport:    "gateway",
+		Action:       "smash_recall",
+		Outcome:      "empty",
+		PayloadBytes: 0,
+	})
+	_, _ = s.RecordAgentHit(ctx, store.AgentHitInput{
+		Agent:        "claude",
+		Transport:    "gateway",
+		Action:       "smash_recall",
+		Outcome:      "empty",
+		PayloadBytes: 0,
+	})
+	_, _ = s.RecordAgentHit(ctx, store.AgentHitInput{
+		Agent:        "codex",
+		Transport:    "gateway",
+		Action:       "smash_recall",
+		Outcome:      "hit",
+		MatchedDocs:  []string{"mem-1"},
+		PayloadBytes: 420,
 	})
 
 	cfg := config.Default()
@@ -2215,7 +2267,13 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 	a.settingsTab = settingsAIModels
 	a.selectPage(pageSettings)
 	waitCondition(t, tt, func() bool {
-		return tt.HasText("Usage & Limits") && tt.HasText("Distill") && tt.HasText("ChatGPT")
+		return tt.HasText("Usage & Limits") &&
+			tt.HasText("KV Cache") &&
+			tt.HasText("20.0%") &&
+			tt.HasText("Agent KV") &&
+			tt.HasText("Pi") &&
+			tt.HasText("Distill") &&
+			tt.HasText("ChatGPT")
 	})
 
 	// Check both light & dark themes at standard 1280x800 and minimum 1040x680 viewports.
@@ -2247,6 +2305,8 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 	waitCondition(t, tt, func() bool { return a.llmUsagePeriod == "today" && a.llmUsage.Period == "today" })
 
 	// Configure a daily 100k token limit (below current 165k today usage) + 80% subscription stop-loss and save.
+	tt.Scroll(600, 400, 0, 240)
+	tt.Frame()
 	if err := tt.Click("Daily"); err != nil {
 		t.Fatalf("Click Daily: %v", err)
 	}
@@ -2263,10 +2323,9 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 	if a.cfgView.LLM.Limits.MaxTokens != 100_000 || a.cfgView.LLM.Limits.StopAtWindowPct != 80 {
 		t.Fatalf("saved limits mismatch: %+v", a.cfgView.LLM.Limits)
 	}
-	tt.Scroll(600, 400, 0, 220)
 	tt.Frame()
 	savePNG(t, captureDir, "ai-models-magpie-paused-compact-light.png", tt)
-	tt.Scroll(600, 400, 0, -220)
+	tt.Scroll(600, 400, 0, -240)
 	tt.Frame()
 
 	// Switch to OpenAI-Compatible with an unpriced endpoint and verify USD limit guidance is shown.

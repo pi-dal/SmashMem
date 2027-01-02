@@ -816,12 +816,16 @@ func renderCLILLMUsage(w io.Writer, snap llm.UsageSnapshot) {
 		costLabel = fmt.Sprintf("$%.4f", snap.Totals.CostUSD)
 	}
 	fmt.Fprintf(w, "LLM Usage (%s · %s · model=%s · source=%s)\n", snap.Period, snap.Provider, snap.Model, snap.Source)
-	fmt.Fprintf(w, "  Tokens: %s total (%s input, %s output, %s cache read)\n",
+	fmt.Fprintf(w, "  Tokens:   %s total (%s input, %s output, %s reasoning)\n",
 		formatIntCommasCLI(snap.Totals.TotalTokens),
 		formatIntCommasCLI(snap.Totals.InputTokens),
 		formatIntCommasCLI(snap.Totals.OutputTokens),
-		formatIntCommasCLI(snap.Totals.CacheReadTokens))
-	fmt.Fprintf(w, "  Calls:  %s (%s errors, %s budget-blocked) · Cost: %s\n",
+		formatIntCommasCLI(snap.Totals.ReasoningTokens))
+	fmt.Fprintf(w, "  KV Cache: %.1f%% hit (%s read, %s write)\n",
+		snap.Totals.CacheHitPct,
+		formatIntCommasCLI(snap.Totals.CacheReadTokens),
+		formatIntCommasCLI(snap.Totals.CacheWriteTokens))
+	fmt.Fprintf(w, "  Calls:    %s (%s errors, %s budget-blocked) · Cost: %s\n",
 		formatIntCommasCLI(snap.Totals.Calls),
 		formatIntCommasCLI(snap.Totals.Errors),
 		formatIntCommasCLI(snap.Totals.BudgetBlocked),
@@ -833,8 +837,41 @@ func renderCLILLMUsage(w io.Writer, snap llm.UsageSnapshot) {
 		if row.Priced {
 			rowCost = fmt.Sprintf("$%.4f", row.CostUSD)
 		}
-		fmt.Fprintf(w, "    %-8s  calls=%-5d blocked=%-4d tokens=%-10s cost=%-9s avg=%.0fms\n",
-			row.Task, row.Calls, row.BudgetBlocked, formatIntCommasCLI(row.TotalTokens), rowCost, row.AvgLatencyMs)
+		kvStr := "—"
+		if row.CacheReadTokens > 0 {
+			kvStr = fmt.Sprintf("%.0f%%", row.CacheHitPct)
+		}
+		fmt.Fprintf(w, "    %-8s  calls=%-5d blocked=%-4d tokens=%-10s kv=%-4s cost=%-9s avg=%.0fms\n",
+			row.Task, row.Calls, row.BudgetBlocked, formatIntCommasCLI(row.TotalTokens), kvStr, rowCost, row.AvgLatencyMs)
+	}
+
+	if snap.GatewayCache != nil || len(snap.PeerAgents) > 0 || (snap.AgentImpact != nil && snap.AgentImpact.TotalChecks > 0) {
+		if snap.GatewayCache != nil {
+			gw := snap.GatewayCache
+			fmt.Fprintf(w, "\n  External Agent KV Cache (Magpie Gateway · %.1f%% hit · %s read, %s write):\n",
+				gw.CacheHitPct,
+				formatIntCommasCLI(gw.CacheReadTokens),
+				formatIntCommasCLI(gw.CacheWriteTokens))
+		} else {
+			fmt.Fprintln(w, "\n  External Agent KV Cache:")
+		}
+		for _, peer := range snap.PeerAgents {
+			fmt.Fprintf(w, "    %-14s %5.1f%% hit (%s read, %s uncached, %s calls)\n",
+				peer.Name,
+				peer.CacheHitPct,
+				formatIntCommasCLI(peer.CacheReadTokens),
+				formatIntCommasCLI(peer.InputTokens),
+				formatIntCommasCLI(peer.Calls))
+		}
+		if snap.AgentImpact != nil && snap.AgentImpact.TotalChecks > 0 {
+			imp := snap.AgentImpact
+			fmt.Fprintf(w, "    Prefix Guard   %5.1f%% 0-byte passthrough (%d/%d checks; %d sticky briefs, avg %d B)\n",
+				imp.PassthroughPct,
+				imp.ZeroBytePassthroughs,
+				imp.TotalChecks,
+				imp.StickyInjections,
+				imp.AvgInjectedBytes)
+		}
 	}
 
 	if len(snap.Quotas) > 0 {

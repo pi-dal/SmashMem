@@ -59,9 +59,14 @@ func TestMagpiePricingGatewayKeyAndUsageQuotaClient(t *testing.T) {
 			usageHits.Add(1)
 			usageAuth.Store(r.Header.Get("Authorization"))
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"period": r.URL.Query().Get("period"),
-				"since":  "2027-01-01T00:00:00-08:00",
-				"calls":  441,
+				"period":      r.URL.Query().Get("period"),
+				"since":       "2027-01-01T00:00:00-08:00",
+				"calls":       441,
+				"input":       889619,
+				"output":      563271,
+				"cache_read":  1210560,
+				"cache_write": 20000,
+				"reasoning":   398383,
 				"agents": []map[string]any{
 					{
 						"id":         "pi",
@@ -256,6 +261,26 @@ exit 1
 	_, _ = mon.FetchQuotas(ctx, st.BaseURL, apiKey, false)
 	if quotaHits.Load() != 1 {
 		t.Fatalf("quotaHits = %d, want 1 (cached)", quotaHits.Load())
+	}
+
+	// Gateway-wide & peer external coding agents KV cache stats come from the same cached /v1/magpie/usage call (0 extra HTTP hits).
+	gw, peers, foundOverview, err := mon.FetchUsageOverview(ctx, st.BaseURL, apiKey, "today", false)
+	if err != nil || !foundOverview {
+		t.Fatalf("FetchUsageOverview: found=%v err=%v", foundOverview, err)
+	}
+	if usageHits.Load() != 2 {
+		t.Fatalf("FetchUsageOverview must reuse cached /v1/magpie/usage snapshot, got hits=%d want 2", usageHits.Load())
+	}
+	if len(peers) == 0 || peers[0].ID != "pi" || peers[0].CacheReadTokens != 1200000 {
+		t.Fatalf("expected peer coding agent 'pi' KV cache stats, got gw=%+v peers=%+v", gw, peers)
+	}
+	// Pi in mock fixture: input=500000 (uncached), cache_read=1200000 -> 1200000 / 1700000 = 70.59% KV cache hit!
+	if math.Abs(peers[0].CacheHitPct-70.59) > 0.05 {
+		t.Fatalf("pi CacheHitPct = %.2f, want ~70.59", peers[0].CacheHitPct)
+	}
+	// Gateway top-level: 1210560 / (889619 + 1210560 + 20000) = 1210560 / 2120179 = 57.10%
+	if gw.CacheWriteTokens != 20000 || math.Abs(gw.CacheHitPct-57.10) > 0.05 {
+		t.Fatalf("gateway cache = %+v, want write=20000 hitPct~57.10", gw)
 	}
 }
 

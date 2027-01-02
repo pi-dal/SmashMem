@@ -11,12 +11,14 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/pi-dal/smashmem/internal/config"
+	"github.com/pi-dal/smashmem/internal/store"
 )
 
 const (
@@ -244,9 +246,36 @@ func SyncMagpieGatewayKeyLimit(ctx context.Context, baseURL, keyID string, limit
 	return true, nil
 }
 
+// MagpieCacheSummary aggregates overall gateway-wide KV cache and reasoning telemetry from /v1/magpie/usage.
+type MagpieCacheSummary struct {
+	Calls            int64   `json:"calls"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	CacheReadTokens  int64   `json:"cache_read_tokens"`
+	CacheWriteTokens int64   `json:"cache_write_tokens"`
+	CacheHitPct      float64 `json:"cache_hit_pct"`
+	ReasoningTokens  int64   `json:"reasoning_tokens"`
+}
+
+// MagpiePeerCache reports KV cache hit rate and token volume for an external coding agent sharing Magpie.
+type MagpiePeerCache struct {
+	ID               string  `json:"id"`
+	Name             string  `json:"name"`
+	Calls            int64   `json:"calls"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	CacheReadTokens  int64   `json:"cache_read_tokens"`
+	CacheWriteTokens int64   `json:"cache_write_tokens"`
+	CacheHitPct      float64 `json:"cache_hit_pct"`
+	ReasoningTokens  int64   `json:"reasoning_tokens"`
+}
+
 type cachedMagpieUsage struct {
 	data      MagpieAgentUsage
 	found     bool
+	gateway   MagpieCacheSummary
+	hasGW     bool
+	peers     []MagpiePeerCache
 	fetchedAt time.Time
 }
 
@@ -397,9 +426,15 @@ func (m *MagpieMonitor) FetchUsage(ctx context.Context, baseURL, apiKey, period 
 	}
 
 	var payload struct {
-		Period string `json:"period"`
-		Since  string `json:"since"`
-		Agents []struct {
+		Period     string `json:"period"`
+		Since      string `json:"since"`
+		Calls      int64  `json:"calls"`
+		Input      int64  `json:"input"`
+		Output     int64  `json:"output"`
+		CacheRead  int64  `json:"cache_read"`
+		CacheWrite int64  `json:"cache_write"`
+		Reasoning  int64  `json:"reasoning"`
+		Agents     []struct {
 			ID         string  `json:"id"`
 			Name       string  `json:"name"`
 			Last       string  `json:"last"`
@@ -420,13 +455,19 @@ func (m *MagpieMonitor) FetchUsage(ctx context.Context, baseURL, apiKey, period 
 		return MagpieAgentUsage{}, false, err
 	}
 
+	sinceTime := parseOptionalTime(payload.Since)
+	staleToday := mpPeriod == "today" && !sinceTime.IsZero() && sinceTime.In(time.Local).Before(startOfLocalDay(now))
+
 	out := MagpieAgentUsage{
 		Period: mpPeriod,
-		Since:  parseOptionalTime(payload.Since),
+		Since:  sinceTime,
 	}
 	found := false
+	var peers []MagpiePeerCache
 	for _, a := range payload.Agents {
-		if strings.EqualFold(strings.TrimSpace(a.ID), "smashmem") || strings.EqualFold(strings.TrimSpace(a.Name), "smashmem") {
+		id := strings.TrimSpace(a.ID)
+		name := strings.TrimSpace(a.Name)
+		if strings.EqualFold(id, "smashmem") || strings.EqualFold(name, "smashmem") {
 			found = true
 			out.Calls += a.Calls
 			out.Errors += a.Errors
@@ -442,18 +483,104 @@ func (m *MagpieMonitor) FetchUsage(ctx context.Context, baseURL, apiKey, period 
 			if last := parseOptionalTime(a.Last); last.After(out.LastCallAt) {
 				out.LastCallAt = last
 			}
+			continue
+		}
+		if a.Input+a.CacheRead+a.CacheWrite <= 0 {
+			continue
+		}
+		disp := name
+		if disp == "" {
+			disp = id
+		}
+		peers = append(peers, MagpiePeerCache{
+			ID:               id,
+			Name:             disp,
+			Calls:            a.Calls,
+			InputTokens:      a.Input,
+			OutputTokens:     a.Output,
+			CacheReadTokens:  a.CacheRead,
+			CacheWriteTokens: a.CacheWrite,
+			CacheHitPct:      store.ComputePromptCacheHitPct(a.Input, a.CacheRead, a.CacheWrite, true),
+			ReasoningTokens:  a.Reasoning,
+		})
+	}
+	sort.Slice(peers, func(i, j int) bool {
+		pi := peers[i].InputTokens + peers[i].CacheReadTokens + peers[i].CacheWriteTokens
+		pj := peers[j].InputTokens + peers[j].CacheReadTokens + peers[j].CacheWriteTokens
+		if pi != pj {
+			return pi > pj
+		}
+		return peers[i].Calls > peers[j].Calls
+	})
+	if len(peers) > 6 {
+		peers = peers[:6]
+	}
+
+	var gw MagpieCacheSummary
+	hasGW := false
+	if payload.Calls > 0 || payload.Input+payload.CacheRead+payload.CacheWrite > 0 {
+		hasGW = true
+		gw = MagpieCacheSummary{
+			Calls:            payload.Calls,
+			InputTokens:      payload.Input,
+			OutputTokens:     payload.Output,
+			CacheReadTokens:  payload.CacheRead,
+			CacheWriteTokens: payload.CacheWrite,
+			CacheHitPct:      store.ComputePromptCacheHitPct(payload.Input, payload.CacheRead, payload.CacheWrite, true),
+			ReasoningTokens:  payload.Reasoning,
 		}
 	}
+
 	out.TotalTokens = out.InputTokens + out.OutputTokens
-	if mpPeriod == "today" && !out.Since.IsZero() && out.Since.In(time.Local).Before(startOfLocalDay(now)) {
+	if staleToday {
 		out = MagpieAgentUsage{Period: mpPeriod}
 		found = false
+		gw = MagpieCacheSummary{}
+		hasGW = false
+		peers = nil
 	}
 
 	m.mu.Lock()
-	m.usage[cacheKey] = cachedMagpieUsage{data: out, found: found, fetchedAt: now}
+	m.usage[cacheKey] = cachedMagpieUsage{
+		data:      out,
+		found:     found,
+		gateway:   gw,
+		hasGW:     hasGW,
+		peers:     peers,
+		fetchedAt: now,
+	}
 	m.mu.Unlock()
 	return out, found, nil
+}
+
+// FetchUsageOverview returns the gateway-wide KV cache summary and external coding agents' KV cache hit rates
+// from the same cached /v1/magpie/usage snapshot (making zero extra HTTP calls when FetchUsage already ran).
+func (m *MagpieMonitor) FetchUsageOverview(ctx context.Context, baseURL, apiKey, period string, refresh bool) (MagpieCacheSummary, []MagpiePeerCache, bool, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return MagpieCacheSummary{}, nil, false, fmt.Errorf("empty magpie base_url")
+	}
+	mpPeriod := normalizeMagpieUsagePeriod(period)
+	cacheKey := base + "|" + mpPeriod
+	now := time.Now()
+
+	if !refresh {
+		m.mu.Lock()
+		if entry, ok := m.usage[cacheKey]; ok && now.Sub(entry.fetchedAt) < magpieUsageCacheTTL && startOfLocalDay(entry.fetchedAt).Equal(startOfLocalDay(now)) {
+			cpPeers := append([]MagpiePeerCache(nil), entry.peers...)
+			m.mu.Unlock()
+			return entry.gateway, cpPeers, entry.hasGW || len(cpPeers) > 0, nil
+		}
+		m.mu.Unlock()
+	}
+	if _, _, err := m.FetchUsage(ctx, baseURL, apiKey, period, refresh); err != nil {
+		return MagpieCacheSummary{}, nil, false, err
+	}
+	m.mu.Lock()
+	entry := m.usage[cacheKey]
+	cpPeers := append([]MagpiePeerCache(nil), entry.peers...)
+	m.mu.Unlock()
+	return entry.gateway, cpPeers, entry.hasGW || len(cpPeers) > 0, nil
 }
 
 // FetchQuotas queries GET /v1/magpie/quotas and returns active subscription/plan quota cards.
