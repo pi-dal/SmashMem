@@ -329,3 +329,27 @@ CREATE TABLE IF NOT EXISTS sm_ingest_checkpoints (
     PRIMARY KEY (scope, thread_id)
 );
 CREATE INDEX IF NOT EXISTS sm_ingest_checkpoints_key_idx ON sm_ingest_checkpoints (scope, source_kind, source_key);
+
+-- Per-call Hybrid LLM usage and pre-flight guardrail ledger (distill, links, brief, ask).
+CREATE TABLE IF NOT EXISTS sm_llm_usage (
+    id                BIGSERIAL PRIMARY KEY,
+    scope             TEXT NOT NULL,
+    task_kind         TEXT NOT NULL, -- distill | links | brief | ask
+    provider          TEXT NOT NULL DEFAULT '',
+    model             TEXT NOT NULL DEFAULT '',
+    requested_model   TEXT NOT NULL DEFAULT '',
+    target_id         TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'ok', -- ok | error | budget_blocked
+    http_status       INT NOT NULL DEFAULT 0,
+    input_tokens      BIGINT NOT NULL DEFAULT 0,
+    output_tokens     BIGINT NOT NULL DEFAULT 0,
+    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+    reasoning_tokens  BIGINT NOT NULL DEFAULT 0,
+    cost_usd          DOUBLE PRECISION NOT NULL DEFAULT 0,
+    priced            BOOLEAN NOT NULL DEFAULT FALSE,
+    duration_ms       DOUBLE PRECISION NOT NULL DEFAULT 0,
+    error_code        TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sm_llm_usage_scope_ts_idx ON sm_llm_usage (scope, created_at DESC);
+CREATE INDEX IF NOT EXISTS sm_llm_usage_scope_task_ts_idx ON sm_llm_usage (scope, task_kind, created_at DESC);

@@ -17,15 +17,77 @@ const (
 	DefaultScope   = "default"
 )
 
+// LLMLimitsConfig configures periodic Token/USD budget ceilings and Magpie subscription-window stop-loss thresholds.
+type LLMLimitsConfig struct {
+	Enabled         bool    `json:"enabled"`
+	Window          string  `json:"window,omitempty"`             // "off" | "5h" | "day" | "week" | "month"
+	MaxTokens       int64   `json:"max_tokens,omitempty"`         // <=0 means unlimited (input + output tokens)
+	MaxCostUSD      float64 `json:"max_cost_usd,omitempty"`       // <=0 means unlimited (USD within window)
+	StopAtWindowPct int     `json:"stop_at_window_pct,omitempty"` // 0 means off; 1..100 pauses when active subscription window >= pct%
+	QuotaProvider   string  `json:"quota_provider,omitempty"`     // "" (auto via /v1/models owned_by) | "any" | provider id
+}
+
+// Normalize canonicalizes window names, provider strings, and numeric bounds.
+func (l LLMLimitsConfig) Normalize() LLMLimitsConfig {
+	out := l
+	switch strings.ToLower(strings.TrimSpace(out.Window)) {
+	case "off", "none":
+		out.Window = "off"
+	case "5h":
+		out.Window = "5h"
+	case "day", "today", "daily", "1d", "24h":
+		out.Window = "day"
+	case "week", "weekly", "7d":
+		out.Window = "week"
+	case "month", "monthly", "30d":
+		out.Window = "month"
+	default:
+		if out.Enabled && (out.MaxTokens > 0 || out.MaxCostUSD > 0) {
+			out.Window = "day"
+		} else if strings.TrimSpace(out.Window) == "" {
+			out.Window = "day"
+		} else {
+			out.Window = "day"
+		}
+	}
+	if out.MaxTokens < 0 {
+		out.MaxTokens = 0
+	}
+	if out.MaxCostUSD < 0 {
+		out.MaxCostUSD = 0
+	}
+	if out.StopAtWindowPct < 0 {
+		out.StopAtWindowPct = 0
+	} else if out.StopAtWindowPct > 100 {
+		out.StopAtWindowPct = 100
+	}
+	out.QuotaProvider = strings.ToLower(strings.TrimSpace(out.QuotaProvider))
+	return out
+}
+
+// PeriodicActive reports whether a periodic Token or USD ceiling is active.
+func (l LLMLimitsConfig) PeriodicActive() bool {
+	n := l.Normalize()
+	return n.Enabled && n.Window != "off" && (n.MaxTokens > 0 || n.MaxCostUSD > 0)
+}
+
+// Active reports whether either periodic Token/USD ceilings or subscription window % stop-loss is active.
+func (l LLMLimitsConfig) Active() bool {
+	n := l.Normalize()
+	return n.PeriodicActive() || (n.Enabled && n.StopAtWindowPct > 0)
+}
+
 // LLMConfig configures the optional OpenAI-compatible Hybrid LLM distiller (including local Magpie gateway).
 type LLMConfig struct {
-	Enabled             bool   `json:"enabled"`
-	Provider            string `json:"provider,omitempty"` // magpie | openai | ollama
-	BaseURL             string `json:"base_url"`
-	APIKey              string `json:"api_key"`
-	Model               string `json:"model"`
-	ContextWindowTokens int    `json:"context_window_tokens,omitempty"` // Optional context limit for distillation.
-	AutoMemory          *bool  `json:"auto_memory,omitempty"`           // Auto-distill settled sessions & auto-link Layer D (default true when Enabled).
+	Enabled             bool            `json:"enabled"`
+	Provider            string          `json:"provider,omitempty"` // magpie | openai | ollama
+	BaseURL             string          `json:"base_url"`
+	APIKey              string          `json:"api_key"`
+	MagpieKeyID         string          `json:"magpie_key_id,omitempty"`
+	Model               string          `json:"model"`
+	ContextWindowTokens int             `json:"context_window_tokens,omitempty"` // Optional context limit for distillation.
+	AutoMemory          *bool           `json:"auto_memory,omitempty"`           // Auto-distill settled sessions & auto-link Layer D (default true when Enabled).
+	Limits              LLMLimitsConfig `json:"limits,omitempty"`
 }
 
 // AutoMemoryEnabled reports whether background auto-distill + auto-link +
@@ -233,6 +295,7 @@ func Load() (Config, error) {
 	if env := os.Getenv("SMASHMEM_LLM_MODEL"); env != "" {
 		cfg.LLM.Model = env
 	}
+	cfg.LLM.Limits = cfg.LLM.Limits.Normalize()
 	if cfg.Sync.DeviceID == "" {
 		cfg.Sync.DeviceID = defaultDeviceID()
 	}

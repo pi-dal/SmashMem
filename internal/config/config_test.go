@@ -97,3 +97,57 @@ func TestAtifDirDefaultAndEnvOverride(t *testing.T) {
 		t.Fatalf("Load() SMASHMEM_ATIF_DIR = %q, want %q", cfg3.Sources.AtifDir, override)
 	}
 }
+
+func TestLLMLimitsConfigOrthogonality(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SMASHMEM_HOME", home)
+
+	// 1. Window="off" disables periodic Token/USD caps while keeping StopAtWindowPct active.
+	stopOnly := config.LLMLimitsConfig{
+		Enabled:         true,
+		Window:          "off",
+		MaxTokens:       500000,
+		MaxCostUSD:      2.5,
+		StopAtWindowPct: 80,
+	}.Normalize()
+	if stopOnly.PeriodicActive() {
+		t.Fatalf("expected PeriodicActive()=false when Window=off, got %+v", stopOnly)
+	}
+	if !stopOnly.Active() {
+		t.Fatalf("expected Active()=true when StopAtWindowPct=80 with Window=off, got %+v", stopOnly)
+	}
+
+	// 2. Empty window defaults to "day", clamps invalid ranges, and persists round-trip with MagpieKeyID.
+	periodic := config.LLMLimitsConfig{
+		Enabled:         true,
+		Window:          "",
+		MaxTokens:       250000,
+		MaxCostUSD:      -1,
+		StopAtWindowPct: 120,
+		QuotaProvider:   " CODEX ",
+	}.Normalize()
+	if periodic.Window != "day" || periodic.MaxCostUSD != 0 || periodic.StopAtWindowPct != 100 || periodic.QuotaProvider != "codex" {
+		t.Fatalf("unexpected normalized periodic limits: %+v", periodic)
+	}
+	if !periodic.PeriodicActive() || !periodic.Active() {
+		t.Fatalf("expected PeriodicActive and Active true, got %+v", periodic)
+	}
+
+	cfg := config.Default()
+	cfg.LLM.Enabled = true
+	cfg.LLM.MagpieKeyID = "77e121a50e2a22959d58ff50"
+	cfg.LLM.Limits = stopOnly
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.LLM.MagpieKeyID != "77e121a50e2a22959d58ff50" {
+		t.Fatalf("MagpieKeyID = %q, want 77e121a50e2a22959d58ff50", loaded.LLM.MagpieKeyID)
+	}
+	if loaded.LLM.Limits.PeriodicActive() || !loaded.LLM.Limits.Active() || loaded.LLM.Limits.StopAtWindowPct != 80 {
+		t.Fatalf("reloaded Limits mismatch: %+v", loaded.LLM.Limits)
+	}
+}
