@@ -258,3 +258,80 @@ exit 1
 		t.Fatalf("quotaHits = %d, want 1 (cached)", quotaHits.Load())
 	}
 }
+
+func TestReviewFix11GatewayKeyRejectsGarbageStdoutAndClearsDeletedKeyID(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	// 1. CLI stdout printing a non-secret warning/banner must NOT corrupt APIKey.
+	garbageBin := filepath.Join(tmpDir, "garbage-magpie.sh")
+	garbageScript := `#!/bin/sh
+if [ "$1" = "gateway-key" ] && [ "$2" = "list" ]; then
+  echo "ID  NAME  STATE"
+  exit 0
+fi
+if [ "$1" = "gateway-key" ] && [ "$2" = "add" ]; then
+  echo "Warning: database locked\nretry later"
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(garbageBin, []byte(garbageScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SMASHMEM_MAGPIE_BIN", garbageBin)
+
+	keyID, apiKey, provisioned, err := llm.EnsureMagpieGatewayKey(ctx, "http://127.0.0.1:3425/v1", "", "magpie")
+	if provisioned || keyID != "" || apiKey != "magpie" || err == nil {
+		t.Fatalf("expected garbage stdout to fail safely with apiKey='magpie', got id=%q key=%q prov=%v err=%v", keyID, apiKey, provisioned, err)
+	}
+
+	// 2. If a previously stored MagpieKeyID was deleted in Magpie and post-add list fails, ApplyConfigWithLimits must NOT retain the stale deleted MagpieKeyID.
+	deletedBin := filepath.Join(tmpDir, "deleted-magpie.sh")
+	countFile := filepath.Join(tmpDir, "list_cnt")
+	deletedScript := `#!/bin/sh
+if [ "$1" = "gateway-key" ] && [ "$2" = "list" ]; then
+  if [ ! -f "` + countFile + `" ]; then
+    echo "1" > "` + countFile + `"
+    echo "ID  NAME  STATE"
+    exit 0
+  fi
+  exit 1
+fi
+if [ "$1" = "gateway-key" ] && [ "$2" = "add" ]; then
+  echo "sk-magpie-key-freshsecret112233"
+  exit 0
+fi
+if [ "$1" = "gateway-key" ] && [ "$2" = "limit" ]; then
+  echo "ERROR: tried to sync deleted key $3" >&2
+  exit 1
+fi
+exit 1
+`
+	if err := os.WriteFile(deletedBin, []byte(deletedScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SMASHMEM_MAGPIE_BIN", deletedBin)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+	}))
+	t.Cleanup(ts.Close)
+
+	svc := llm.New(nil, config.LLMConfig{})
+	applied, synced, aerr := svc.ApplyConfigWithLimits(ctx, config.LLMConfig{
+		Enabled:     true,
+		Provider:    "magpie",
+		BaseURL:     ts.URL + "/v1",
+		APIKey:      "sk-magpie-key-olddeleted",
+		MagpieKeyID: "deadbeefdeadbeefdeadbeef",
+		Model:       "auto/gpt-5.4-mini",
+		Limits:      config.LLMLimitsConfig{Enabled: true, Window: "day", MaxTokens: 1000},
+	})
+	if aerr != nil {
+		t.Fatalf("ApplyConfigWithLimits error: %v", aerr)
+	}
+	if applied.MagpieKeyID == "deadbeefdeadbeefdeadbeef" || synced {
+		t.Fatalf("retained deleted MagpieKeyID %q (synced=%v)", applied.MagpieKeyID, synced)
+	}
+}

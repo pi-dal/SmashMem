@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"os/exec"
 	"path/filepath"
@@ -1334,7 +1335,7 @@ func parseTokenLimitShorthand(raw string) (int64, error) {
 		s = strings.TrimSpace(strings.TrimSuffix(s, "m"))
 	}
 	val, err := strconv.ParseFloat(s, 64)
-	if err != nil || val < 0 {
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 || val*mult > float64(math.MaxInt64/2) {
 		return 0, fmt.Errorf("enter a positive token count such as 500k or 2000000")
 	}
 	return int64(val * mult), nil
@@ -1389,18 +1390,22 @@ func (a *application) buildCandidateLLMLimits(isMagpieTab, pricedAvail bool) (co
 	if win == "" {
 		win = "off"
 	}
-	tok, err := parseTokenLimitShorthand(a.llmLimitTokensIn)
-	if err != nil {
-		return config.LLMLimitsConfig{}, err
-	}
+	var tok int64
 	var usd float64
-	if (isMagpieTab || pricedAvail) && strings.TrimSpace(a.llmLimitCostIn) != "" {
-		cleanCost := strings.TrimPrefix(strings.TrimSpace(a.llmLimitCostIn), "$")
-		v, cerr := strconv.ParseFloat(cleanCost, 64)
-		if cerr != nil || v < 0 {
-			return config.LLMLimitsConfig{}, fmt.Errorf("enter a non-negative USD amount such as 2.50")
+	if win != "off" {
+		var err error
+		tok, err = parseTokenLimitShorthand(a.llmLimitTokensIn)
+		if err != nil {
+			return config.LLMLimitsConfig{}, err
 		}
-		usd = v
+		if pricedAvail && strings.TrimSpace(a.llmLimitCostIn) != "" {
+			cleanCost := strings.TrimPrefix(strings.TrimSpace(a.llmLimitCostIn), "$")
+			v, cerr := strconv.ParseFloat(cleanCost, 64)
+			if cerr != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				return config.LLMLimitsConfig{}, fmt.Errorf("enter a non-negative USD amount such as 2.50")
+			}
+			usd = v
+		}
 	}
 	stopPct := a.cfgView.LLM.Limits.StopAtWindowPct
 	if isMagpieTab {
@@ -1522,7 +1527,8 @@ func (a *application) renderLLMUsageAndLimitsCard(c *ui.Context, p deskColors, i
 	snap := a.llmUsage
 	tot := snap.Totals
 	b := snap.Budget
-	pricedAvail := isMagpieTab || b.PricedAvailable
+	backendIsMagpie := strings.EqualFold(a.llmProvider, "magpie") || strings.Contains(a.llmBaseInput, ":3425")
+	pricedAvail := (isMagpieTab && backendIsMagpie) || b.PricedAvailable
 	curPeriod := a.llmUsagePeriod
 	if curPeriod == "" {
 		curPeriod = "today"

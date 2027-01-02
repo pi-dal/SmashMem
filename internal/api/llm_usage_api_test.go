@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore/pgtest"
@@ -221,5 +223,253 @@ func TestLLMUsageAndLimitsAPI(t *testing.T) {
 	}
 	if errText, _ := askOut["error"].(string); !strings.Contains(errText, "limit") {
 		t.Fatalf("expected actionable limit message in 429 response, got %q", errText)
+	}
+}
+
+func TestReviewFix1ProviderSwitchPreservesLimitsAndIsolatesMagpieSecret(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SMASHMEM_HOME", home)
+
+	// Fake magpie CLI tracking how many times `gateway-key add` is invoked.
+	stateFile := filepath.Join(home, "mp-keys.txt")
+	addCountFile := filepath.Join(home, "add-count.txt")
+	_ = os.WriteFile(stateFile, []byte(""), 0o600)
+	fakeBin := filepath.Join(home, "fake-mp.sh")
+	script := `#!/bin/sh
+if [ "$1" = "gateway-key" ] && [ "$2" = "list" ]; then
+  echo "ID  NAME  STATE"
+  cat "` + stateFile + `"
+  exit 0
+fi
+if [ "$1" = "gateway-key" ] && [ "$2" = "add" ]; then
+  echo "x" >> "` + addCountFile + `"
+  echo "11223344556677889900aabb  SmashMem  enabled  sk-magpie-key-…secret  -  all  all  full" >> "` + stateFile + `"
+  echo "sk-magpie-key-managedsecret999"
+  exit 0
+fi
+if [ "$1" = "gateway-key" ] && [ "$2" = "limit" ]; then
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SMASHMEM_MAGPIE_BIN", fakeBin)
+
+	mockMP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "auto/gpt-5.4-mini"}}})
+		case "/v1/magpie/usage":
+			_ = json.NewEncoder(w).Encode(map[string]any{"period": "today", "agents": []any{}})
+		case "/v1/magpie/quotas":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mockMP.Close)
+	port := strings.TrimPrefix(mockMP.URL, "http://127.0.0.1:")
+	gwPath := filepath.Join(home, "gateway.json")
+	_ = os.WriteFile(gwPath, []byte(`{"addr":"127.0.0.1:`+port+`","version":"0.1.6649"}`), 0o600)
+	t.Setenv("SMASHMEM_MAGPIE_GATEWAY", gwPath)
+
+	var extAuth atomic.Value
+	extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		extAuth.Store(r.Header.Get("Authorization"))
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+	}))
+	t.Cleanup(extSrv.Close)
+
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srvPG.Stop)
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	s := store.New(pool, "fix1-api")
+	_ = s.Migrate(ctx)
+
+	cfg := config.Default()
+	cfg.HomeDir = home
+	httpSrv := api.New(cfg, s, importers.NewManager(s, cfg.Sources), llm.New(s, cfg.LLM), "16.16")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	doJSON := func(method, path string, in any) (int, map[string]any) {
+		raw, _ := json.Marshal(in)
+		req, _ := http.NewRequest(method, ts.URL+path, bytes.NewReader(raw))
+		if in != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// 1. Connect to Magpie (provisions sk-magpie-key-managedsecret999 once) & save a 200k token limit.
+	if code, _ := doJSON(http.MethodPost, "/api/v1/llm/magpie/connect", map[string]any{"model": "auto/gpt-5.4-mini"}); code != 200 {
+		t.Fatalf("magpie/connect code=%d", code)
+	}
+	if code, _ := doJSON(http.MethodPut, "/api/v1/config/llm/limits", map[string]any{
+		"enabled":    true,
+		"window":     "day",
+		"max_tokens": 200000,
+	}); code != 200 {
+		t.Fatalf("save limits code=%d", code)
+	}
+
+	// 2. Simulate Desktop saving OpenAI-Compatible with struct literal config.LLMConfig (zero Limits + APIKey="********"):
+	// Must NOT wipe out the 200k token limit AND must NOT send sk-magpie-key-managedsecret999 to extSrv!
+	desktopOpenAIPayload := config.LLMConfig{
+		Enabled:  true,
+		Provider: "openai",
+		BaseURL:  extSrv.URL + "/v1",
+		Model:    "qwen2.5:14b",
+		APIKey:   "********",
+	}
+	if code, out := doJSON(http.MethodPut, "/api/v1/config/llm", desktopOpenAIPayload); code != 200 {
+		t.Fatalf("PUT /api/v1/config/llm openai code=%d out=%v", code, out)
+	}
+	doJSON(http.MethodPost, "/api/v1/llm/test", map[string]any{})
+	if gotAuth, _ := extAuth.Load().(string); strings.Contains(gotAuth, "sk-magpie-key-") {
+		t.Fatalf("leaked Magpie managed gateway key to external OpenAI-Compatible server: %q", gotAuth)
+	}
+
+	_, cfgAfterOpenAI := doJSON(http.MethodGet, "/api/v1/config", nil)
+	limMap, _ := cfgAfterOpenAI["llm"].(map[string]any)["limits"].(map[string]any)
+	if limMap["enabled"] != true || int(limMap["max_tokens"].(float64)) != 200000 {
+		t.Fatalf("saving OpenAI-Compatible wiped out Limits: %+v", limMap)
+	}
+
+	// 3. Reconnect back to Magpie -> must reuse existing MagpieKeyID without spawning a duplicate `gateway-key add`!
+	if code, _ := doJSON(http.MethodPost, "/api/v1/llm/magpie/connect", map[string]any{"model": "auto/gpt-5.4-mini"}); code != 200 {
+		t.Fatalf("second magpie/connect code=%d", code)
+	}
+	adds, _ := os.ReadFile(addCountFile)
+	if strings.Count(string(adds), "x") != 1 {
+		t.Fatalf("expected gateway-key add called once across provider round-trip, called %d times", strings.Count(string(adds), "x"))
+	}
+}
+
+func TestReviewFix3ConcurrentConfigEndpointsRaceFree(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SMASHMEM_HOME", home)
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srvPG.Stop)
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	s := store.New(pool, "fix3-race")
+	_ = s.Migrate(ctx)
+
+	cfg := config.Default()
+	cfg.HomeDir = home
+	httpSrv := api.New(cfg, s, importers.NewManager(s, cfg.Sources), llm.New(s, cfg.LLM), "16.16")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(3)
+		go func(idx int) {
+			defer wg.Done()
+			for range 8 {
+				resp, err := http.Get(ts.URL + "/api/v1/config")
+				if err == nil {
+					resp.Body.Close()
+				}
+			}
+		}(i)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 8 {
+				raw, _ := json.Marshal(map[string]any{"enabled": true, "window": "day", "max_tokens": 1000 + idx*10 + j})
+				req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/config/llm/limits", bytes.NewReader(raw))
+				req.Header.Set("Content-Type", "application/json")
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					resp.Body.Close()
+				}
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for range 8 {
+				if resp, err := http.Get(ts.URL + "/status"); err == nil {
+					resp.Body.Close()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestReviewFix9WorkingMemoryRefreshReturns429OnBudgetExceeded(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SMASHMEM_HOME", home)
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srvPG.Stop)
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	s := store.New(pool, "fix9-wm-429")
+	_ = s.Migrate(ctx)
+	_ = s.RecordLLMUsage(ctx, store.LLMUsageEntry{
+		TaskKind:     "brief",
+		Provider:     "openai",
+		Model:        "gpt-4o-mini",
+		Status:       "ok",
+		InputTokens:  1000,
+		OutputTokens: 500,
+	})
+
+	cfg := config.Default()
+	cfg.HomeDir = home
+	cfg.LLM = config.LLMConfig{
+		Enabled:  true,
+		Provider: "openai",
+		BaseURL:  "http://127.0.0.1:9/v1",
+		APIKey:   "sk-test",
+		Model:    "gpt-4o-mini",
+		Limits:   config.LLMLimitsConfig{Enabled: true, Window: "day", MaxTokens: 1000},
+	}
+	httpSrv := api.New(cfg, s, importers.NewManager(s, cfg.Sources), llm.New(s, cfg.LLM), "16.16")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Post(ts.URL+"/api/v1/working-memory/refresh", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("POST /api/v1/working-memory/refresh status = %d, want 429", resp.StatusCode)
 	}
 }

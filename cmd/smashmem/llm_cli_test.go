@@ -53,6 +53,7 @@ func TestCLILLMUsageAndLimit(t *testing.T) {
 	cfg.HomeDir = home
 	cfg.LLM.Enabled = true
 	cfg.LLM.Provider = "magpie"
+	cfg.LLM.BaseURL = "http://127.0.0.1:9/v1"
 	imp := importers.NewManager(s, cfg.Sources)
 	llmSvc := llm.New(s, cfg.LLM)
 	httpSrv := api.New(cfg, s, imp, llmSvc, "16.16")
@@ -105,6 +106,67 @@ func TestCLILLMUsageAndLimit(t *testing.T) {
 	for _, want := range []string{"distill", "links", "brief", "ask", "15,000"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("CLI usage output missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestReviewFix7CLILimitReEnableAfterOffAndInvalidInputs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SMASHMEM_HOME", home)
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srvPG.Stop)
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	s := store.New(pool, "fix7-cli")
+	_ = s.Migrate(ctx)
+
+	cfg := config.Default()
+	cfg.HomeDir = home
+	cfg.LLM.Enabled = true
+	cfg.LLM.Provider = "magpie"
+	cfg.LLM.BaseURL = "http://127.0.0.1:9/v1"
+	httpSrv := api.New(cfg, s, importers.NewManager(s, cfg.Sources), llm.New(s, cfg.LLM), "16.16")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	var buf bytes.Buffer
+	if err := execLLMLimit(cliOpts{apiURL: ts.URL, rawJSON: true}, []string{"--off"}, &buf); err != nil {
+		t.Fatalf("--off: %v", err)
+	}
+	// Re-enabling via `--tokens 300k` WITHOUT `--window` after `--off` must promote Window="day" and activate Budget Guard!
+	buf.Reset()
+	if err := execLLMLimit(cliOpts{apiURL: ts.URL, rawJSON: true}, []string{"--tokens", "300k"}, &buf); err != nil {
+		t.Fatalf("--tokens 300k after --off: %v", err)
+	}
+	var snap llm.UsageSnapshot
+	if err := json.Unmarshal(buf.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Budget.Enabled || snap.Budget.Window != "day" || snap.Budget.MaxTokens != 300_000 {
+		t.Fatalf("expected --tokens 300k after --off to re-enable daily cap, got %+v", snap.Budget)
+	}
+
+	// Reject negative --stop-at-pct and NaN/Inf inputs.
+	for _, badArgs := range [][]string{
+		{"--stop-at-pct", "-5"},
+		{"--stop-at-pct", "120"},
+		{"--tokens", "NaN"},
+		{"--tokens", "Inf"},
+		{"--cost", "NaN"},
+		{"--cost", "Inf"},
+	} {
+		buf.Reset()
+		if err := execLLMLimit(cliOpts{apiURL: ts.URL}, badArgs, &buf); err == nil {
+			t.Fatalf("expected error for invalid CLI args %v, succeeded with:\n%s", badArgs, buf.String())
 		}
 	}
 }

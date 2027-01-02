@@ -2268,3 +2268,76 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 	}
 	checkSurface(t, tt, "ai-models-openai-usage-light", false)
 }
+
+func TestReviewFix10DesktopOffSkipsHiddenDraftValidationAndTabSync(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SMASHMEM_HOME", home)
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+
+	if _, err := parseTokenLimitShorthand("NaN"); err == nil {
+		t.Fatal("expected parseTokenLimitShorthand(NaN) to error")
+	}
+	if _, err := parseTokenLimitShorthand("Inf"); err == nil {
+		t.Fatal("expected parseTokenLimitShorthand(Inf) to error")
+	}
+
+	unpricedSrv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(unpricedSrv.Close)
+
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srvPG.Stop)
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	s := store.New(pool, "fix10-desktop")
+	_ = s.Migrate(ctx)
+
+	cfg := config.Default()
+	cfg.HomeDir = home
+	cfg.LLM = config.LLMConfig{
+		Enabled:  true,
+		Provider: "openai",
+		BaseURL:  unpricedSrv.URL + "/v1",
+		APIKey:   "sk-direct",
+		Model:    "qwen2.5:14b",
+		Limits:   config.LLMLimitsConfig{Enabled: true, Window: "day", MaxTokens: 50000},
+	}
+	httpSrv := api.New(cfg, s, importers.NewManager(s, cfg.Sources), llm.New(s, cfg.LLM), "16.16")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	a := newApplication(ts.URL)
+	a.skillRoot = t.TempDir()
+	tt := ui.NewTester(a.view, 1040, 680)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	a.refreshAll()
+	waitCondition(t, tt, func() bool { return a.online })
+
+	a.settingsTab = settingsAIModels
+	a.selectPage(pageSettings)
+	// 1. Entering Settings when OpenAI-Compatible is active should automatically select the OpenAI-Compatible tab!
+	waitCondition(t, tt, func() bool {
+		return a.aiModelTab == "OpenAI-Compatible" && tt.HasText("Usage & Limits")
+	})
+
+	// 2. Put invalid draft text in Token limit, scroll down into the Periodic cap controls on 1040x680,
+	// click "Off" and click "Save Limits": hidden draft input must NOT block turning Periodic cap Off!
+	a.llmLimitTokensIn = "not-a-number"
+	tt.Scroll(600, 400, 0, 240)
+	tt.Frame()
+	if err := tt.Click("Off"); err != nil {
+		t.Fatalf("Click Off: %v", err)
+	}
+	if err := tt.Click("Save Limits"); err != nil {
+		t.Fatalf("Click Save Limits: %v", err)
+	}
+	waitCondition(t, tt, func() bool {
+		return !a.cfgView.LLM.Limits.PeriodicActive() && a.llmLimitErr == ""
+	})
+}

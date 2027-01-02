@@ -238,6 +238,8 @@ func enrichOpenAPIOperation(method, path string, op map[string]any) {
 		responses["400"] = map[string]any{"description": "Invalid limit settings (for example MaxCostUSD > 0 on an unpriced OpenAI-compatible endpoint)"}
 	case "POST /api/v1/llm/ask":
 		responses["429"] = map[string]any{"description": "LLM budget ceiling or upstream gateway quota limit reached"}
+	case "POST /api/v1/working-memory/refresh":
+		responses["429"] = map[string]any{"description": "LLM budget ceiling or upstream gateway quota limit reached"}
 	}
 }
 

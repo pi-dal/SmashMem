@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
@@ -22,6 +23,7 @@ import (
 
 // Server serves SmashMem's REST API, OpenAPI 3.1 spec, /docs Explorer, and Streamable HTTP MCP.
 type Server struct {
+	cfgMu     sync.RWMutex
 	cfg       config.Config
 	store     *store.Store
 	importers *importers.Manager
@@ -30,6 +32,24 @@ type Server struct {
 	mcp       *mcp.Server
 	pgVersion string
 	mux       *http.ServeMux
+}
+
+func (s *Server) getCfg() config.Config {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg
+}
+
+func sanitizeConfigForClient(cfg config.Config) config.Config {
+	safe := cfg
+	if safe.LLM.APIKey != "" || safe.LLM.MagpieAPIKey != "" {
+		safe.LLM.APIKey = "********"
+	}
+	safe.LLM.MagpieAPIKey = ""
+	if safe.Sync.RemoteToken != "" {
+		safe.Sync.RemoteToken = "********"
+	}
+	return safe
 }
 
 func New(cfg config.Config, s *store.Store, imp *importers.Manager, l *llm.Service, pgVersion string) *Server {
@@ -143,7 +163,7 @@ func (s *Server) routes() {
 				return
 			}
 		}
-		scope := s.cfg.Scope
+		scope := s.getCfg().Scope
 		if s.store != nil {
 			scope = s.store.Scope()
 		}
@@ -163,7 +183,7 @@ func (s *Server) routes() {
 	})
 	s.mux.HandleFunc("GET /status", s.handleStatus)
 	s.mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, OpenAPISpec(s.cfg.APIBaseURL()))
+		writeJSON(w, 200, OpenAPISpec(s.getCfg().APIBaseURL()))
 	})
 	s.mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -200,14 +220,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/activity/hits", s.handleListAgentHits)
 	s.mux.HandleFunc("POST /api/v1/activity/hits", s.handleRecordAgentHit)
 	s.mux.HandleFunc("GET /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
-		safe := s.cfg
-		if safe.LLM.APIKey != "" {
-			safe.LLM.APIKey = "********"
-		}
-		if safe.Sync.RemoteToken != "" {
-			safe.Sync.RemoteToken = "********"
-		}
-		writeJSON(w, 200, safe)
+		writeJSON(w, 200, sanitizeConfigForClient(s.getCfg()))
 	})
 	s.mux.HandleFunc("PUT /api/v1/config", s.handleUpdateConfig)
 	s.mux.HandleFunc("PUT /api/v1/config/llm", s.handleUpdateLLMConfig)
@@ -330,15 +343,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
+	curCfg := s.getCfg()
+	baseURL := curCfg.APIBaseURL()
 	writeJSON(w, 200, map[string]any{
 		"status":            "ok",
 		"service":           "smashmemd",
 		"version":           "0.1.32",
-		"api_url":           s.cfg.APIBaseURL(),
-		"docs_url":          s.cfg.APIBaseURL() + "/docs",
-		"openapi_url":       s.cfg.APIBaseURL() + "/openapi.json",
-		"mcp_http_url":      s.cfg.APIBaseURL() + "/mcp",
-		"mcp_full_http_url": s.cfg.APIBaseURL() + "/mcp/full",
+		"api_url":           baseURL,
+		"docs_url":          baseURL + "/docs",
+		"openapi_url":       baseURL + "/openapi.json",
+		"mcp_http_url":      baseURL + "/mcp",
+		"mcp_full_http_url": baseURL + "/mcp/full",
 		"postgres_version":  s.pgVersion,
 		"watching":          s.importers.IsWatching(),
 		"llm":               s.llm.Status(),
@@ -349,12 +364,29 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func resolveUpdatedAPIKey(inKey string, targetIsMagpie bool, prev config.LLMConfig) string {
+	if inKey != "********" {
+		return inKey
+	}
+	prevKey := strings.TrimSpace(prev.APIKey)
+	if targetIsMagpie {
+		return prevKey
+	}
+	if prevKey == "magpie" || strings.HasPrefix(prevKey, "sk-magpie-key-") {
+		return ""
+	}
+	return prevKey
+}
+
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	var in config.Config
 	if err := decodeJSON(r, &in); err != nil {
 		writeErr(w, 400, err)
 		return
 	}
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+
 	if in.HomeDir == "" {
 		in.HomeDir = s.cfg.HomeDir
 	}
@@ -367,26 +399,29 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if in.Scope == "" {
 		in.Scope = s.cfg.Scope
 	}
-	if in.LLM.APIKey == "********" {
-		in.LLM.APIKey = s.cfg.LLM.APIKey
+	targetIsMP := strings.EqualFold(in.LLM.Provider, "magpie") || strings.Contains(in.LLM.BaseURL, ":3425")
+	in.LLM.APIKey = resolveUpdatedAPIKey(in.LLM.APIKey, targetIsMP, s.cfg.LLM)
+	if in.LLM.MagpieKeyID == "" {
+		in.LLM.MagpieKeyID = s.cfg.LLM.MagpieKeyID
+	}
+	if in.LLM.MagpieAPIKey == "" {
+		in.LLM.MagpieAPIKey = s.cfg.LLM.MagpieAPIKey
 	}
 	if in.Sync.RemoteToken == "********" {
 		in.Sync.RemoteToken = s.cfg.Sync.RemoteToken
 	}
-	s.cfg = in
-	s.llm.UpdateConfig(in.LLM)
-	if err := config.Save(s.cfg); err != nil {
+	appliedLLM, _, err := s.llm.ApplyConfigWithLimits(r.Context(), in.LLM)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	in.LLM = appliedLLM
+	if err := config.Save(in); err != nil {
 		writeErr(w, 500, err)
 		return
 	}
-	safe := s.cfg
-	if safe.LLM.APIKey != "" {
-		safe.LLM.APIKey = "********"
-	}
-	if safe.Sync.RemoteToken != "" {
-		safe.Sync.RemoteToken = "********"
-	}
-	writeJSON(w, 200, safe)
+	s.cfg = in
+	writeJSON(w, 200, sanitizeConfigForClient(s.cfg))
 }
 
 func (s *Server) handleUpdateLLMConfig(w http.ResponseWriter, r *http.Request) {
@@ -403,11 +438,16 @@ func (s *Server) handleUpdateLLMConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.Unmarshal(bodyBytes, &raw)
 
-	if in.APIKey == "********" {
-		in.APIKey = s.cfg.LLM.APIKey
-	}
-	if _, hasKeyID := raw["magpie_key_id"]; !hasKeyID && strings.EqualFold(in.Provider, "magpie") {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+
+	targetIsMP := strings.EqualFold(in.Provider, "magpie") || strings.Contains(in.BaseURL, ":3425")
+	in.APIKey = resolveUpdatedAPIKey(in.APIKey, targetIsMP, s.cfg.LLM)
+	if _, hasKeyID := raw["magpie_key_id"]; !hasKeyID || in.MagpieKeyID == "" {
 		in.MagpieKeyID = s.cfg.LLM.MagpieKeyID
+	}
+	if _, hasMPKey := raw["magpie_api_key"]; !hasMPKey || in.MagpieAPIKey == "" {
+		in.MagpieAPIKey = s.cfg.LLM.MagpieAPIKey
 	}
 	if _, hasAuto := raw["auto_memory"]; !hasAuto && in.AutoMemory == nil {
 		in.AutoMemory = s.cfg.LLM.AutoMemory
@@ -415,7 +455,9 @@ func (s *Server) handleUpdateLLMConfig(w http.ResponseWriter, r *http.Request) {
 	if _, hasCtx := raw["context_window_tokens"]; !hasCtx && in.ContextWindowTokens == 0 {
 		in.ContextWindowTokens = s.cfg.LLM.ContextWindowTokens
 	}
-	if _, hasLim := raw["limits"]; !hasLim {
+	// Go encoding/json serializes zero-value LLMLimitsConfig structs even with omitempty;
+	// preserve active limits when PUT /api/v1/config/llm is called for provider/offline switching.
+	if _, hasLim := raw["limits"]; !hasLim || (in.Limits == (config.LLMLimitsConfig{}) && s.cfg.LLM.Limits.Active()) {
 		in.Limits = s.cfg.LLM.Limits
 	}
 
@@ -440,20 +482,25 @@ func (s *Server) handleUpdateLLMLimits(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	s.cfgMu.Lock()
 	nextLLM := s.cfg.LLM
 	nextLLM.Limits = in.Normalize()
 	applied, _, err := s.llm.ApplyConfigWithLimits(r.Context(), nextLLM)
 	if err != nil {
+		s.cfgMu.Unlock()
 		writeErr(w, 400, err)
 		return
 	}
 	next := s.cfg
 	next.LLM = applied
 	if err := config.Save(next); err != nil {
+		s.cfgMu.Unlock()
 		writeErr(w, 500, err)
 		return
 	}
 	s.cfg.LLM = applied
+	s.cfgMu.Unlock()
+
 	snap, err := s.llm.Usage(r.Context(), "today", true)
 	if err != nil {
 		writeErr(w, 500, err)
@@ -468,6 +515,9 @@ func (s *Server) handleUpdateSyncConfig(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, err)
 		return
 	}
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+
 	if in.DeviceID == "" {
 		in.DeviceID = s.cfg.Sync.DeviceID
 	}
@@ -1447,6 +1497,10 @@ func (s *Server) handleRefreshWM(w http.ResponseWriter, r *http.Request) {
 	_ = decodeJSON(r, &in)
 	wm, err := s.llm.RefreshWorkingMemory(r.Context(), in.DayKey)
 	if err != nil {
+		if errors.Is(err, llm.ErrLLMBudgetExceeded) {
+			writeErr(w, http.StatusTooManyRequests, err)
+			return
+		}
 		writeErr(w, 500, err)
 		return
 	}
@@ -1563,6 +1617,8 @@ func (s *Server) handleMagpieConnect(w http.ResponseWriter, r *http.Request) {
 	if model == "" {
 		model = "auto/gpt-5.4-mini"
 	}
+
+	s.cfgMu.Lock()
 	nextLLM := s.cfg.LLM
 	nextLLM.Enabled = true
 	nextLLM.Provider = "magpie"
@@ -1574,19 +1630,22 @@ func (s *Server) handleMagpieConnect(w http.ResponseWriter, r *http.Request) {
 
 	applied, _, err := s.llm.ApplyConfigWithLimits(r.Context(), nextLLM)
 	if err != nil {
-		// If switching from an incompatible non-Magpie limit config, still connect cleanly.
 		s.llm.UpdateConfig(nextLLM)
 		applied = nextLLM
 	}
 	s.cfg.LLM = applied
-	if err := config.Save(s.cfg); err != nil {
-		writeErr(w, 500, err)
+	savedPath := s.cfg.ConfigPath()
+	saveErr := config.Save(s.cfg)
+	s.cfgMu.Unlock()
+
+	if saveErr != nil {
+		writeErr(w, 500, saveErr)
 		return
 	}
 	writeJSON(w, 200, map[string]any{
 		"llm":    s.llm.Status(),
 		"magpie": st,
-		"saved":  s.cfg.ConfigPath(),
+		"saved":  savedPath,
 	})
 }
 
@@ -1602,7 +1661,8 @@ func (s *Server) handleLLMUsage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLLMTest(w http.ResponseWriter, r *http.Request) {
-	base := strings.TrimRight(s.cfg.LLM.BaseURL, "/")
+	curLLM := s.getCfg().LLM
+	base := strings.TrimRight(curLLM.BaseURL, "/")
 	if base == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "base_url is empty"})
 		return
@@ -1612,9 +1672,16 @@ func (s *Server) handleLLMTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	key := strings.TrimSpace(s.cfg.LLM.APIKey)
-	if key == "" && (s.cfg.LLM.Provider == "magpie" || strings.Contains(base, ":3425")) {
-		key = "magpie"
+	isMP := strings.EqualFold(curLLM.Provider, "magpie") || strings.Contains(base, ":3425")
+	key := strings.TrimSpace(curLLM.APIKey)
+	if isMP {
+		if mk := strings.TrimSpace(curLLM.MagpieAPIKey); mk != "" {
+			key = mk
+		} else if key == "" {
+			key = "magpie"
+		}
+	} else if strings.HasPrefix(key, "sk-magpie-key-") {
+		key = ""
 	}
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)

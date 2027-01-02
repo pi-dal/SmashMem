@@ -64,6 +64,8 @@ type MagpieQuotaCard struct {
 	Kind         string              `json:"kind"` // subscription | plan | balance
 	Plan         string              `json:"plan,omitempty"`
 	Pin          string              `json:"pin,omitempty"`
+	Error        string              `json:"error,omitempty"`
+	Disabled     bool                `json:"disabled,omitempty"`
 	ReadAt       time.Time           `json:"read_at,omitempty"`
 	LastServedAt time.Time           `json:"last_served_at,omitempty"`
 	Windows      []MagpieQuotaWindow `json:"windows,omitempty"`
@@ -159,8 +161,16 @@ func EnsureMagpieGatewayKey(ctx context.Context, baseURL, curKeyID, curAPIKey st
 	}
 
 	// 1. Stored SmashMem-owned key still exists in Magpie and we hold its secret.
-	if curKeyID != "" && existingIDs[curKeyID] && curAPIKey != "" && curAPIKey != "magpie" {
-		return curKeyID, curAPIKey, false, nil
+	if curKeyID != "" {
+		if existingIDs[curKeyID] && curAPIKey != "" && curAPIKey != "magpie" {
+			return curKeyID, curAPIKey, false, nil
+		}
+		// Previously managed key was deleted in Magpie: clear stale ID/secret before re-provisioning.
+		curKeyID = ""
+		if strings.HasPrefix(curAPIKey, "sk-magpie-key-") {
+			curAPIKey = "magpie"
+			fallbackKey = "magpie"
+		}
 	}
 	// 2. User manually supplied a custom key without a managed MagpieKeyID: respect it verbatim.
 	if curKeyID == "" && curAPIKey != "" && curAPIKey != "magpie" {
@@ -170,16 +180,13 @@ func EnsureMagpieGatewayKey(ctx context.Context, baseURL, curKeyID, curAPIKey st
 	// 3. Provision a fresh dedicated "SmashMem" gateway key without touching any pre-existing keys.
 	cmdCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	addOut, addErr := exec.CommandContext(cmdCtx, bin, "gateway-key", "add", "SmashMem").CombinedOutput()
+	addOut, addErr := exec.CommandContext(cmdCtx, bin, "gateway-key", "add", "SmashMem").Output()
 	if addErr != nil {
-		return "", fallbackKey, false, fmt.Errorf("magpie gateway-key add: %w", addErr)
+		return "", "magpie", false, fmt.Errorf("magpie gateway-key add: %w", addErr)
 	}
 	secret := magpieSecretRe.FindString(string(addOut))
 	if secret == "" {
-		secret = strings.TrimSpace(string(addOut))
-	}
-	if secret == "" {
-		return "", fallbackKey, false, nil
+		return "", "magpie", false, fmt.Errorf("magpie gateway-key add returned no valid gateway key")
 	}
 
 	after, aerr := listMagpieGatewayKeys(ctx, bin)
@@ -315,6 +322,42 @@ func parseOptionalTime(raw string) time.Time {
 	return time.Time{}
 }
 
+// CachedUsage returns a non-stale in-memory /v1/magpie/usage snapshot without network I/O.
+func (m *MagpieMonitor) CachedUsage(baseURL, period string) (MagpieAgentUsage, bool) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return MagpieAgentUsage{}, false
+	}
+	mpPeriod := normalizeMagpieUsagePeriod(period)
+	cacheKey := base + "|" + mpPeriod
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.usage[cacheKey]
+	if !ok || !entry.found || now.Sub(entry.fetchedAt) >= magpieUsageCacheTTL {
+		return MagpieAgentUsage{}, false
+	}
+	if !startOfLocalDay(entry.fetchedAt).Equal(startOfLocalDay(now)) {
+		return MagpieAgentUsage{}, false
+	}
+	return entry.data, true
+}
+
+// CachedQuotas returns a non-stale in-memory /v1/magpie/quotas snapshot without network I/O.
+func (m *MagpieMonitor) CachedQuotas(baseURL string) ([]MagpieQuotaCard, bool) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.quotas[base]
+	if !ok || time.Since(entry.fetchedAt) >= magpieQuotaCacheTTL {
+		return nil, false
+	}
+	return append([]MagpieQuotaCard(nil), entry.cards...), true
+}
+
 // FetchUsage queries GET /v1/magpie/usage?period=today|7d|30d and extracts the SmashMem agent slice.
 func (m *MagpieMonitor) FetchUsage(ctx context.Context, baseURL, apiKey, period string, refresh bool) (MagpieAgentUsage, bool, error) {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
@@ -323,10 +366,11 @@ func (m *MagpieMonitor) FetchUsage(ctx context.Context, baseURL, apiKey, period 
 	}
 	mpPeriod := normalizeMagpieUsagePeriod(period)
 	cacheKey := base + "|" + mpPeriod
+	now := time.Now()
 
 	if !refresh {
 		m.mu.Lock()
-		if entry, ok := m.usage[cacheKey]; ok && time.Since(entry.fetchedAt) < magpieUsageCacheTTL {
+		if entry, ok := m.usage[cacheKey]; ok && now.Sub(entry.fetchedAt) < magpieUsageCacheTTL && startOfLocalDay(entry.fetchedAt).Equal(startOfLocalDay(now)) {
 			m.mu.Unlock()
 			return entry.data, entry.found, nil
 		}
@@ -401,9 +445,13 @@ func (m *MagpieMonitor) FetchUsage(ctx context.Context, baseURL, apiKey, period 
 		}
 	}
 	out.TotalTokens = out.InputTokens + out.OutputTokens
+	if mpPeriod == "today" && !out.Since.IsZero() && out.Since.In(time.Local).Before(startOfLocalDay(now)) {
+		out = MagpieAgentUsage{Period: mpPeriod}
+		found = false
+	}
 
 	m.mu.Lock()
-	m.usage[cacheKey] = cachedMagpieUsage{data: out, found: found, fetchedAt: time.Now()}
+	m.usage[cacheKey] = cachedMagpieUsage{data: out, found: found, fetchedAt: now}
 	m.mu.Unlock()
 	return out, found, nil
 }
@@ -449,6 +497,9 @@ func (m *MagpieMonitor) FetchQuotas(ctx context.Context, baseURL, apiKey string,
 			Kind         string `json:"kind"`
 			Plan         string `json:"plan"`
 			Pin          string `json:"pin"`
+			Error        string `json:"error"`
+			Disabled     bool   `json:"disabled"`
+			Enabled      *bool  `json:"enabled"`
 			ReadAt       string `json:"readAt"`
 			LastServedAt string `json:"lastServedAt"`
 			Windows      []struct {
@@ -465,12 +516,18 @@ func (m *MagpieMonitor) FetchQuotas(ctx context.Context, baseURL, apiKey string,
 
 	cards := make([]MagpieQuotaCard, 0, len(payload.Data))
 	for _, item := range payload.Data {
+		disabled := item.Disabled
+		if item.Enabled != nil && !*item.Enabled {
+			disabled = true
+		}
 		card := MagpieQuotaCard{
 			Provider:     strings.ToLower(strings.TrimSpace(item.Provider)),
 			Name:         strings.TrimSpace(item.Name),
 			Kind:         strings.ToLower(strings.TrimSpace(item.Kind)),
 			Plan:         strings.TrimSpace(item.Plan),
 			Pin:          strings.TrimSpace(item.Pin),
+			Error:        strings.TrimSpace(item.Error),
+			Disabled:     disabled,
 			ReadAt:       parseOptionalTime(item.ReadAt),
 			LastServedAt: parseOptionalTime(item.LastServedAt),
 		}
@@ -538,9 +595,9 @@ func (m *MagpieMonitor) CachedCatalog(baseURL string) (map[string]MagpieModel, b
 	return nil, false
 }
 
-// FetchCatalog queries GET /v1/models on baseURL (cached 30s) so pricing and routing-group
-// owned_by resolution never perform redundant per-call HTTP round-trips.
-func (m *MagpieMonitor) FetchCatalog(ctx context.Context, baseURL, apiKey string, refresh bool) (map[string]MagpieModel, error) {
+// FetchCatalog queries GET /v1/models on baseURL (cached 30s, including negative lookups) so pricing
+// and routing-group owned_by resolution never perform redundant per-call HTTP round-trips.
+func (m *MagpieMonitor) FetchCatalog(ctx context.Context, baseURL, apiKey string, isMagpie, refresh bool) (map[string]MagpieModel, error) {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" {
 		return nil, fmt.Errorf("empty base_url")
@@ -564,15 +621,27 @@ func (m *MagpieMonitor) FetchCatalog(ctx context.Context, baseURL, apiKey string
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+magpieMonitorAuthToken(base, apiKey))
+	authTok := strings.TrimSpace(apiKey)
+	if isMagpie {
+		authTok = magpieMonitorAuthToken(base, apiKey)
+	}
+	if authTok != "" {
+		req.Header.Set("Authorization", "Bearer "+authTok)
+	}
 	req.Header.Set("User-Agent", "SmashMem/0.1")
 
 	resp, err := m.client.Do(req)
 	if err != nil {
+		m.mu.Lock()
+		m.catalog[base] = cachedMagpieCatalog{models: nil, fetchedAt: time.Now()}
+		m.mu.Unlock()
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		m.mu.Lock()
+		m.catalog[base] = cachedMagpieCatalog{models: nil, fetchedAt: time.Now()}
+		m.mu.Unlock()
 		return nil, fmt.Errorf("models http %d", resp.StatusCode)
 	}
 

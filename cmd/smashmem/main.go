@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -664,20 +665,26 @@ func execLLMLimit(opts cliOpts, args []string, w io.Writer) error {
 	window := fs.String("window", "", "Budget window: off | 5h | day | week | month")
 	tokensRaw := fs.String("tokens", "", "Token ceiling for window (e.g. 500000, 500k, 2m; 0 clears)")
 	costRaw := fs.String("cost", "", "USD ceiling for window (e.g. 2.50; 0 clears)")
-	stopPct := fs.Int("stop-at-pct", -1, "Magpie subscription window stop-loss % (0..100; 0 clears)")
-	provider := fs.String("provider", "__unset__", "Magpie subscription provider filter (\"\", \"any\", or provider id)")
+	stopPct := fs.Int("stop-at-pct", 0, "Magpie subscription window stop-loss % (0..100; 0 clears)")
+	provider := fs.String("provider", "", "Magpie subscription provider filter (\"\", \"any\", or provider id)")
 	off := fs.Bool("off", false, "Disable all LLM budget guardrails")
 	jsonFlag := fs.Bool("json", false, "Emit raw JSON output")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	mutating := *off || *window != "" || *tokensRaw != "" || *costRaw != "" || *stopPct >= 0 || *provider != "__unset__"
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+	mutating := *off || setFlags["window"] || setFlags["tokens"] || setFlags["cost"] || setFlags["stop-at-pct"] || setFlags["provider"]
 	if !mutating {
 		return execLLMUsage(cliOpts{apiURL: opts.apiURL, rawJSON: opts.rawJSON || *jsonFlag}, []string{"--period", "today"}, w)
 	}
+	if setFlags["stop-at-pct"] && (*stopPct < 0 || *stopPct > 100) {
+		return fmt.Errorf("invalid --stop-at-pct %d (must be between 0 and 100)", *stopPct)
+	}
 
-	// Merge onto existing config.LLM.Limits so orthogonal flags (--window off vs --stop-at-pct) preserve sibling fields.
 	cfgRes, err := callAPI(opts, http.MethodGet, "/api/v1/config", nil)
 	if err != nil {
 		return err
@@ -697,33 +704,36 @@ func execLLMLimit(opts cliOpts, args []string, w io.Writer) error {
 			QuotaProvider:   "",
 		}
 	} else {
-		if *window != "" {
+		if setFlags["window"] {
 			lim.Window = *window
 		}
-		if *tokensRaw != "" {
+		if setFlags["tokens"] {
 			tok, perr := parseHumanTokensCLI(*tokensRaw)
 			if perr != nil {
 				return perr
 			}
 			lim.MaxTokens = tok
 		}
-		if *costRaw != "" {
+		if setFlags["cost"] {
 			usd, perr := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(*costRaw), "$"), 64)
-			if perr != nil || usd < 0 {
+			if perr != nil || math.IsNaN(usd) || math.IsInf(usd, 0) || usd < 0 {
 				return fmt.Errorf("invalid --cost %q", *costRaw)
 			}
 			lim.MaxCostUSD = usd
 		}
-		if *stopPct >= 0 {
+		if setFlags["stop-at-pct"] {
 			lim.StopAtWindowPct = *stopPct
 		}
-		if *provider != "__unset__" {
+		if setFlags["provider"] {
 			lim.QuotaProvider = *provider
 		}
-		lim = lim.Normalize()
-		if lim.Window != "off" && lim.Window == "" {
+		// If user passes a positive --tokens or --cost without --window after a previous --off / Window="off",
+		// automatically re-enable the default daily periodic window.
+		if !setFlags["window"] && (lim.Window == "off" || lim.Window == "") &&
+			((setFlags["tokens"] && lim.MaxTokens > 0) || (setFlags["cost"] && lim.MaxCostUSD > 0)) {
 			lim.Window = "day"
 		}
+		lim = lim.Normalize()
 		lim.Enabled = (lim.Window != "off" && (lim.MaxTokens > 0 || lim.MaxCostUSD > 0)) || lim.StopAtWindowPct > 0
 	}
 
@@ -762,7 +772,7 @@ func parseHumanTokensCLI(raw string) (int64, error) {
 		s = strings.TrimSpace(strings.TrimSuffix(s, "m"))
 	}
 	val, err := strconv.ParseFloat(s, 64)
-	if err != nil || val < 0 {
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 || val*mult > float64(math.MaxInt64/2) {
 		return 0, fmt.Errorf("invalid token limit %q", raw)
 	}
 	return int64(val * mult), nil
@@ -901,18 +911,16 @@ func runLLMFeynman(ctx context.Context, cfg config.Config, opts cliOpts, args []
 	defer pg.Stop()
 
 	s := store.New(pg.Pool(), cfg.Scope)
-	var hasSchema bool
-	_ = pg.Pool().QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM information_schema.columns
-		WHERE table_schema='public' AND table_name='sm_memory_meta' AND column_name='workspace'
-	)`).Scan(&hasSchema)
-	if !hasSchema {
-		if err := s.Migrate(ctx); err != nil {
-			fatalf("llm feynman migrate: %v", err)
-		}
+	if err := s.Migrate(ctx); err != nil {
+		fatalf("llm feynman migrate: %v", err)
 	}
 	imp := importers.NewManager(s, cfg.Sources)
 	llmSvc := llm.New(s, cfg.LLM)
+	if cfg.LLM.Enabled {
+		if applied, _, aerr := llmSvc.ApplyConfigWithLimits(ctx, cfg.LLM); aerr == nil {
+			cfg.LLM = applied
+		}
+	}
 
 	rep, err := daemon.RunFeynmanBackfill(ctx, s, imp, llmSvc, daemon.FeynmanOptions{
 		Sources:        sources,

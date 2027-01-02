@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/buildsense-ai/pledge-mem/pgstore"
 	"github.com/buildsense-ai/pledge-mem/pgstore/pgtest"
@@ -409,5 +410,357 @@ func TestLLMBudgetGuardDeferralAndLatch(t *testing.T) {
 	propsRecovered, derr := svc.DistillThread(ctx, "pi:th-2")
 	if derr != nil || len(propsRecovered) != 1 {
 		t.Fatalf("expected deferred pi:th-2 to distill after latch recovery, got len=%d err=%v", len(propsRecovered), derr)
+	}
+}
+
+func TestReviewFix2ColdStartAndOpenAICatalogPricing(t *testing.T) {
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+	ctx := context.Background()
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srvPG.Stop)
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	s := store.New(pool, "fix2-cold-pricing")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mem, _ := s.AddMemory(ctx, store.AddMemoryInput{Doc: "mem-f2", Title: "Fix2", Body: "Catalog pricing test"})
+
+	var modelsAuth atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			modelsAuth.Store(r.Header.Get("Authorization"))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{
+						"id": "priced/model",
+						"pricing": map[string]any{
+							"prompt":     "0.00001",
+							"completion": "0.00002",
+						},
+					},
+					{
+						"id": "unpriced/local-llama",
+					},
+				},
+			})
+		case "/v1/chat/completions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "priced/model",
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": "Answer citing " + mem.ID}},
+				},
+				"usage": map[string]any{
+					"prompt_tokens":     1000,
+					"completion_tokens": 500,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	// 1. Cold-started non-Magpie OpenAI-Compatible service (like daemon.Start / feynman) with NO limits yet must still pass its real APIKey to /v1/models and record cost_usd > 0!
+	svc := llm.New(s, config.LLMConfig{
+		Enabled:  true,
+		Provider: "openai",
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-openrouter-real",
+		Model:    "priced/model",
+	})
+	if _, err := svc.Ask(ctx, "Cold start cost?", mem.ID); err != nil {
+		t.Fatalf("Ask: %v", err)
+	}
+	if got, _ := modelsAuth.Load().(string); got != "Bearer sk-openrouter-real" {
+		t.Fatalf("expected /v1/models on OpenAI-Compatible loopback proxy to receive Bearer sk-openrouter-real, got %q", got)
+	}
+	snap, _ := svc.Usage(ctx, "5h", false)
+	if !snap.Totals.Priced || snap.Totals.CostUSD < 0.019 {
+		t.Fatalf("expected cold-start OpenAI-Compatible call to compute $0.02 from /v1/models pricing, got %+v", snap.Totals)
+	}
+
+	// 2. Enabling a $0.01 5h USD cap AFTER the cold-start call must immediately see the $0.02 already spent and block!
+	if _, _, err := svc.ApplyConfigWithLimits(ctx, config.LLMConfig{
+		Enabled:  true,
+		Provider: "openai",
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-openrouter-real",
+		Model:    "priced/model",
+		Limits:   config.LLMLimitsConfig{Enabled: true, Window: "5h", MaxCostUSD: 0.01},
+	}); err != nil {
+		t.Fatalf("ApplyConfigWithLimits priced/model: %v", err)
+	}
+	if _, err := svc.Ask(ctx, "Should trip 5h USD cap", mem.ID); !errors.Is(err, llm.ErrLLMBudgetExceeded) {
+		t.Fatalf("expected 5h USD cap to trip against prior cold-start spend, got %v", err)
+	}
+
+	// 3. Selecting unpriced/local-llama from the SAME catalog must reject MaxCostUSD > 0!
+	if _, _, err := svc.ApplyConfigWithLimits(ctx, config.LLMConfig{
+		Enabled:  true,
+		Provider: "openai",
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-openrouter-real",
+		Model:    "unpriced/local-llama",
+		Limits:   config.LLMLimitsConfig{Enabled: true, Window: "day", MaxCostUSD: 1.0},
+	}); err == nil {
+		t.Fatalf("expected unpriced/local-llama to reject MaxCostUSD > 0 even when sibling models have pricing")
+	}
+}
+
+func TestReviewFix4ConcurrentWorkerDoesNotClearNewer429Latch(t *testing.T) {
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+	ctx := context.Background()
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srvPG.Stop)
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	s := store.New(pool, "fix4-latch-race")
+	_ = s.Migrate(ctx)
+	mem, _ := s.AddMemory(ctx, store.AddMemoryInput{Doc: "mem-f4", Title: "Fix4", Body: "Concurrent latch test"})
+
+	workerAEntered := make(chan struct{})
+	releaseWorkerA := make(chan struct{})
+	var reqNum atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqNum.Add(1)
+		if n == 1 {
+			close(workerAEntered)
+			<-releaseWorkerA
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": "ok " + mem.ID}}},
+			})
+			return
+		}
+		w.Header().Set("Retry-After", "300")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	svc := llm.New(s, config.LLMConfig{
+		Enabled:  true,
+		Provider: "openai",
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-test",
+		Model:    "gpt-4o-mini",
+	})
+
+	doneA := make(chan error, 1)
+	go func() {
+		_, aerr := svc.RefreshWorkingMemory(ctx, "2027-01-01")
+		doneA <- aerr
+	}()
+	<-workerAEntered
+	time.Sleep(15 * time.Millisecond)
+
+	// Worker B starts after Worker A and hits HTTP 429, latching cooldown.
+	if _, berr := svc.RefreshWorkingMemory(ctx, "2027-01-02"); !errors.Is(berr, llm.ErrLLMBudgetExceeded) {
+		t.Fatalf("expected Worker B 429, got %v", berr)
+	}
+	// Now release older Worker A (HTTP 200): it started BEFORE the 429, so it must NOT clear the active latch!
+	close(releaseWorkerA)
+	if aerr := <-doneA; aerr != nil {
+		t.Fatalf("Worker A error: %v", aerr)
+	}
+	if st := svc.Status(); st["budget_tripped"] != true {
+		t.Fatalf("older in-flight Worker A wiped out newer 429 cooldown latch: status=%+v", st)
+	}
+}
+
+func TestReviewFix5QuickStatusReflects5hAndMidnightRollover(t *testing.T) {
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+	ctx := context.Background()
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srvPG.Stop)
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	s := store.New(pool, "fix5-quick-status")
+	_ = s.Migrate(ctx)
+
+	_ = s.RecordLLMUsage(ctx, store.LLMUsageEntry{
+		TaskKind:     "distill",
+		Provider:     "openai",
+		Model:        "gpt-4o-mini",
+		Status:       "ok",
+		InputTokens:  800,
+		OutputTokens: 400,
+		CreatedAt:    time.Now().Add(-1 * time.Hour),
+	})
+
+	svc := llm.New(s, config.LLMConfig{
+		Enabled:  true,
+		Provider: "openai",
+		BaseURL:  "http://127.0.0.1:9/v1",
+		APIKey:   "sk-test",
+		Model:    "gpt-4o-mini",
+		Limits: config.LLMLimitsConfig{
+			Enabled:   true,
+			Window:    "5h",
+			MaxTokens: 1000,
+		},
+	})
+	st := svc.Status()
+	if st["budget_tripped"] != true || st["budget_reason"] != "max_tokens" {
+		t.Fatalf("expected Status() to report 5h max_tokens trip without being overwritten to false, got %+v", st)
+	}
+}
+
+func TestReviewFix6TimezoneMidnightAndRollingResetBounds(t *testing.T) {
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+	ctx := context.Background()
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srvPG.Stop)
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	s := store.New(pool, "fix6-tz-rolling")
+	_ = s.Migrate(ctx)
+
+	callTime := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	_ = s.RecordLLMUsage(ctx, store.LLMUsageEntry{
+		TaskKind:     "distill",
+		Provider:     "openai",
+		Model:        "gpt-4o-mini",
+		Status:       "ok",
+		InputTokens:  1000,
+		OutputTokens: 500,
+		CreatedAt:    callTime,
+	})
+
+	// Rolling 7d/week cap tripped today must NOT claim it resets tonight at midnight (within <25h); it ages out ~7 days after callTime!
+	svc := llm.New(s, config.LLMConfig{
+		Enabled:  true,
+		Provider: "openai",
+		BaseURL:  "http://127.0.0.1:9/v1",
+		APIKey:   "sk-test",
+		Model:    "gpt-4o-mini",
+		Limits: config.LLMLimitsConfig{
+			Enabled:   true,
+			Window:    "week",
+			MaxTokens: 1000,
+		},
+	})
+	snap, err := svc.Usage(ctx, "7d", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Budget.Tripped {
+		t.Fatalf("expected week budget tripped")
+	}
+	if !snap.Budget.ResetsAt.IsZero() && snap.Budget.ResetsAt.Sub(callTime) < 6*24*time.Hour {
+		t.Fatalf("weekly budget claimed premature midnight reset %v (callTime=%v)", snap.Budget.ResetsAt, callTime)
+	}
+}
+
+func TestReviewFix8QuotaPoolingExcludesErroredAccountAndMultiWindowReset(t *testing.T) {
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+	ctx := context.Background()
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srvPG.Stop)
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	s := store.New(pool, "fix8-quota-error")
+	_ = s.Migrate(ctx)
+	mem, _ := s.AddMemory(ctx, store.AddMemoryInput{Doc: "mem-f8", Title: "Fix8", Body: "Quota error test"})
+
+	shortReset := time.Now().Add(30 * time.Minute).UTC().Truncate(time.Second)
+	longReset := time.Now().Add(5 * 24 * time.Hour).UTC().Truncate(time.Second)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "auto/gpt-6-luna", "owned_by": "codex"},
+				},
+			})
+		case "/v1/magpie/usage":
+			_ = json.NewEncoder(w).Encode(map[string]any{"period": "today", "agents": []any{}})
+		case "/v1/magpie/quotas":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object": "list",
+				"data": []map[string]any{
+					{
+						// Account #1 tripped BOTH 5h (30m reset) and weekly (5d reset) -> cannot recover until longReset!
+						"provider":     "codex",
+						"name":         "ChatGPT #1",
+						"kind":         "subscription",
+						"pin":          "codex/1",
+						"lastServedAt": time.Now().UTC().Format(time.RFC3339),
+						"windows": []map[string]any{
+							{"name": "5 hours", "used": 85, "remaining": 15, "resetsAt": shortReset.Format(time.RFC3339)},
+							{"name": "weekly", "used": 92, "remaining": 8, "resetsAt": longReset.Format(time.RFC3339)},
+						},
+					},
+					{
+						// Account #2 has 0% used, BUT has an auth error -> must NOT count as healthy failover capacity!
+						"provider": "codex",
+						"name":     "ChatGPT #2 (expired)",
+						"kind":     "subscription",
+						"pin":      "codex/2",
+						"error":    "oauth token expired",
+						"windows": []map[string]any{
+							{"name": "5 hours", "used": 0, "remaining": 100, "resetsAt": shortReset.Format(time.RFC3339)},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	svc := llm.New(s, config.LLMConfig{
+		Enabled:  true,
+		Provider: "magpie",
+		BaseURL:  ts.URL + "/v1",
+		APIKey:   "magpie",
+		Model:    "auto/gpt-6-luna",
+		Limits: config.LLMLimitsConfig{
+			Enabled:         true,
+			Window:          "off",
+			StopAtWindowPct: 80,
+		},
+	})
+	_, askErr := svc.Ask(ctx, "Should trip despite errored account #2", mem.ID)
+	var berr *llm.BudgetExceededError
+	if !errors.As(askErr, &berr) {
+		t.Fatalf("expected BudgetExceededError when healthy account #1 is >=80%% and account #2 has error, got %v", askErr)
+	}
+	if !berr.ResetsAt.Equal(longReset) {
+		t.Fatalf("expected account recovery at max tripped window %v, got %v", longReset, berr.ResetsAt)
 	}
 }

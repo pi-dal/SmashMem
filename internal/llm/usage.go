@@ -94,6 +94,23 @@ func isMagpieConfig(cfg config.LLMConfig) bool {
 	return strings.Contains(strings.ToLower(cfg.BaseURL), ":3425")
 }
 
+func effectiveAuthKey(cfg config.LLMConfig) string {
+	if isMagpieConfig(cfg) {
+		if mk := strings.TrimSpace(cfg.MagpieAPIKey); mk != "" {
+			return mk
+		}
+		if k := strings.TrimSpace(cfg.APIKey); k != "" {
+			return k
+		}
+		return "magpie"
+	}
+	k := strings.TrimSpace(cfg.APIKey)
+	if strings.HasPrefix(k, "sk-magpie-key-") && !isLoopbackURL(cfg.BaseURL) {
+		return ""
+	}
+	return k
+}
+
 func normalizeUsageViewPeriod(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "5h":
@@ -108,24 +125,24 @@ func normalizeUsageViewPeriod(raw string) string {
 }
 
 func startOfLocalDay(now time.Time) time.Time {
-	loc := now.Location()
-	y, m, d := now.In(loc).Date()
-	return time.Date(y, m, d, 0, 0, 0, 0, loc)
+	localNow := now.In(time.Local)
+	y, m, d := localNow.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.Local)
 }
 
-func windowBounds(window string, now time.Time) (since time.Time, resetsAt time.Time) {
+func windowBounds(window string, now time.Time) (since time.Time, calendarReset time.Time, rollingDur time.Duration) {
 	switch strings.ToLower(strings.TrimSpace(window)) {
 	case "5h":
-		return now.Add(-5 * time.Hour), time.Time{}
+		return now.Add(-5 * time.Hour), time.Time{}, 5 * time.Hour
 	case "week", "7d":
 		today := startOfLocalDay(now)
-		return today.AddDate(0, 0, -6), today.AddDate(0, 0, 1)
+		return today.AddDate(0, 0, -6), time.Time{}, 7 * 24 * time.Hour
 	case "month", "30d":
 		today := startOfLocalDay(now)
-		return today.AddDate(0, 0, -29), today.AddDate(0, 0, 1)
+		return today.AddDate(0, 0, -29), time.Time{}, 30 * 24 * time.Hour
 	default: // "day" | "today"
 		today := startOfLocalDay(now)
-		return today, today.AddDate(0, 0, 1)
+		return today, today.AddDate(0, 0, 1), 0
 	}
 }
 
@@ -143,23 +160,20 @@ func viewPeriodSince(period string, now time.Time) time.Time {
 }
 
 func (svc *Service) endpointSupportsPricing(ctx context.Context, cfg config.LLMConfig) bool {
-	if isMagpieConfig(cfg) {
-		return true
-	}
+	isMP := isMagpieConfig(cfg)
 	if strings.TrimSpace(cfg.BaseURL) == "" {
-		return false
+		return isMP
 	}
-	cat, err := svc.magpie.FetchCatalog(ctx, cfg.BaseURL, cfg.APIKey, false)
+	cat, err := svc.magpie.FetchCatalog(ctx, cfg.BaseURL, effectiveAuthKey(cfg), isMP, false)
 	if err != nil || len(cat) == 0 {
-		return false
+		return isMP
 	}
-	if mm, ok := cat[strings.TrimSpace(cfg.Model)]; ok && mm.Pricing.HasPricing {
+	modelID := strings.TrimSpace(cfg.Model)
+	if mm, ok := cat[modelID]; ok {
+		return mm.Pricing.HasPricing
+	}
+	if isMP {
 		return true
-	}
-	for _, mm := range cat {
-		if mm.Pricing.HasPricing {
-			return true
-		}
 	}
 	return false
 }
@@ -170,20 +184,27 @@ func (svc *Service) ApplyConfigWithLimits(ctx context.Context, next config.LLMCo
 	next.Limits = next.Limits.Normalize()
 	if next.Limits.PeriodicActive() && next.Limits.MaxCostUSD > 0 {
 		if !svc.endpointSupportsPricing(ctx, next) {
-			return next, false, fmt.Errorf("USD limit requires a priced gateway such as Magpie; use Token limit for unpriced OpenAI-compatible endpoints")
+			return next, false, fmt.Errorf("USD limit requires a priced model/gateway such as Magpie; use Token limit for unpriced endpoints")
 		}
 	}
 
 	synced := false
-	if isMagpieConfig(next) && next.Enabled && strings.TrimSpace(next.BaseURL) != "" {
-		_, _ = svc.magpie.FetchCatalog(ctx, next.BaseURL, next.APIKey, false)
-		keyID, apiKey, _, kerr := EnsureMagpieGatewayKey(ctx, next.BaseURL, next.MagpieKeyID, next.APIKey)
+	isMP := isMagpieConfig(next)
+	if isMP && next.Enabled && strings.TrimSpace(next.BaseURL) != "" {
+		curManagedSecret := strings.TrimSpace(next.MagpieAPIKey)
+		if curManagedSecret == "" && strings.HasPrefix(strings.TrimSpace(next.APIKey), "sk-magpie-key-") {
+			curManagedSecret = strings.TrimSpace(next.APIKey)
+		}
+		if curManagedSecret == "" {
+			curManagedSecret = strings.TrimSpace(next.APIKey)
+		}
+		keyID, secret, _, kerr := EnsureMagpieGatewayKey(ctx, next.BaseURL, next.MagpieKeyID, curManagedSecret)
 		if kerr == nil {
-			if keyID != "" {
-				next.MagpieKeyID = keyID
-			}
-			if apiKey != "" {
-				next.APIKey = apiKey
+			next.MagpieKeyID = keyID
+			if strings.HasPrefix(secret, "sk-magpie-key-") {
+				next.MagpieAPIKey = secret
+			} else if keyID == "" {
+				next.MagpieAPIKey = ""
 			}
 		}
 		if next.MagpieKeyID != "" {
@@ -194,8 +215,8 @@ func (svc *Service) ApplyConfigWithLimits(ctx context.Context, next config.LLMCo
 	}
 
 	svc.UpdateConfig(next)
-	if isMagpieConfig(next) && next.Enabled && strings.TrimSpace(next.BaseURL) != "" {
-		_, _ = svc.magpie.FetchCatalog(ctx, next.BaseURL, next.APIKey, false)
+	if next.Enabled && strings.TrimSpace(next.BaseURL) != "" {
+		_, _ = svc.magpie.FetchCatalog(ctx, next.BaseURL, effectiveAuthKey(next), isMP, false)
 	}
 	svc.mu.Lock()
 	svc.magpieLimitSynced = synced
@@ -203,18 +224,25 @@ func (svc *Service) ApplyConfigWithLimits(ctx context.Context, next config.LLMCo
 	return next, synced, nil
 }
 
-func (svc *Service) setLatch(until time.Time, msg string) {
+func (svc *Service) setLatch(now, until time.Time, msg string) {
 	svc.mu.Lock()
 	defer svc.mu.Unlock()
+	svc.latchSetAt = now
 	svc.latchUntil = until
 	svc.latchMessage = msg
 }
 
-func (svc *Service) clearLatch() {
+func (svc *Service) clearLatchIfAfter(reqStartedAt time.Time) {
 	svc.mu.Lock()
 	defer svc.mu.Unlock()
-	svc.latchUntil = time.Time{}
-	svc.latchMessage = ""
+	if svc.latchUntil.IsZero() {
+		return
+	}
+	if svc.latchSetAt.IsZero() || !reqStartedAt.Before(svc.latchSetAt) {
+		svc.latchSetAt = time.Time{}
+		svc.latchUntil = time.Time{}
+		svc.latchMessage = ""
+	}
 }
 
 func (svc *Service) activeLatch(now time.Time) (bool, time.Time, string) {
@@ -278,7 +306,7 @@ func evaluateQuotaWindowStop(
 	byProvider := map[string][]MagpieQuotaCard{}
 	var providerOrder []string
 	for _, c := range cards {
-		if len(c.Windows) == 0 || c.Provider == "" {
+		if len(c.Windows) == 0 || c.Provider == "" || c.Disabled || c.Error != "" {
 			continue
 		}
 		if target == "any" {
@@ -299,10 +327,13 @@ func evaluateQuotaWindowStop(
 		hasHealthyAccount := false
 		var provMaxUsed float64
 		var provWinName string
-		var provEarliestReset time.Time
+		var provEarliestAccountRecovery time.Time
 
 		for _, acct := range accts {
 			acctTripped := false
+			var acctLatestTrippedReset time.Time
+			acctMissingReset := false
+
 			for _, w := range acct.Windows {
 				if w.UsedPct > maxUsed {
 					maxUsed = w.UsedPct
@@ -314,22 +345,29 @@ func evaluateQuotaWindowStop(
 						provMaxUsed = w.UsedPct
 						provWinName = fmt.Sprintf("%s (%s)", acct.Name, w.Name)
 					}
-					if !w.ResetsAt.IsZero() && (provEarliestReset.IsZero() || w.ResetsAt.Before(provEarliestReset)) {
-						provEarliestReset = w.ResetsAt
+					// An account with multiple tripped windows cannot recover until ALL of its tripped windows reset.
+					if w.ResetsAt.IsZero() {
+						acctMissingReset = true
+					} else if w.ResetsAt.After(acctLatestTrippedReset) {
+						acctLatestTrippedReset = w.ResetsAt
 					}
 				}
 			}
 			if !acctTripped {
 				hasHealthyAccount = true
+			} else if !acctMissingReset && !acctLatestTrippedReset.IsZero() {
+				if provEarliestAccountRecovery.IsZero() || acctLatestTrippedReset.Before(provEarliestAccountRecovery) {
+					provEarliestAccountRecovery = acctLatestTrippedReset
+				}
 			}
 		}
 
 		if stopPct > 0 && len(accts) > 0 && !hasHealthyAccount {
 			reasonMsg := fmt.Sprintf("Magpie subscription window %s reached %.0f%% (stop-loss %d%%)", provWinName, provMaxUsed, stopPct)
-			if !provEarliestReset.IsZero() {
-				reasonMsg += fmt.Sprintf("; resets at %s", provEarliestReset.In(time.Local).Format("15:04"))
+			if !provEarliestAccountRecovery.IsZero() {
+				reasonMsg += fmt.Sprintf("; resets at %s", provEarliestAccountRecovery.In(time.Local).Format("15:04"))
 			}
-			return maxUsed, activeLabel, true, reasonMsg, provEarliestReset
+			return maxUsed, activeLabel, true, reasonMsg, provEarliestAccountRecovery
 		}
 	}
 	return maxUsed, activeLabel, false, "", time.Time{}
@@ -338,23 +376,26 @@ func evaluateQuotaWindowStop(
 func (svc *Service) evaluateBudget(ctx context.Context, cfg config.LLMConfig, taskKind string, refresh bool) (BudgetStatus, *BudgetExceededError) {
 	now := time.Now()
 	lim := cfg.Limits.Normalize()
+	isMP := isMagpieConfig(cfg)
+	authKey := effectiveAuthKey(cfg)
+
 	svc.mu.RLock()
 	limitSynced := svc.magpieLimitSynced
 	svc.mu.RUnlock()
 
-	pricedAvail := isMagpieConfig(cfg)
-	if !pricedAvail && taskKind == "status" {
-		if cat, ok := svc.magpie.CachedCatalog(cfg.BaseURL); ok {
-			for _, mm := range cat {
-				if mm.Pricing.HasPricing {
-					pricedAvail = true
-					break
-				}
+	pricedAvail := isMP
+	if taskKind == "status" {
+		if cat, ok := svc.magpie.CachedCatalog(cfg.BaseURL); ok && len(cat) > 0 {
+			if mm, found := cat[strings.TrimSpace(cfg.Model)]; found {
+				pricedAvail = mm.Pricing.HasPricing
+			} else if !isMP {
+				pricedAvail = false
 			}
 		} else if refresh {
 			pricedAvail = svc.endpointSupportsPricing(ctx, cfg)
 		}
 	}
+
 	winName := lim.Window
 	if winName == "" {
 		winName = "day"
@@ -371,31 +412,59 @@ func (svc *Service) evaluateBudget(ctx context.Context, cfg config.LLMConfig, ta
 		MagpieLimitSynced: limitSynced,
 	}
 
-	// 1. Evaluate periodic Token / USD ceiling when active (or compute current window usage when limits exist).
+	// 1. Evaluate periodic Token / USD ceiling using Magpie `since` when available so windows align across TZ.
 	checkWindow := winName
 	if checkWindow == "off" {
 		checkWindow = "day"
 	}
-	since, resetsAt := windowBounds(checkWindow, now)
-	if svc.store != nil {
-		if local, err := svc.store.QueryLLMUsage(ctx, since); err == nil {
-			st.UsedTokens = local.TotalTokens
-			st.UsedCostUSD = local.CostUSD
-		}
-	}
-	if isMagpieConfig(cfg) && checkWindow != "5h" && (lim.PeriodicActive() || taskKind == "status") {
-		if mp, found, err := svc.magpie.FetchUsage(ctx, cfg.BaseURL, cfg.APIKey, checkWindow, refresh); err == nil && found {
-			if mp.TotalTokens > st.UsedTokens {
-				st.UsedTokens = mp.TotalTokens
-			}
-			if mp.CostUSD > st.UsedCostUSD {
-				st.UsedCostUSD = mp.CostUSD
+	since, calendarReset, rollingDur := windowBounds(checkWindow, now)
+	var mpUsage MagpieAgentUsage
+	mpFound := false
+	if isMP && checkWindow != "5h" && (lim.PeriodicActive() || taskKind == "status") {
+		if mp, found, err := svc.magpie.FetchUsage(ctx, cfg.BaseURL, authKey, checkWindow, refresh); err == nil && found {
+			mpUsage = mp
+			mpFound = true
+			if !mp.Since.IsZero() {
+				since = mp.Since
 			}
 		}
 	}
 
+	var localTokens int64
+	var localCost float64
+	if svc.store != nil {
+		if local, err := svc.store.QueryLLMUsage(ctx, since); err == nil {
+			localTokens = local.TotalTokens
+			localCost = local.CostUSD
+			st.UsedTokens = localTokens
+			st.UsedCostUSD = localCost
+		}
+	}
+	if mpFound {
+		if mpUsage.TotalTokens > st.UsedTokens {
+			st.UsedTokens = mpUsage.TotalTokens
+		}
+		if mpUsage.CostUSD > st.UsedCostUSD {
+			st.UsedCostUSD = mpUsage.CostUSD
+		}
+	}
+
+	computeReset := func() time.Time {
+		if !calendarReset.IsZero() {
+			return calendarReset
+		}
+		if rollingDur > 0 && svc.store != nil {
+			localTripped := (lim.MaxTokens > 0 && localTokens >= lim.MaxTokens) || (lim.MaxCostUSD > 0 && localCost+1e-12 >= lim.MaxCostUSD)
+			if localTripped {
+				return svc.store.RollingWindowResetTime(ctx, since, rollingDur, lim.MaxTokens, lim.MaxCostUSD)
+			}
+		}
+		return time.Time{}
+	}
+
 	if lim.PeriodicActive() {
 		if lim.MaxTokens > 0 && st.UsedTokens >= lim.MaxTokens {
+			resetsAt := computeReset()
 			msg := fmt.Sprintf("LLM %s token limit reached (%d / %d tokens) — adjust in Settings › AI Models", lim.Window, st.UsedTokens, lim.MaxTokens)
 			st.Tripped = true
 			st.TripReason = "max_tokens"
@@ -404,6 +473,7 @@ func (svc *Service) evaluateBudget(ctx context.Context, cfg config.LLMConfig, ta
 			return st, &BudgetExceededError{Reason: "max_tokens", Message: msg, ResetsAt: resetsAt}
 		}
 		if lim.MaxCostUSD > 0 && st.UsedCostUSD+1e-12 >= lim.MaxCostUSD {
+			resetsAt := computeReset()
 			msg := fmt.Sprintf("LLM %s spend limit reached ($%.4f / $%.4f) — adjust in Settings › AI Models", lim.Window, st.UsedCostUSD, lim.MaxCostUSD)
 			st.Tripped = true
 			st.TripReason = "max_cost_usd"
@@ -414,10 +484,10 @@ func (svc *Service) evaluateBudget(ctx context.Context, cfg config.LLMConfig, ta
 	}
 
 	// 2. Evaluate Magpie subscription/plan window % stop-loss (independent of Window="off").
-	if isMagpieConfig(cfg) && ((lim.Enabled && lim.StopAtWindowPct > 0) || taskKind == "status") {
-		cards, qerr := svc.magpie.FetchQuotas(ctx, cfg.BaseURL, cfg.APIKey, refresh)
+	if isMP && ((lim.Enabled && lim.StopAtWindowPct > 0) || taskKind == "status") {
+		cards, qerr := svc.magpie.FetchQuotas(ctx, cfg.BaseURL, authKey, refresh)
 		if qerr == nil && len(cards) > 0 {
-			cat, _ := svc.magpie.FetchCatalog(ctx, cfg.BaseURL, cfg.APIKey, false)
+			cat, _ := svc.magpie.FetchCatalog(ctx, cfg.BaseURL, authKey, true, false)
 			maxUsed, label, tripped, msg, qReset := evaluateQuotaWindowStop(cfg, cards, cat, now)
 			st.MaxWindowUsedPct = maxUsed
 			st.ActiveWindowLabel = label
@@ -440,7 +510,6 @@ func (svc *Service) evaluateBudget(ctx context.Context, cfg config.LLMConfig, ta
 		st.TripReason = "upstream_rate_or_quota_limit"
 		st.TripMessage = lmsg
 		st.ResetsAt = until
-		// Manual Ask is allowed to probe live during an upstream-429 latch when local limits are not exceeded.
 		if taskKind != "ask" {
 			return st, &BudgetExceededError{Reason: "upstream_rate_or_quota_limit", Message: lmsg, ResetsAt: until}
 		}
@@ -455,10 +524,12 @@ func (svc *Service) Usage(ctx context.Context, period string, refresh bool) (Usa
 	normPeriod := normalizeUsageViewPeriod(period)
 	now := time.Now()
 	since := viewPeriodSince(normPeriod, now)
+	isMP := isMagpieConfig(cfg)
+	authKey := effectiveAuthKey(cfg)
 
 	provider := cfg.Provider
 	if provider == "" {
-		if isMagpieConfig(cfg) {
+		if isMP {
 			provider = "magpie"
 		} else {
 			provider = "openai"
@@ -471,6 +542,22 @@ func (svc *Service) Usage(ctx context.Context, period string, refresh bool) (Usa
 		Provider: provider,
 		Model:    cfg.Model,
 		Source:   "local",
+	}
+
+	var mpUsage MagpieAgentUsage
+	mpFound := false
+	if isMP && strings.TrimSpace(cfg.BaseURL) != "" {
+		_, _ = svc.magpie.FetchCatalog(ctx, cfg.BaseURL, authKey, true, refresh)
+		if normPeriod != "5h" {
+			if mp, found, err := svc.magpie.FetchUsage(ctx, cfg.BaseURL, authKey, normPeriod, refresh); err == nil && found {
+				mpUsage = mp
+				mpFound = true
+				if !mp.Since.IsZero() {
+					since = mp.Since
+					snap.Since = mp.Since
+				}
+			}
+		}
 	}
 
 	if svc.store != nil {
@@ -494,35 +581,28 @@ func (svc *Service) Usage(ctx context.Context, period string, refresh bool) (Usa
 		}
 	}
 
-	if isMagpieConfig(cfg) && strings.TrimSpace(cfg.BaseURL) != "" {
-		_, _ = svc.magpie.FetchCatalog(ctx, cfg.BaseURL, cfg.APIKey, refresh)
-		if normPeriod != "5h" {
-			if mp, found, err := svc.magpie.FetchUsage(ctx, cfg.BaseURL, cfg.APIKey, normPeriod, refresh); err == nil && found {
-				snap.Source = "magpie+local"
-				if !mp.Since.IsZero() {
-					snap.Since = mp.Since
-				}
-				snap.Totals.Calls = max(snap.Totals.Calls, mp.Calls)
-				snap.Totals.Errors = max(snap.Totals.Errors, mp.Errors)
-				snap.Totals.InputTokens = max(snap.Totals.InputTokens, mp.InputTokens)
-				snap.Totals.OutputTokens = max(snap.Totals.OutputTokens, mp.OutputTokens)
-				snap.Totals.CacheReadTokens = max(snap.Totals.CacheReadTokens, mp.CacheReadTokens)
-				snap.Totals.ReasoningTokens = max(snap.Totals.ReasoningTokens, mp.ReasoningTokens)
-				snap.Totals.TotalTokens = snap.Totals.InputTokens + snap.Totals.OutputTokens
-				if mp.CostUSD > snap.Totals.CostUSD {
-					snap.Totals.CostUSD = mp.CostUSD
-				}
-				if mp.Calls > 0 && mp.UnpricedCalls < mp.Calls {
-					snap.Totals.Priced = true
-				} else if mp.CostUSD > 0 {
-					snap.Totals.Priced = true
-				}
-				if mp.LastCallAt.After(snap.Totals.LastCallAt) {
-					snap.Totals.LastCallAt = mp.LastCallAt
-				}
-			}
+	if mpFound {
+		snap.Source = "magpie+local"
+		snap.Totals.Calls = max(snap.Totals.Calls, mpUsage.Calls)
+		snap.Totals.Errors = max(snap.Totals.Errors, mpUsage.Errors)
+		snap.Totals.InputTokens = max(snap.Totals.InputTokens, mpUsage.InputTokens)
+		snap.Totals.OutputTokens = max(snap.Totals.OutputTokens, mpUsage.OutputTokens)
+		snap.Totals.CacheReadTokens = max(snap.Totals.CacheReadTokens, mpUsage.CacheReadTokens)
+		snap.Totals.ReasoningTokens = max(snap.Totals.ReasoningTokens, mpUsage.ReasoningTokens)
+		snap.Totals.TotalTokens = snap.Totals.InputTokens + snap.Totals.OutputTokens
+		if mpUsage.CostUSD > snap.Totals.CostUSD {
+			snap.Totals.CostUSD = mpUsage.CostUSD
 		}
-		if cards, err := svc.magpie.FetchQuotas(ctx, cfg.BaseURL, cfg.APIKey, refresh); err == nil {
+		if (mpUsage.Calls > 0 && mpUsage.UnpricedCalls < mpUsage.Calls) || mpUsage.CostUSD > 0 {
+			snap.Totals.Priced = true
+		}
+		if mpUsage.LastCallAt.After(snap.Totals.LastCallAt) {
+			snap.Totals.LastCallAt = mpUsage.LastCallAt
+		}
+	}
+
+	if isMP && strings.TrimSpace(cfg.BaseURL) != "" {
+		if cards, err := svc.magpie.FetchQuotas(ctx, cfg.BaseURL, authKey, refresh); err == nil {
 			for _, c := range cards {
 				if len(c.Windows) > 0 {
 					snap.Quotas = append(snap.Quotas, c)
@@ -535,51 +615,113 @@ func (svc *Service) Usage(ctx context.Context, period string, refresh bool) (Usa
 	snap.Budget = budget
 
 	if normPeriod == "today" {
-		svc.updateQuickSummary(snap.Totals.TotalTokens, snap.Totals.CostUSD, budget.Tripped, budget.TripReason)
+		svc.updateQuickSummary(now, snap.Totals.TotalTokens, snap.Totals.CostUSD, budget.Tripped, budget.TripReason)
 	}
 	return snap, nil
 }
 
-func (svc *Service) updateQuickSummary(todayTokens int64, todayCost float64, tripped bool, reason string) {
+func (svc *Service) updateQuickSummary(now time.Time, todayTokens int64, todayCost float64, tripped bool, reason string) {
+	dayKey := startOfLocalDay(now).Format("2006-01-02")
 	svc.mu.Lock()
 	defer svc.mu.Unlock()
+	svc.quickDayKey = dayKey
 	svc.quickTodayTokens = todayTokens
 	svc.quickTodayCost = math.Max(0, todayCost)
 	svc.quickTripped = tripped
 	svc.quickTripReason = reason
-	svc.quickUpdatedAt = time.Now()
+	svc.quickUpdatedAt = now
 }
 
 func (svc *Service) refreshQuickFromLocal(ctx context.Context) {
-	if svc.store == nil {
-		return
-	}
 	now := time.Now()
-	local, err := svc.store.QueryLLMUsage(ctx, startOfLocalDay(now))
-	if err != nil {
-		return
-	}
+	todayStart := startOfLocalDay(now)
+	dayKey := todayStart.Format("2006-01-02")
 	cfg := svc.configSnapshot()
+	isMP := isMagpieConfig(cfg)
 	lim := cfg.Limits.Normalize()
-	tripped, _, _ := svc.activeLatch(now)
+
+	var todayTok int64
+	var todayCost float64
+	if svc.store != nil {
+		if localToday, err := svc.store.QueryLLMUsage(ctx, todayStart); err == nil {
+			todayTok = localToday.TotalTokens
+			todayCost = localToday.CostUSD
+		}
+	}
+	if isMP && svc.magpie != nil {
+		if mpToday, ok := svc.magpie.CachedUsage(cfg.BaseURL, "today"); ok {
+			if mpToday.TotalTokens > todayTok {
+				todayTok = mpToday.TotalTokens
+			}
+			if mpToday.CostUSD > todayCost {
+				todayCost = mpToday.CostUSD
+			}
+		}
+	}
+
+	tripped := false
 	reason := ""
-	if tripped {
-		reason = "upstream_rate_or_quota_limit"
-	} else if lim.PeriodicActive() && (lim.Window == "day" || lim.Window == "") {
-		if lim.MaxTokens > 0 && local.TotalTokens >= lim.MaxTokens {
+
+	// 1. Check active periodic window (5h, day, week, month) against local + warm Magpie cache.
+	if lim.PeriodicActive() {
+		since, _, _ := windowBounds(lim.Window, now)
+		usedTok := int64(0)
+		usedCost := 0.0
+		if isMP && svc.magpie != nil && lim.Window != "5h" {
+			if mpWin, ok := svc.magpie.CachedUsage(cfg.BaseURL, lim.Window); ok {
+				if !mpWin.Since.IsZero() {
+					since = mpWin.Since
+				}
+				usedTok = mpWin.TotalTokens
+				usedCost = mpWin.CostUSD
+			}
+		}
+		if svc.store != nil {
+			if localWin, err := svc.store.QueryLLMUsage(ctx, since); err == nil {
+				if localWin.TotalTokens > usedTok {
+					usedTok = localWin.TotalTokens
+				}
+				if localWin.CostUSD > usedCost {
+					usedCost = localWin.CostUSD
+				}
+			}
+		}
+		if lim.MaxTokens > 0 && usedTok >= lim.MaxTokens {
 			tripped = true
 			reason = "max_tokens"
-		} else if lim.MaxCostUSD > 0 && local.CostUSD+1e-12 >= lim.MaxCostUSD {
+		} else if lim.MaxCostUSD > 0 && usedCost+1e-12 >= lim.MaxCostUSD {
 			tripped = true
 			reason = "max_cost_usd"
 		}
 	}
-	svc.mu.Lock()
-	if local.TotalTokens > svc.quickTodayTokens {
-		svc.quickTodayTokens = local.TotalTokens
+
+	// 2. Check warm Magpie subscription window % cache if not already tripped.
+	if !tripped && isMP && lim.Enabled && lim.StopAtWindowPct > 0 && svc.magpie != nil {
+		if cards, ok := svc.magpie.CachedQuotas(cfg.BaseURL); ok && len(cards) > 0 {
+			cat, _ := svc.magpie.CachedCatalog(cfg.BaseURL)
+			if _, _, qTripped, _, _ := evaluateQuotaWindowStop(cfg, cards, cat, now); qTripped {
+				tripped = true
+				reason = "quota_window"
+			}
+		}
 	}
-	if local.CostUSD > svc.quickTodayCost {
-		svc.quickTodayCost = local.CostUSD
+
+	// 3. Check 429 cooldown latch.
+	if !tripped {
+		if latched, _, _ := svc.activeLatch(now); latched {
+			tripped = true
+			reason = "upstream_rate_or_quota_limit"
+		}
+	}
+
+	svc.mu.Lock()
+	if svc.quickDayKey != dayKey {
+		svc.quickDayKey = dayKey
+		svc.quickTodayTokens = todayTok
+		svc.quickTodayCost = todayCost
+	} else {
+		svc.quickTodayTokens = todayTok
+		svc.quickTodayCost = todayCost
 	}
 	svc.quickTripped = tripped
 	svc.quickTripReason = reason

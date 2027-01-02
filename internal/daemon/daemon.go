@@ -59,6 +59,12 @@ func Start(parentCtx context.Context, cfg config.Config, watch bool) (*Instance,
 		_ = imp.StartWatcher(ctx)
 	}
 	llmSvc := llm.New(s, cfg.LLM)
+	if cfg.LLM.Enabled {
+		if applied, _, err := llmSvc.ApplyConfigWithLimits(ctx, cfg.LLM); err == nil {
+			cfg.LLM = applied
+			_ = config.Save(cfg)
+		}
+	}
 	go func() {
 		_, _ = llmSvc.DrainPendingProposals(ctx)
 	}()

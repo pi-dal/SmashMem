@@ -850,7 +850,7 @@ func (a *application) refreshCurrentPage() {
 			a.wm = store.WorkingMemory{}
 			a.wmEditor = ""
 		}
-		go a.loadPageData(a.page, a.pageRequest)
+		go a.loadPageData(a.page, a.pageRequest, a.llmUsagePeriod)
 	case pageThreads:
 		a.refreshThreads()
 	case pageMemories:
@@ -862,7 +862,7 @@ func (a *application) refreshCurrentPage() {
 	case pageAgents:
 		a.refreshAgents()
 	default:
-		go a.loadPageData(a.page, a.pageRequest)
+		go a.loadPageData(a.page, a.pageRequest, a.llmUsagePeriod)
 	}
 }
 
@@ -896,7 +896,7 @@ func (a *application) refreshAgents() {
 	}()
 }
 
-func (a *application) loadPageData(p string, request uint64) {
+func (a *application) loadPageData(p string, request uint64, usagePeriod string) {
 	post := func(update func()) {
 		a.post(func() {
 			if request == a.pageRequest {
@@ -1003,6 +1003,7 @@ func (a *application) loadPageData(p string, request uint64) {
 			var cfg config.Config
 			if err := a.getJSON("/api/v1/config", &cfg); err == nil {
 				post(func() {
+					firstLoad := a.cfgView.HomeDir == ""
 					a.cfgView = cfg
 					a.llmEnabled = cfg.LLM.Enabled
 					a.llmProvider = cfg.LLM.Provider
@@ -1011,12 +1012,15 @@ func (a *application) loadPageData(p string, request uint64) {
 					a.llmKeyInput = cfg.LLM.APIKey
 					a.syncTokenIn = cfg.Sync.RemoteToken
 					a.syncLLMLimitInputs(cfg.LLM.Limits)
+					if firstLoad && cfg.LLM.Enabled && !strings.EqualFold(cfg.LLM.Provider, "magpie") && !strings.Contains(cfg.LLM.BaseURL, ":3425") {
+						a.aiModelTab = "OpenAI-Compatible"
+					}
 				})
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			period := a.llmUsagePeriod
+			period := usagePeriod
 			if period == "" {
 				period = "today"
 			}
@@ -2011,7 +2015,7 @@ func (a *application) sendAPIInspectorRequest() {
 		}
 		out := fmt.Sprintf("HTTP %d (%d ms)\n%s", resp.StatusCode, time.Since(start).Milliseconds(), pretty.String())
 		publish(out)
-		a.loadPageData(pageAPI, request)
+		a.loadPageData(pageAPI, request, "")
 	}()
 }
 

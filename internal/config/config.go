@@ -84,6 +84,7 @@ type LLMConfig struct {
 	BaseURL             string          `json:"base_url"`
 	APIKey              string          `json:"api_key"`
 	MagpieKeyID         string          `json:"magpie_key_id,omitempty"`
+	MagpieAPIKey        string          `json:"magpie_api_key,omitempty"`
 	Model               string          `json:"model"`
 	ContextWindowTokens int             `json:"context_window_tokens,omitempty"` // Optional context limit for distillation.
 	AutoMemory          *bool           `json:"auto_memory,omitempty"`           // Auto-distill settled sessions & auto-link Layer D (default true when Enabled).
@@ -343,9 +344,28 @@ func Save(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	tmp := cfg.ConfigPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(cfg.HomeDir, ".config-*.json.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, cfg.ConfigPath())
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, cfg.ConfigPath()); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

@@ -26,8 +26,10 @@ type Service struct {
 	client            *http.Client
 	magpie            *MagpieMonitor
 	magpieLimitSynced bool
+	latchSetAt        time.Time
 	latchUntil        time.Time
 	latchMessage      string
+	quickDayKey       string
 	quickTodayTokens  int64
 	quickTodayCost    float64
 	quickTripped      bool
@@ -49,6 +51,7 @@ func (svc *Service) UpdateConfig(cfg config.LLMConfig) {
 	cfg.Limits = cfg.Limits.Normalize()
 	svc.mu.Lock()
 	svc.cfg = cfg
+	svc.latchSetAt = time.Time{}
 	svc.latchUntil = time.Time{}
 	svc.latchMessage = ""
 	svc.quickTripped = false
@@ -330,7 +333,7 @@ func (svc *Service) chatForTask(ctx context.Context, cfg config.LLMConfig, taskK
 		reqModel = "openai/gpt-4o-mini"
 	}
 
-	if _, berr := svc.evaluateBudget(ctx, cfg, taskKind, false); berr != nil {
+	if bSt, berr := svc.evaluateBudget(ctx, cfg, taskKind, false); berr != nil {
 		if svc.store != nil {
 			_ = svc.store.RecordLLMUsage(ctx, store.LLMUsageEntry{
 				TaskKind:       taskKind,
@@ -343,6 +346,12 @@ func (svc *Service) chatForTask(ctx context.Context, cfg config.LLMConfig, taskK
 			})
 		}
 		svc.refreshQuickFromLocal(ctx)
+		if bSt.Tripped {
+			svc.mu.Lock()
+			svc.quickTripped = true
+			svc.quickTripReason = bSt.TripReason
+			svc.mu.Unlock()
+		}
 		return "", berr
 	}
 
@@ -362,17 +371,13 @@ func (svc *Service) chatForTask(ctx context.Context, cfg config.LLMConfig, taskK
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "SmashMem/0.1")
-	apiKey := strings.TrimSpace(cfg.APIKey)
-	if apiKey == "" && isMagpieConfig(cfg) {
-		apiKey = "magpie"
-	}
-	if apiKey != "" {
+	if apiKey := effectiveAuthKey(cfg); apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	start := time.Now()
+	reqStartedAt := time.Now()
 	resp, err := svc.client.Do(req)
-	dtMs := float64(time.Since(start).Microseconds()) / 1000.0
+	dtMs := float64(time.Since(reqStartedAt).Microseconds()) / 1000.0
 	if err != nil {
 		if svc.store != nil {
 			_ = svc.store.RecordLLMUsage(ctx, store.LLMUsageEntry{
@@ -392,9 +397,10 @@ func (svc *Service) chatForTask(ctx context.Context, cfg config.LLMConfig, taskK
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 
 	if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 400 && isUpstreamQuotaErrorBody(raw)) {
-		until := parseRetryAfter(resp.Header, time.Now())
+		now := time.Now()
+		until := parseRetryAfter(resp.Header, now)
 		msg := fmt.Sprintf("Upstream LLM gateway limit reached (HTTP %d); auto-memory paused until %s", resp.StatusCode, until.In(time.Local).Format("15:04:05"))
-		svc.setLatch(until, msg)
+		svc.setLatch(now, until, msg)
 		if svc.store != nil {
 			_ = svc.store.RecordLLMUsage(ctx, store.LLMUsageEntry{
 				TaskKind:       taskKind,
@@ -433,7 +439,7 @@ func (svc *Service) chatForTask(ctx context.Context, cfg config.LLMConfig, taskK
 		return "", fmt.Errorf("llm http %d: %s", resp.StatusCode, string(raw))
 	}
 
-	svc.clearLatch()
+	svc.clearLatchIfAfter(reqStartedAt)
 
 	var parsed struct {
 		Model   string `json:"model"`
@@ -473,10 +479,10 @@ func (svc *Service) chatForTask(ctx context.Context, cfg config.LLMConfig, taskK
 	if parsed.Usage.Cost != nil && *parsed.Usage.Cost >= 0 {
 		costUSD = *parsed.Usage.Cost
 		priced = true
-	} else if svc.magpie != nil && isMagpieConfig(cfg) && (parsed.Usage.PromptTokens > 0 || parsed.Usage.CompletionTokens > 0) {
+	} else if svc.magpie != nil && strings.TrimSpace(cfg.BaseURL) != "" && (parsed.Usage.PromptTokens > 0 || parsed.Usage.CompletionTokens > 0) {
 		cat, ok := svc.magpie.CachedCatalog(cfg.BaseURL)
-		if !ok && cfg.Limits.PeriodicActive() && cfg.Limits.MaxCostUSD > 0 {
-			cat, _ = svc.magpie.FetchCatalog(ctx, cfg.BaseURL, cfg.APIKey, false)
+		if !ok {
+			cat, _ = svc.magpie.FetchCatalog(ctx, cfg.BaseURL, effectiveAuthKey(cfg), isMagpieConfig(cfg), false)
 			ok = len(cat) > 0
 		}
 		if ok {

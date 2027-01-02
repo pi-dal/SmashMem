@@ -239,3 +239,41 @@ func (s *Store) QueryLLMUsage(ctx context.Context, since time.Time) (LLMUsageSum
 	}
 	return out, nil
 }
+
+// RollingWindowResetTime computes when enough older local usage rows inside [since, now]
+// will age out of a rolling `windowDur` so remaining usage drops strictly below `maxTokens` and `maxCostUSD`.
+func (s *Store) RollingWindowResetTime(ctx context.Context, since time.Time, windowDur time.Duration, maxTokens int64, maxCostUSD float64) time.Time {
+	rows, err := s.DB().Query(ctx, `
+		SELECT input_tokens + output_tokens, CASE WHEN priced THEN cost_usd ELSE 0 END, created_at
+		FROM sm_llm_usage
+		WHERE scope = $1 AND created_at >= $2 AND status <> 'budget_blocked'
+		ORDER BY created_at DESC`,
+		s.Scope(), since)
+	if err != nil {
+		return time.Time{}
+	}
+	defer rows.Close()
+
+	var (
+		accTok  int64
+		accCost float64
+	)
+	for rows.Next() {
+		var (
+			tok  int64
+			cost float64
+			ts   time.Time
+		)
+		if err := rows.Scan(&tok, &cost, &ts); err != nil {
+			return time.Time{}
+		}
+		accTok += tok
+		accCost += cost
+		tokTripped := maxTokens > 0 && accTok >= maxTokens
+		costTripped := maxCostUSD > 0 && accCost+1e-12 >= maxCostUSD
+		if tokTripped || costTripped {
+			return ts.Add(windowDur)
+		}
+	}
+	return time.Time{}
+}
