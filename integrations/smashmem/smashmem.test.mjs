@@ -825,6 +825,39 @@ test("service.mjs serves token-guarded live Kanban UI and proxies SmashMem activ
   }
 });
 
+test("status summary renders LLM usage and budget paused state in Magpie plugin UI", async () => {
+  const vm = await import("node:vm");
+  const uiAppJs = readFileSync(join(__dirname, "ui", "app.js"), "utf8");
+  const sandbox = {
+    window: { addEventListener() {}, parent: { postMessage() {} }, matchMedia: () => ({ matches: false }) },
+    document: {
+      documentElement: { lang: "en", dataset: {}, style: { setProperty() {} } },
+      querySelector: () => ({ getAttribute: () => "tok" }),
+      getElementById: () => null,
+      addEventListener() {},
+    },
+    navigator: { language: "en-US" },
+    URLSearchParams,
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    setTimeout: () => 0,
+    clearTimeout() {},
+    setInterval: () => 0,
+    clearInterval() {},
+    requestAnimationFrame: () => 0,
+    performance: { now: () => 0 },
+  };
+  vm.runInNewContext(uiAppJs, sandbox);
+  assert.equal(typeof sandbox.formatDaemonLLMSummary, "function", "expected formatDaemonLLMSummary helper in ui/app.js");
+  assert.equal(
+    sandbox.formatDaemonLLMSummary({ enabled: true, configured: true, today_tokens: 15400, today_cost_usd: 0.34, budget_tripped: false }, "en"),
+    "LLM 15.4k tok · $0.34",
+  );
+  assert.equal(
+    sandbox.formatDaemonLLMSummary({ enabled: true, configured: true, today_tokens: 500000, today_cost_usd: 1.2, budget_tripped: true }, "en"),
+    "LLM 500.0k tok · Budget paused",
+  );
+});
+
 test("service UI delivers Masking-style Bézier streamline river (.mo-flow), facet pills (.msk-facets), day-grouped flowing call rows, and 5-step connected pipeline", async () => {
   stopService();
   try {

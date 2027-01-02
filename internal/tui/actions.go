@@ -20,6 +20,15 @@ type statusData struct {
 	Status          string      `json:"status"`
 	PostgresVersion string      `json:"postgres_version"`
 	Stats           store.Stats `json:"stats"`
+	LLM             struct {
+		Enabled       bool    `json:"enabled"`
+		Configured    bool    `json:"configured"`
+		Model         string  `json:"model"`
+		TodayTokens   int64   `json:"today_tokens"`
+		TodayCostUSD  float64 `json:"today_cost_usd"`
+		BudgetTripped bool    `json:"budget_tripped"`
+		BudgetReason  string  `json:"budget_reason"`
+	} `json:"llm"`
 }
 
 // Messages

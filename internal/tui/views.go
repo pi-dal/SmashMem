@@ -239,13 +239,42 @@ func (m Model) renderStatusStrip(W int, zones *[]hitZone) string {
 		msg := "● " + sanitizeSingleLine(m.notice)
 		return fitLine(" "+stOk.Render(clip(msg, max(1, W-2))), W)
 	}
-	// Quiet hairline separator with subtle API endpoint hint on the right
-	rightHint := " " + m.apiURL + " "
+	// Quiet hairline separator with optional live LLM usage/budget badge + API endpoint hint on the right
+	if m.status.LLM.Enabled && m.status.LLM.BudgetTripped {
+		badge := fmt.Sprintf(" ● LLM %s tok · Budget paused ", formatCompactTokensTUI(m.status.LLM.TodayTokens))
+		rightHint := " " + m.apiURL + " "
+		bw := ansi.StringWidth(badge)
+		rw := ansi.StringWidth(rightHint)
+		if W > bw+rw+8 {
+			return stWarn.Render(badge) + stDim.Render(strings.Repeat("─", W-bw-rw-1)+rightHint+"─")
+		}
+		return fitLine(stWarn.Render(badge), W)
+	}
+	llmSummary := ""
+	if m.status.LLM.Enabled && (m.status.LLM.TodayTokens > 0 || m.status.LLM.TodayCostUSD > 0) {
+		if m.status.LLM.TodayCostUSD > 0 {
+			llmSummary = fmt.Sprintf(" LLM %s tok · $%.2f ·", formatCompactTokensTUI(m.status.LLM.TodayTokens), m.status.LLM.TodayCostUSD)
+		} else {
+			llmSummary = fmt.Sprintf(" LLM %s tok ·", formatCompactTokensTUI(m.status.LLM.TodayTokens))
+		}
+	}
+	rightHint := llmSummary + " " + m.apiURL + " "
 	rw := ansi.StringWidth(rightHint)
 	if W > rw+12 {
 		return stDim.Render(strings.Repeat("─", W-rw-1) + rightHint + "─")
 	}
 	return stDim.Render(strings.Repeat("─", W))
+}
+
+func formatCompactTokensTUI(n int64) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
 }
 
 func (m Model) renderInputBar(W, topY int, zones *[]hitZone) []string {

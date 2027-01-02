@@ -211,6 +211,7 @@ func (s *Server) routes() {
 	})
 	s.mux.HandleFunc("PUT /api/v1/config", s.handleUpdateConfig)
 	s.mux.HandleFunc("PUT /api/v1/config/llm", s.handleUpdateLLMConfig)
+	s.mux.HandleFunc("PUT /api/v1/config/llm/limits", s.handleUpdateLLMLimits)
 	s.mux.HandleFunc("PUT /api/v1/config/sync", s.handleUpdateSyncConfig)
 
 	// Cross-Device Memory Sync (Folder/iCloud + Remote Peer HTTP)
@@ -307,6 +308,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/llm/suggest-links/{doc}", s.handleSuggestLinks)
 	s.mux.HandleFunc("GET /api/v1/llm/magpie", s.handleMagpieStatus)
 	s.mux.HandleFunc("POST /api/v1/llm/magpie/connect", s.handleMagpieConnect)
+	s.mux.HandleFunc("GET /api/v1/llm/usage", s.handleLLMUsage)
 	s.mux.HandleFunc("POST /api/v1/llm/test", s.handleLLMTest)
 
 	// Streamable HTTP MCP (Lite 4-tool default at /mcp; Full debug catalog at /mcp/full)
@@ -388,23 +390,76 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateLLMConfig(w http.ResponseWriter, r *http.Request) {
-	var in config.LLMConfig
-	if err := decodeJSON(r, &in); err != nil {
+	var raw map[string]json.RawMessage
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
+	var in config.LLMConfig
+	if err := json.Unmarshal(bodyBytes, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	_ = json.Unmarshal(bodyBytes, &raw)
+
 	if in.APIKey == "********" {
 		in.APIKey = s.cfg.LLM.APIKey
 	}
+	if _, hasKeyID := raw["magpie_key_id"]; !hasKeyID && strings.EqualFold(in.Provider, "magpie") {
+		in.MagpieKeyID = s.cfg.LLM.MagpieKeyID
+	}
+	if _, hasAuto := raw["auto_memory"]; !hasAuto && in.AutoMemory == nil {
+		in.AutoMemory = s.cfg.LLM.AutoMemory
+	}
+	if _, hasCtx := raw["context_window_tokens"]; !hasCtx && in.ContextWindowTokens == 0 {
+		in.ContextWindowTokens = s.cfg.LLM.ContextWindowTokens
+	}
+	if _, hasLim := raw["limits"]; !hasLim {
+		in.Limits = s.cfg.LLM.Limits
+	}
+
+	applied, _, err := s.llm.ApplyConfigWithLimits(r.Context(), in)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
 	next := s.cfg
-	next.LLM = in
+	next.LLM = applied
 	if err := config.Save(next); err != nil {
 		writeErr(w, 500, err)
 		return
 	}
-	s.cfg.LLM = in
-	s.llm.UpdateConfig(in)
+	s.cfg.LLM = applied
 	writeJSON(w, 200, s.llm.Status())
+}
+
+func (s *Server) handleUpdateLLMLimits(w http.ResponseWriter, r *http.Request) {
+	var in config.LLMLimitsConfig
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	nextLLM := s.cfg.LLM
+	nextLLM.Limits = in.Normalize()
+	applied, _, err := s.llm.ApplyConfigWithLimits(r.Context(), nextLLM)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	next := s.cfg
+	next.LLM = applied
+	if err := config.Save(next); err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	s.cfg.LLM = applied
+	snap, err := s.llm.Usage(r.Context(), "today", true)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, snap)
 }
 
 func (s *Server) handleUpdateSyncConfig(w http.ResponseWriter, r *http.Request) {
@@ -1442,6 +1497,10 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 	}
 	answer, err := s.llm.Ask(r.Context(), in.Question, seeds...)
 	if err != nil {
+		if errors.Is(err, llm.ErrLLMBudgetExceeded) {
+			writeErr(w, http.StatusTooManyRequests, err)
+			return
+		}
 		writeErr(w, 400, err)
 		return
 	}
@@ -1452,6 +1511,10 @@ func (s *Server) handleDistillThread(w http.ResponseWriter, r *http.Request) {
 	tid := r.PathValue("thread_id")
 	props, mems, err := s.llm.DistillAndCommit(r.Context(), tid)
 	if err != nil {
+		if errors.Is(err, llm.ErrLLMBudgetExceeded) {
+			writeErr(w, http.StatusTooManyRequests, err)
+			return
+		}
 		writeErr(w, 400, err)
 		return
 	}
@@ -1465,6 +1528,10 @@ func (s *Server) handleSuggestLinks(w http.ResponseWriter, r *http.Request) {
 	doc := r.PathValue("doc")
 	props, mem, err := s.llm.SuggestAndCommitLinks(r.Context(), doc)
 	if err != nil {
+		if errors.Is(err, llm.ErrLLMBudgetExceeded) {
+			writeErr(w, http.StatusTooManyRequests, err)
+			return
+		}
 		writeErr(w, 400, err)
 		return
 	}
@@ -1496,14 +1563,22 @@ func (s *Server) handleMagpieConnect(w http.ResponseWriter, r *http.Request) {
 	if model == "" {
 		model = "auto/gpt-5.4-mini"
 	}
-	s.cfg.LLM = config.LLMConfig{
-		Enabled:  true,
-		Provider: "magpie",
-		BaseURL:  st.BaseURL,
-		APIKey:   "magpie",
-		Model:    model,
+	nextLLM := s.cfg.LLM
+	nextLLM.Enabled = true
+	nextLLM.Provider = "magpie"
+	nextLLM.BaseURL = st.BaseURL
+	if strings.TrimSpace(nextLLM.APIKey) == "" || !strings.EqualFold(s.cfg.LLM.Provider, "magpie") {
+		nextLLM.APIKey = "magpie"
 	}
-	s.llm.UpdateConfig(s.cfg.LLM)
+	nextLLM.Model = model
+
+	applied, _, err := s.llm.ApplyConfigWithLimits(r.Context(), nextLLM)
+	if err != nil {
+		// If switching from an incompatible non-Magpie limit config, still connect cleanly.
+		s.llm.UpdateConfig(nextLLM)
+		applied = nextLLM
+	}
+	s.cfg.LLM = applied
 	if err := config.Save(s.cfg); err != nil {
 		writeErr(w, 500, err)
 		return
@@ -1513,6 +1588,17 @@ func (s *Server) handleMagpieConnect(w http.ResponseWriter, r *http.Request) {
 		"magpie": st,
 		"saved":  s.cfg.ConfigPath(),
 	})
+}
+
+func (s *Server) handleLLMUsage(w http.ResponseWriter, r *http.Request) {
+	period := r.URL.Query().Get("period")
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	snap, err := s.llm.Usage(r.Context(), period, refresh)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, snap)
 }
 
 func (s *Server) handleLLMTest(w http.ResponseWriter, r *http.Request) {

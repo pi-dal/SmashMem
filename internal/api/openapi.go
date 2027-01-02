@@ -21,6 +21,7 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"GET", "/api/v1/config", "system", "View sanitized SmashMem runtime configuration"},
 		{"PUT", "/api/v1/config", "system", "Save full SmashMem configuration to ~/.smashmem/config.json"},
 		{"PUT", "/api/v1/config/llm", "system", "Update Hybrid LLM OpenAI-compatible provider settings"},
+		{"PUT", "/api/v1/config/llm/limits", "system", "Update Hybrid LLM periodic Token/USD budget ceilings and Magpie subscription-window stop-loss threshold"},
 		{"PUT", "/api/v1/config/sync", "sync", "Update cross-device Sync settings and persist to ~/.smashmem/config.json"},
 		{"GET", "/api/v1/sync/status", "sync", "Get cross-device sync status, Device ID, peer files, and last report"},
 		{"POST", "/api/v1/sync/now", "sync", "Run bidirectional cross-device sync (iCloud/Folder and/or Remote Peer)"},
@@ -77,6 +78,7 @@ func RegisteredEndpoints() []EndpointDoc {
 		{"POST", "/api/v1/llm/suggest-links/{doc}", "llm", "Infer and directly commit closure-safe related associations for a Layer-D memory"},
 		{"GET", "/api/v1/llm/magpie", "llm", "Auto-detect local Magpie gateway (~/.config/magpie/gateway.json) and list models"},
 		{"POST", "/api/v1/llm/magpie/connect", "llm", "One-click connect Hybrid LLM to local Magpie gateway and save ~/.smashmem/config.json"},
+		{"GET", "/api/v1/llm/usage", "llm", "Query merged Magpie + local per-task (distill/links/brief/ask) LLM usage, active subscription windows, and live budget guardrail status"},
 		{"POST", "/api/v1/llm/test", "llm", "Verify live connectivity and latency to the configured LLM endpoint"},
 
 		{"POST", "/mcp", "mcp", "Streamable HTTP MCP JSON-RPC 2.0 endpoint (4-tool Lite agent profile)"},
@@ -219,6 +221,23 @@ func enrichOpenAPIOperation(method, path string, op map[string]any) {
 		}, "session_id", "output_artifact_id")
 		responses["400"] = map[string]any{"description": "Missing session_id or output_artifact_id"}
 		responses["409"] = map[string]any{"description": "Fail-closed: evidence withheld, delegation cycle, or checkpoint integrity mismatch (zero leaked bytes)"}
+	case "GET /api/v1/llm/usage":
+		op["parameters"] = []map[string]any{
+			{"name": "period", "in": "query", "schema": map[string]any{"type": "string", "enum": []string{"5h", "today", "7d", "30d"}}},
+			{"name": "refresh", "in": "query", "schema": map[string]any{"type": "boolean"}},
+		}
+	case "PUT /api/v1/config/llm/limits":
+		op["requestBody"] = jsonBody(map[string]any{
+			"enabled":            map[string]any{"type": "boolean"},
+			"window":             map[string]any{"type": "string", "enum": []string{"off", "5h", "day", "week", "month"}},
+			"max_tokens":         map[string]any{"type": "integer"},
+			"max_cost_usd":       map[string]any{"type": "number"},
+			"stop_at_window_pct": map[string]any{"type": "integer"},
+			"quota_provider":     map[string]any{"type": "string"},
+		})
+		responses["400"] = map[string]any{"description": "Invalid limit settings (for example MaxCostUSD > 0 on an unpriced OpenAI-compatible endpoint)"}
+	case "POST /api/v1/llm/ask":
+		responses["429"] = map[string]any{"description": "LLM budget ceiling or upstream gateway quota limit reached"}
 	}
 }
 

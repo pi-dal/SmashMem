@@ -144,3 +144,64 @@ func TestTUIAllSixTabsBacktraceClosureAndGuard(t *testing.T) {
 		t.Fatalf("expected ALLOWED verdict on Guard tab, got:\n%s", m.View())
 	}
 }
+
+func TestTUIStatusShowsLLMBudgetBadge(t *testing.T) {
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "tui-llm-badge")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if err := s.RecordLLMUsage(ctx, store.LLMUsageEntry{
+		TaskKind:     "distill",
+		Provider:     "openai",
+		Model:        "gpt-4o-mini",
+		Status:       "ok",
+		InputTokens:  900,
+		OutputTokens: 300,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.LLM = config.LLMConfig{
+		Enabled:  true,
+		Provider: "openai",
+		BaseURL:  "http://127.0.0.1:9/v1",
+		APIKey:   "sk-test",
+		Model:    "gpt-4o-mini",
+		Limits: config.LLMLimitsConfig{
+			Enabled:   true,
+			Window:    "day",
+			MaxTokens: 1000,
+		},
+	}
+	imp := importers.NewManager(s, cfg.Sources)
+	llmSvc := llm.New(s, cfg.LLM)
+	httpSrv := api.New(cfg, s, imp, llmSvc, "16.16")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	var m tea.Model = tui.NewModel(ts.URL)
+	m = execCmd(m, m.Init())
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	m = execCmd(m, cmd)
+
+	view := m.View()
+	if !strings.Contains(view, "Budget paused") {
+		t.Fatalf("expected TUI view to surface 'Budget paused' badge when LLM limit is tripped, got:\n%s", view)
+	}
+}

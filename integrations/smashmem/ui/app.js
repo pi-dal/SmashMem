@@ -627,21 +627,51 @@ function filteredHits() {
   return state.hits.filter((h) => h.lane === state.facet);
 }
 
+function formatDaemonLLMSummary(llm, lang = state.lang) {
+  if (!llm || !llm.enabled) return "";
+  const rawTok = Number(llm.today_tokens) || 0;
+  const cost = Number(llm.today_cost_usd) || 0;
+  const tripped = Boolean(llm.budget_tripped);
+  if (!tripped && rawTok <= 0 && cost <= 0) return "";
+  const tokStr =
+    rawTok >= 1_000_000
+      ? `${(rawTok / 1_000_000).toFixed(1)}M`
+      : rawTok >= 1_000
+        ? `${(rawTok / 1_000).toFixed(1)}k`
+        : String(rawTok);
+  if (tripped) {
+    return lang === "zh" ? `LLM ${tokStr} · 额度已挂起` : `LLM ${tokStr} tok · Budget paused`;
+  }
+  if (cost > 0) {
+    return lang === "zh" ? `LLM ${tokStr} · $${cost.toFixed(2)}` : `LLM ${tokStr} tok · $${cost.toFixed(2)}`;
+  }
+  return lang === "zh" ? `LLM ${tokStr}` : `LLM ${tokStr} tok`;
+}
+
 function renderActivity(forceParticles = false) {
   const pill = document.getElementById("daemon-pill");
   const banner = document.getElementById("offline-banner");
   if (state.online) {
     pill.dataset.online = "true";
+    const llmNote = formatDaemonLLMSummary(state.daemonStatus?.llm, state.lang);
+    if (state.daemonStatus?.llm?.budget_tripped) {
+      pill.dataset.budgetPaused = "true";
+    } else {
+      delete pill.dataset.budgetPaused;
+    }
     if (state.daemonStatus?.stats) {
       const mem = state.daemonStatus.stats.memories_d ?? 0;
       const th = state.daemonStatus.stats.threads ?? 0;
-      pill.textContent = t("onlinePill", { mem, th });
+      const baseText = t("onlinePill", { mem, th });
+      pill.textContent = llmNote ? `${baseText} · ${llmNote}` : baseText;
     } else {
-      pill.textContent = t("onlineReadyPill", { ver: state.daemonVersion || "0.1.32" });
+      const baseText = t("onlineReadyPill", { ver: state.daemonVersion || "0.1.32" });
+      pill.textContent = llmNote ? `${baseText} · ${llmNote}` : baseText;
     }
     banner.hidden = true;
   } else {
     pill.dataset.online = "false";
+    delete pill.dataset.budgetPaused;
     pill.textContent = t("offlinePill");
     banner.hidden = false;
   }

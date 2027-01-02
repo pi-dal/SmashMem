@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -57,7 +58,7 @@ Commands:
   graph             Three-layer graph (layers|closure|backtrace|blast|drift|overlays|edge-types)
   guard             Run SMASH deterministic write guard (check)
   working-memory    Daily Working Memory briefing (show|refresh|set)
-  llm               Hybrid LLM operations (status|magpie|use-magpie|distill|suggest-links|feynman)
+  llm               Hybrid LLM operations (status|usage|limit|magpie|use-magpie|distill|suggest-links|feynman)
   sync              Cross-device memory sync (status|now|export|import)
   db                Database storage maintenance (compact-vis|rehydrate-vis|restore-vis-backup|compact-sources|rehydrate-sources|compact-content|rehydrate-content)
   config            Show or initialize ~/.smashmem/config.json (show|init|path)
@@ -563,6 +564,14 @@ func runLLM(ctx context.Context, cfg config.Config, opts cliOpts, args []string)
 	switch args[0] {
 	case "magpie":
 		printResult(opts, mustAPI(opts, http.MethodGet, "/api/v1/llm/magpie", nil))
+	case "usage":
+		if err := execLLMUsage(opts, args[1:], os.Stdout); err != nil {
+			fatalf("llm usage: %v", err)
+		}
+	case "limit", "limits":
+		if err := execLLMLimit(opts, args[1:], os.Stdout); err != nil {
+			fatalf("llm limit: %v", err)
+		}
 	case "use-magpie":
 		model := ""
 		if len(args) >= 2 {
@@ -610,6 +619,249 @@ func runLLMCleanupLinks(ctx context.Context, cfg config.Config, opts cliOpts, ar
 		fatalf("llm cleanup-links: %v", err)
 	}
 	printResult(opts, rep)
+}
+
+func execLLMUsage(opts cliOpts, args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("llm usage", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	period := fs.String("period", "today", "Time window: 5h | today | 7d | 30d")
+	refresh := fs.Bool("refresh", false, "Bypass short TTL cache and re-read Magpie gateway")
+	jsonFlag := fs.Bool("json", false, "Emit raw JSON output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 && !strings.HasPrefix(fs.Arg(0), "-") {
+		*period = fs.Arg(0)
+	}
+	q := url.Values{}
+	q.Set("period", *period)
+	if *refresh {
+		q.Set("refresh", "1")
+	}
+	res, err := callAPI(opts, http.MethodGet, "/api/v1/llm/usage?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(res)
+	if opts.rawJSON || *jsonFlag {
+		var pretty bytes.Buffer
+		_ = json.Indent(&pretty, raw, "", "  ")
+		pretty.WriteByte('\n')
+		_, _ = w.Write(pretty.Bytes())
+		return nil
+	}
+	var snap llm.UsageSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return err
+	}
+	renderCLILLMUsage(w, snap)
+	return nil
+}
+
+func execLLMLimit(opts cliOpts, args []string, w io.Writer) error {
+	fs := flag.NewFlagSet("llm limit", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	window := fs.String("window", "", "Budget window: off | 5h | day | week | month")
+	tokensRaw := fs.String("tokens", "", "Token ceiling for window (e.g. 500000, 500k, 2m; 0 clears)")
+	costRaw := fs.String("cost", "", "USD ceiling for window (e.g. 2.50; 0 clears)")
+	stopPct := fs.Int("stop-at-pct", -1, "Magpie subscription window stop-loss % (0..100; 0 clears)")
+	provider := fs.String("provider", "__unset__", "Magpie subscription provider filter (\"\", \"any\", or provider id)")
+	off := fs.Bool("off", false, "Disable all LLM budget guardrails")
+	jsonFlag := fs.Bool("json", false, "Emit raw JSON output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	mutating := *off || *window != "" || *tokensRaw != "" || *costRaw != "" || *stopPct >= 0 || *provider != "__unset__"
+	if !mutating {
+		return execLLMUsage(cliOpts{apiURL: opts.apiURL, rawJSON: opts.rawJSON || *jsonFlag}, []string{"--period", "today"}, w)
+	}
+
+	// Merge onto existing config.LLM.Limits so orthogonal flags (--window off vs --stop-at-pct) preserve sibling fields.
+	cfgRes, err := callAPI(opts, http.MethodGet, "/api/v1/config", nil)
+	if err != nil {
+		return err
+	}
+	cfgRaw, _ := json.Marshal(cfgRes)
+	var curCfg config.Config
+	_ = json.Unmarshal(cfgRaw, &curCfg)
+	lim := curCfg.LLM.Limits.Normalize()
+
+	if *off {
+		lim = config.LLMLimitsConfig{
+			Enabled:         false,
+			Window:          "off",
+			MaxTokens:       0,
+			MaxCostUSD:      0,
+			StopAtWindowPct: 0,
+			QuotaProvider:   "",
+		}
+	} else {
+		if *window != "" {
+			lim.Window = *window
+		}
+		if *tokensRaw != "" {
+			tok, perr := parseHumanTokensCLI(*tokensRaw)
+			if perr != nil {
+				return perr
+			}
+			lim.MaxTokens = tok
+		}
+		if *costRaw != "" {
+			usd, perr := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(*costRaw), "$"), 64)
+			if perr != nil || usd < 0 {
+				return fmt.Errorf("invalid --cost %q", *costRaw)
+			}
+			lim.MaxCostUSD = usd
+		}
+		if *stopPct >= 0 {
+			lim.StopAtWindowPct = *stopPct
+		}
+		if *provider != "__unset__" {
+			lim.QuotaProvider = *provider
+		}
+		lim = lim.Normalize()
+		if lim.Window != "off" && lim.Window == "" {
+			lim.Window = "day"
+		}
+		lim.Enabled = (lim.Window != "off" && (lim.MaxTokens > 0 || lim.MaxCostUSD > 0)) || lim.StopAtWindowPct > 0
+	}
+
+	res, err := callAPI(opts, http.MethodPut, "/api/v1/config/llm/limits", lim)
+	if err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(res)
+	if opts.rawJSON || *jsonFlag {
+		var pretty bytes.Buffer
+		_ = json.Indent(&pretty, raw, "", "  ")
+		pretty.WriteByte('\n')
+		_, _ = w.Write(pretty.Bytes())
+		return nil
+	}
+	var snap llm.UsageSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return err
+	}
+	renderCLILLMUsage(w, snap)
+	return nil
+}
+
+func parseHumanTokensCLI(raw string) (int64, error) {
+	s := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(raw, ",", "")))
+	if s == "" || s == "off" || s == "none" {
+		return 0, nil
+	}
+	mult := 1.0
+	switch {
+	case strings.HasSuffix(s, "k"):
+		mult = 1_000
+		s = strings.TrimSpace(strings.TrimSuffix(s, "k"))
+	case strings.HasSuffix(s, "m"):
+		mult = 1_000_000
+		s = strings.TrimSpace(strings.TrimSuffix(s, "m"))
+	}
+	val, err := strconv.ParseFloat(s, 64)
+	if err != nil || val < 0 {
+		return 0, fmt.Errorf("invalid token limit %q", raw)
+	}
+	return int64(val * mult), nil
+}
+
+func formatIntCommasCLI(n int64) string {
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	s := strconv.FormatInt(n, 10)
+	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var out []byte
+	rem := len(s) % 3
+	if rem > 0 {
+		out = append(out, s[:rem]...)
+		if len(s) > rem {
+			out = append(out, ',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		out = append(out, s[i:i+3]...)
+		if i+3 < len(s) {
+			out = append(out, ',')
+		}
+	}
+	if neg {
+		return "-" + string(out)
+	}
+	return string(out)
+}
+
+func renderCLILLMUsage(w io.Writer, snap llm.UsageSnapshot) {
+	costLabel := "unpriced"
+	if snap.Totals.Priced {
+		costLabel = fmt.Sprintf("$%.4f", snap.Totals.CostUSD)
+	}
+	fmt.Fprintf(w, "LLM Usage (%s · %s · model=%s · source=%s)\n", snap.Period, snap.Provider, snap.Model, snap.Source)
+	fmt.Fprintf(w, "  Tokens: %s total (%s input, %s output, %s cache read)\n",
+		formatIntCommasCLI(snap.Totals.TotalTokens),
+		formatIntCommasCLI(snap.Totals.InputTokens),
+		formatIntCommasCLI(snap.Totals.OutputTokens),
+		formatIntCommasCLI(snap.Totals.CacheReadTokens))
+	fmt.Fprintf(w, "  Calls:  %s (%s errors, %s budget-blocked) · Cost: %s\n",
+		formatIntCommasCLI(snap.Totals.Calls),
+		formatIntCommasCLI(snap.Totals.Errors),
+		formatIntCommasCLI(snap.Totals.BudgetBlocked),
+		costLabel)
+
+	fmt.Fprintln(w, "\n  By Task:")
+	for _, row := range snap.ByTask {
+		rowCost := "—"
+		if row.Priced {
+			rowCost = fmt.Sprintf("$%.4f", row.CostUSD)
+		}
+		fmt.Fprintf(w, "    %-8s  calls=%-5d blocked=%-4d tokens=%-10s cost=%-9s avg=%.0fms\n",
+			row.Task, row.Calls, row.BudgetBlocked, formatIntCommasCLI(row.TotalTokens), rowCost, row.AvgLatencyMs)
+	}
+
+	if len(snap.Quotas) > 0 {
+		fmt.Fprintln(w, "\n  Magpie Subscription Windows:")
+		for _, q := range snap.Quotas {
+			for _, win := range q.Windows {
+				resetTxt := ""
+				if !win.ResetsAt.IsZero() {
+					resetTxt = " (resets " + win.ResetsAt.In(time.Local).Format("01-02 15:04") + ")"
+				}
+				fmt.Fprintf(w, "    %-14s %-10s %.0f%% used%s\n", q.Name, win.Name, win.UsedPct, resetTxt)
+			}
+		}
+	}
+
+	b := snap.Budget
+	guardState := "Off"
+	if b.Enabled {
+		guardState = "Within limit"
+		if b.Tripped {
+			guardState = "PAUSED (" + b.TripReason + ")"
+		}
+	}
+	fmt.Fprintf(w, "\n  Budget Guard: %s (window=%s", guardState, b.Window)
+	if b.MaxTokens > 0 {
+		fmt.Fprintf(w, ", tokens=%s/%s", formatIntCommasCLI(b.UsedTokens), formatIntCommasCLI(b.MaxTokens))
+	}
+	if b.MaxCostUSD > 0 {
+		fmt.Fprintf(w, ", usd=$%.4f/$%.4f", b.UsedCostUSD, b.MaxCostUSD)
+	}
+	if b.StopAtWindowPct > 0 {
+		fmt.Fprintf(w, ", subscription_stop=%d%%", b.StopAtWindowPct)
+	}
+	fmt.Fprintln(w, ")")
+	if b.Tripped && b.TripMessage != "" {
+		fmt.Fprintf(w, "  Notice: %s\n", b.TripMessage)
+	}
 }
 
 func runLLMFeynman(ctx context.Context, cfg config.Config, opts cliOpts, args []string) {
