@@ -78,6 +78,144 @@ type AgentCacheImpact struct {
 	PassthroughPct       float64 `json:"passthrough_pct"`
 }
 
+// LLMUsageBucket represents one time-series bar bucket for stacked prompt + output token timelines.
+// PromptTokens is total prompt context (uncached input + cache_read + cache_write); OutputTokens includes ReasoningTokens.
+type LLMUsageBucket struct {
+	Label           string    `json:"label"`
+	Time            time.Time `json:"time,omitempty"`
+	Calls           int64     `json:"calls"`
+	InputTokens     int64     `json:"input_tokens"`
+	PromptTokens    int64     `json:"prompt_tokens"`
+	OutputTokens    int64     `json:"output_tokens"`
+	CacheReadTokens int64     `json:"cache_read_tokens,omitempty"`
+	ReasoningTokens int64     `json:"reasoning_tokens,omitempty"`
+	CostUSD         float64   `json:"cost_usd,omitempty"`
+}
+
+// EmptyLLMUsageSeries builds the zero-initialized local time-bucket grid for 5h, today, 7d, or 30d.
+func EmptyLLMUsageSeries(period string, now time.Time) (bucketKind string, buckets []LLMUsageBucket) {
+	localNow := now.In(time.Local)
+	y, m, d := localNow.Date()
+	today := time.Date(y, m, d, 0, 0, 0, 0, time.Local)
+
+	switch strings.ToLower(strings.TrimSpace(period)) {
+	case "5h":
+		start := localNow.Add(-5 * time.Hour)
+		buckets = make([]LLMUsageBucket, 10)
+		for i := range 10 {
+			bt := start.Add(time.Duration(i) * 30 * time.Minute)
+			buckets[i] = LLMUsageBucket{
+				Label: bt.Format("15:04"),
+				Time:  bt,
+			}
+		}
+		return "30m", buckets
+	case "7d", "week":
+		buckets = make([]LLMUsageBucket, 7)
+		for i := range 7 {
+			bt := today.AddDate(0, 0, -6+i)
+			buckets[i] = LLMUsageBucket{
+				Label: bt.Format("01/02"),
+				Time:  bt,
+			}
+		}
+		return "day", buckets
+	case "30d", "month":
+		buckets = make([]LLMUsageBucket, 30)
+		for i := range 30 {
+			bt := today.AddDate(0, 0, -29+i)
+			buckets[i] = LLMUsageBucket{
+				Label: bt.Format("01/02"),
+				Time:  bt,
+			}
+		}
+		return "day", buckets
+	default: // "today" | "day"
+		buckets = make([]LLMUsageBucket, 24)
+		for h := range 24 {
+			bt := time.Date(y, m, d, h, 0, 0, 0, time.Local)
+			label := time.Date(2000, 1, 1, h, 0, 0, 0, time.UTC).Format("15")
+			buckets[h] = LLMUsageBucket{
+				Label: label,
+				Time:  bt,
+			}
+		}
+		return "hour", buckets
+	}
+}
+
+// QueryLLMUsageSeries buckets non-blocked sm_llm_usage rows across the requested period's timeline grid.
+func (s *Store) QueryLLMUsageSeries(ctx context.Context, period string, now time.Time) (string, []LLMUsageBucket, error) {
+	bucketKind, buckets := EmptyLLMUsageSeries(period, now)
+	if len(buckets) == 0 {
+		return bucketKind, buckets, nil
+	}
+	since := buckets[0].Time
+	rows, err := s.DB().Query(ctx, `
+		SELECT
+			input_tokens,
+			output_tokens,
+			cache_read_tokens,
+			cache_write_tokens,
+			reasoning_tokens,
+			CASE WHEN priced THEN cost_usd ELSE 0 END,
+			created_at
+		FROM sm_llm_usage
+		WHERE scope = $1 AND created_at >= $2 AND status <> 'budget_blocked'
+		ORDER BY created_at ASC`,
+		s.Scope(), since)
+	if err != nil {
+		return bucketKind, buckets, err
+	}
+	defer rows.Close()
+
+	dayIndex := map[string]int{}
+	if bucketKind == "day" {
+		for i, b := range buckets {
+			dayIndex[b.Time.In(time.Local).Format("2006-01-02")] = i
+		}
+	}
+
+	for rows.Next() {
+		var (
+			inTok, outTok, crTok, cwTok, reasonTok int64
+			cost                                   float64
+			ts                                     time.Time
+		)
+		if err := rows.Scan(&inTok, &outTok, &crTok, &cwTok, &reasonTok, &cost, &ts); err != nil {
+			return bucketKind, buckets, err
+		}
+		localTS := ts.In(time.Local)
+		idx := -1
+		switch bucketKind {
+		case "30m":
+			idx = int(localTS.Sub(since) / (30 * time.Minute))
+			if idx >= len(buckets) {
+				idx = len(buckets) - 1
+			}
+		case "hour":
+			idx = localTS.Hour()
+		case "day":
+			if di, ok := dayIndex[localTS.Format("2006-01-02")]; ok {
+				idx = di
+			}
+		}
+		if idx < 0 || idx >= len(buckets) {
+			continue
+		}
+		promptTok := max(inTok, crTok+cwTok)
+		b := &buckets[idx]
+		b.Calls++
+		b.InputTokens += inTok
+		b.PromptTokens += promptTok
+		b.OutputTokens += outTok
+		b.CacheReadTokens += crTok
+		b.ReasoningTokens += reasonTok
+		b.CostUSD += cost
+	}
+	return bucketKind, buckets, rows.Err()
+}
+
 // ComputePromptCacheHitPct returns the KV cache hit percentage (0..100) for prompt tokens.
 // When inputExcludesCache is true (Magpie /v1/magpie/usage accounting), total prompt context is
 // input + cacheRead + cacheWrite; when false (OpenAI /chat/completions where prompt_tokens already

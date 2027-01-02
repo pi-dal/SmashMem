@@ -984,6 +984,8 @@ func (a *application) viewSettings(c *ui.Context, p deskColors) {
 			a.renderSettingsConnectors(c, p)
 		case settingsAIModels:
 			a.renderSettingsAIModels(c, p)
+		case settingsUsage:
+			a.renderSettingsUsage(c, p)
 		case settingsSync:
 			a.renderSettingsSync(c, p)
 		case settingsExtensions:
@@ -1179,7 +1181,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p deskColors) {
 				})
 			})
 		})
-		a.renderLLMUsageAndLimitsCard(c, p, false, false)
+		a.renderAIModelsUsageJumpBar(c, p)
 		return
 	}
 
@@ -1242,7 +1244,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p deskColors) {
 		})
 	})
 
-	a.renderLLMUsageAndLimitsCard(c, p, true, activeMagpie)
+	a.renderAIModelsUsageJumpBar(c, p)
 
 	// 2. Searchable Grouped Model Picker (clean list rows with 0.5px dividers & checkmarks)
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
@@ -1523,22 +1525,122 @@ func taskDisplayLabel(task string) string {
 	}
 }
 
-func (a *application) renderLLMUsageAndLimitsCard(c *ui.Context, p deskColors, isMagpieTab bool, allowPrimarySave bool) {
+func (a *application) renderAIModelsUsageJumpBar(c *ui.Context, p deskColors) {
 	snap := a.llmUsage
 	tot := snap.Totals
 	b := snap.Budget
-	backendIsMagpie := strings.EqualFold(a.llmProvider, "magpie") || strings.Contains(a.llmBaseInput, ":3425")
-	pricedAvail := (isMagpieTab && backendIsMagpie) || b.PricedAvailable
+
+	periodLbl := "Today"
+	switch a.llmUsagePeriod {
+	case "5h":
+		periodLbl = "5h"
+	case "7d":
+		periodLbl = "7d"
+	case "30d":
+		periodLbl = "30d"
+	}
+
+	summary := fmt.Sprintf("%s · %s tok", periodLbl, formatCompactUsageInt(tot.TotalTokens))
+	if tot.CacheReadTokens > 0 || tot.CacheHitPct > 0 {
+		summary += fmt.Sprintf(" · %.0f%% KV", tot.CacheHitPct)
+	}
+	if tot.Priced {
+		if tot.CostUSD >= 0.10 {
+			summary += fmt.Sprintf(" · $%.2f", tot.CostUSD)
+		} else {
+			summary += fmt.Sprintf(" · $%.4f", tot.CostUSD)
+		}
+	}
+
+	ui.Row(c.Key("ai-models-usage-jump")).FillWidth().Padding(10, 16).Radius(12).Background(p.Card).Border(1, p.Border).
+		AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(10).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Wrap().Gap(8).MinWidth(0).Children(func() {
+			switch {
+			case b.Tripped:
+				softTag(c, p, "warn", pausedGuardrailTag(b))
+			case b.Enabled:
+				softTag(c, p, "ok", "Within limit")
+			default:
+				softTag(c, p, "neutral", "No cap")
+			}
+			ui.Text(c, summary).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine()
+		})
+		quietButton(c, p, lucide.Activity(), "View usage", func() {
+			a.settingsTab = settingsUsage
+			a.fetchLLMUsage(a.llmUsagePeriod, false)
+		})
+	})
+}
+
+func budgetBadgeLabel(b llm.BudgetStatus, backendIsMagpie bool) string {
+	if !b.Enabled {
+		return "No cap"
+	}
+	win := strings.ToLower(strings.TrimSpace(b.Window))
+	if win == "off" || (b.MaxTokens <= 0 && b.MaxCostUSD <= 0) {
+		if backendIsMagpie && b.StopAtWindowPct > 0 {
+			return fmt.Sprintf("Stop at %d%%", b.StopAtWindowPct)
+		}
+		return "No cap"
+	}
+	switch win {
+	case "5h":
+		return "5h rolling cap"
+	case "week", "7d":
+		return "Weekly cap"
+	case "month", "30d":
+		return "Monthly cap"
+	default:
+		return "Daily cap"
+	}
+}
+
+func formatCallsCount(n int64) string {
+	if n == 1 {
+		return "1 call"
+	}
+	return fmt.Sprintf("%d calls", n)
+}
+
+func meterFillColor(p deskColors, pct float64, tripped bool) ui.Color {
+	switch {
+	case tripped || pct >= 95:
+		return p.Danger
+	case pct >= 75:
+		return p.Warn
+	default:
+		return p.Ok
+	}
+}
+
+func formatUSDCompact(cost float64) string {
+	if cost == 0 || cost >= 0.01 {
+		return fmt.Sprintf("$%.2f", cost)
+	}
+	return fmt.Sprintf("$%.4f", cost)
+}
+
+func (a *application) renderSettingsUsage(c *ui.Context, p deskColors) {
+	snap := a.llmUsage
+	tot := snap.Totals
+	b := snap.Budget
+	backendIsMagpie := strings.EqualFold(strings.TrimSpace(a.llmProvider), "magpie") ||
+		strings.Contains(strings.ToLower(a.llmBaseInput), ":3425")
+	pricedAvail := backendIsMagpie || b.PricedAvailable
 	curPeriod := a.llmUsagePeriod
 	if curPeriod == "" {
 		curPeriod = "today"
 	}
+	curModel := strings.TrimSpace(a.llmModelInput)
+	if curModel == "" {
+		curModel = strings.TrimSpace(snap.Model)
+	}
 
-	ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
-		// 1. Header: Usage & Limits + live guardrail tag + period pills
-		ui.Row(c).FillWidth().Padding(14, 18).AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(10).Children(func() {
+	// 1. Magpie-style Usage Header: Title + Guardrail Status + Period Tabs & Tabular Period Spend
+	ui.Row(c).FillWidth().AlignItems(ui.End).Justify(ui.SpaceBetween).Wrap().Gap(12).Children(func() {
+		ui.Column(c).Gap(6).MinWidth(0).Children(func() {
+			pageTitle(c, p, "Usage & Limits")
 			ui.Row(c).AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
-				ui.Text(c, "Usage & Limits").FontSize(14).FontWeight(600).TextColor(p.Ink)
 				switch {
 				case b.Tripped:
 					softTag(c, p, "warn", pausedGuardrailTag(b))
@@ -1547,178 +1649,190 @@ func (a *application) renderLLMUsageAndLimitsCard(c *ui.Context, p deskColors, i
 				default:
 					softTag(c, p, "neutral", "No cap")
 				}
-				if isMagpieTab && b.MagpieKeyID != "" {
+				if backendIsMagpie && b.MagpieKeyID != "" {
 					softTag(c, p, "neutral", "Dedicated key")
 				}
-			})
-			ui.Row(c).AlignItems(ui.Center).Wrap().Gap(4).Children(func() {
-				for _, opt := range []struct{ id, label string }{
-					{"5h", "Last 5h"},
-					{"today", "Today"},
-					{"7d", "7 days"},
-					{"30d", "30 days"},
-				} {
-					opt := opt
-					pillTab(c, p, opt.label, curPeriod == opt.id, func() {
-						a.fetchLLMUsage(opt.id, false)
-					})
+				if curModel != "" {
+					ui.Text(c, curModel).Font("JetBrains Mono").FontSize(12).TextColor(p.Muted).SingleLine()
 				}
-				quietButton(c, p, lucide.RefreshCw(), "Refresh", func() {
-					a.fetchLLMUsage(curPeriod, true)
-				})
 			})
 		})
 
-		// 2. Metrics, 4-task breakdown, external agent KV cache, and Magpie subscription windows
-		ui.Column(c).FillWidth().Padding(14, 18).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Gap(12).Children(func() {
-			ui.Row(c).FillWidth().Wrap().Gap(22).Children(func() {
-				ui.Column(c).Gap(3).MinWidth(148).Children(func() {
-					ui.Text(c, "Tokens").FontSize(12).TextColor(p.Muted)
-					ui.Text(c, formatUsageInt(tot.TotalTokens)).Font("JetBrains Mono").FontSize(16).FontWeight(600).TextColor(p.Ink)
-					tokSub := fmt.Sprintf("%s in · %s out",
-						formatCompactUsageInt(tot.InputTokens),
-						formatCompactUsageInt(tot.OutputTokens))
-					if tot.ReasoningTokens > 0 {
-						tokSub += fmt.Sprintf(" · %s think", formatCompactUsageInt(tot.ReasoningTokens))
-					}
-					ui.Text(c, tokSub).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+		ui.Column(c).AlignItems(ui.End).Gap(2).Shrink(0).Children(func() {
+			if tot.Priced && pricedAvail {
+				ui.Text(c, formatUSDCompact(tot.CostUSD)).Font("JetBrains Mono").FontSize(22).FontWeight(600).TextColor(p.Ink)
+				srcLbl := "metered spend"
+				if backendIsMagpie && snap.Source == "magpie+local" {
+					srcLbl = "magpie + local"
+				}
+				ui.Text(c, srcLbl).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Tertiary)
+			} else {
+				ui.Text(c, "Unpriced").Font("JetBrains Mono").FontSize(16).FontWeight(500).TextColor(p.Muted)
+				ui.Text(c, "token ledger").Font("JetBrains Mono").FontSize(11.5).TextColor(p.Tertiary)
+			}
+		})
+	})
+
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(8).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Wrap().Gap(4).Children(func() {
+			for _, opt := range []struct{ id, label string }{
+				{"5h", "5h"},
+				{"today", "Today"},
+				{"7d", "7 days"},
+				{"30d", "30 days"},
+			} {
+				opt := opt
+				pillTab(c, p, opt.label, curPeriod == opt.id, func() {
+					a.fetchLLMUsage(opt.id, false)
 				})
-				ui.Column(c).Gap(3).MinWidth(134).Children(func() {
-					ui.Text(c, "KV Cache").FontSize(12).TextColor(p.Muted)
-					kvVal := "0%"
-					if tot.CacheReadTokens > 0 || tot.CacheHitPct > 0 {
-						kvVal = fmt.Sprintf("%.1f%%", tot.CacheHitPct)
-					}
-					ui.Text(c, kvVal).Font("JetBrains Mono").FontSize(16).FontWeight(600).TextColor(p.Ink)
-					ui.Text(c, fmt.Sprintf("%s read · %s write",
-						formatCompactUsageInt(tot.CacheReadTokens),
-						formatCompactUsageInt(tot.CacheWriteTokens))).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+			}
+		})
+		quietButton(c, p, lucide.RefreshCw(), "Refresh", func() {
+			a.fetchLLMUsage(curPeriod, true)
+		})
+	})
+
+	// 2. Allowance Progress-Meter Cards: SmashMem Budget + Active Model's Matched Subscription ONLY
+	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Stretch).Gap(12).Children(func() {
+		// Left Card: SmashMem Budget
+		ui.Column(c.Key("usage-budget-card")).MinWidth(300).Grow(1).Basis(0).Radius(12).
+			Background(p.Card).Border(1, p.Border).Padding(14, 16).Gap(10).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Text(c, "SmashMem Budget").FontSize(13.5).FontWeight(600).TextColor(p.Ink)
+					softTag(c, p, "neutral", budgetBadgeLabel(b, backendIsMagpie))
 				})
-				ui.Column(c).Gap(3).MinWidth(108).Children(func() {
-					ui.Text(c, "Spend").FontSize(12).TextColor(p.Muted)
-					spendVal := "—"
-					spendSub := "unpriced"
-					if tot.Priced {
-						spendVal = fmt.Sprintf("$%.4f", tot.CostUSD)
-						if tot.CostUSD >= 0.10 {
-							spendVal = fmt.Sprintf("$%.2f", tot.CostUSD)
-						}
-						spendSub = snap.Source
-						if spendSub == "" {
-							spendSub = "metered"
-						}
-					}
-					ui.Text(c, spendVal).Font("JetBrains Mono").FontSize(16).FontWeight(600).TextColor(p.Ink)
-					ui.Text(c, spendSub).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
-				})
-				ui.Column(c).Gap(3).MinWidth(118).Children(func() {
-					ui.Text(c, "Requests").FontSize(12).TextColor(p.Muted)
-					ui.Text(c, formatUsageInt(tot.Calls)).Font("JetBrains Mono").FontSize(16).FontWeight(600).TextColor(p.Ink)
-					reqSub := "0 errors · 0 held"
-					if tot.Errors > 0 || tot.BudgetBlocked > 0 {
-						reqSub = fmt.Sprintf("%d errors · %d held", tot.Errors, tot.BudgetBlocked)
-					}
-					ui.Text(c, reqSub).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+				quietButton(c, p, lucide.SlidersHorizontal(), "Edit limit", func() {
+					a.llmLimitEditOpen = !a.llmLimitEditOpen
 				})
 			})
 
-			rows := snap.ByTask
-			if len(rows) == 0 {
-				for _, tk := range store.CanonicalLLMTasks {
-					rows = append(rows, store.LLMTaskUsage{Task: tk})
-				}
-			}
-			var maxTaskTok int64 = 1
-			for _, r := range rows {
-				if r.TotalTokens > maxTaskTok {
-					maxTaskTok = r.TotalTokens
-				}
-			}
-			ui.Column(c).FillWidth().Gap(6).Children(func() {
-				for _, row := range rows {
-					pct := float32(0)
-					if row.TotalTokens > 0 {
-						pct = max(0.03, float32(row.TotalTokens)/float32(maxTaskTok))
-					}
-					rowMeta := fmt.Sprintf("%s tok · %d", formatCompactUsageInt(row.TotalTokens), row.Calls)
-					if row.CacheReadTokens > 0 {
-						rowMeta = fmt.Sprintf("%s tok · %.0f%% kv · %d", formatCompactUsageInt(row.TotalTokens), row.CacheHitPct, row.Calls)
-					}
-					ui.Row(c.Key("llm-tk-" + row.Task)).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-						ui.Text(c, taskDisplayLabel(row.Task)).Width(58).FontSize(12.5).TextColor(p.Ink).Shrink(0)
-						ui.Row(c).Grow(1).MinWidth(60).Height(6).Radius(3).Background(p.Well).Children(func() {
+			hasTokCap := b.Enabled && b.Window != "off" && b.MaxTokens > 0
+			hasCostCap := b.Enabled && b.Window != "off" && b.MaxCostUSD > 0 && pricedAvail
+			hasStopCap := backendIsMagpie && b.Enabled && b.StopAtWindowPct > 0
+
+			if !hasTokCap && !hasCostCap && !hasStopCap {
+				ui.Text(c, fmt.Sprintf("%s tokens used · no active ceiling", formatCompactUsageInt(tot.TotalTokens))).
+					Font("JetBrains Mono").FontSize(12).TextColor(p.Muted)
+				ui.Row(c).FillWidth().Height(6).Radius(3).Background(p.Well)
+			} else {
+				if hasTokCap {
+					pct := min(100.0, 100.0*float64(b.UsedTokens)/float64(max(int64(1), b.MaxTokens)))
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, fmt.Sprintf("%s / %s tok", formatCompactUsageInt(b.UsedTokens), formatCompactUsageInt(b.MaxTokens))).
+								Font("JetBrains Mono").FontSize(12).TextColor(p.Ink)
+							meta := fmt.Sprintf("%.0f%%", pct)
+							if !b.ResetsAt.IsZero() {
+								meta += " · resets " + b.ResetsAt.In(time.Local).Format("15:04")
+							}
+							ui.Text(c, meta).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+						})
+						ui.Row(c).FillWidth().Height(6).Radius(3).Background(p.Well).Children(func() {
 							if pct > 0 {
-								ui.Box(c).WidthPercent(pct * 100).Height(6).Radius(3).Background(p.LayerE)
+								ui.Box(c).WidthPercent(float32(max(2.0, pct))).Height(6).Radius(3).
+									Background(meterFillColor(p, pct, b.Tripped && b.TripReason == "max_tokens"))
 							}
 						})
-						ui.Text(c, rowMeta).
-							Width(176).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted).SingleLine().Shrink(0)
 					})
 				}
-			})
-
-			showPeerKV := isMagpieTab && (snap.GatewayCache != nil || len(snap.PeerAgents) > 0)
-			showImpact := snap.AgentImpact != nil && snap.AgentImpact.TotalChecks > 0
-			if showPeerKV || showImpact {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Padding(2, 0, 0, 0).Children(func() {
-					ui.Text(c, "Agent KV").Width(78).FontSize(12).TextColor(p.Muted).Shrink(0)
-					if isMagpieTab && snap.GatewayCache != nil {
-						gw := snap.GatewayCache
-						ui.Row(c.Key("mp-kv-gw")).Height(22).Padding(0, 8).Radius(7).Background(p.Well).
-							AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
-							ui.Text(c, "Gateway").FontSize(11.5).FontWeight(500).TextColor(p.Ink)
-							ui.Text(c, fmt.Sprintf("%.1f%% · %s", gw.CacheHitPct, formatCompactUsageInt(gw.CacheReadTokens))).
-								Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+				if hasCostCap {
+					pct := min(100.0, 100.0*b.UsedCostUSD/math.Max(0.0001, b.MaxCostUSD))
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, fmt.Sprintf("%s / $%.2f", formatUSDCompact(b.UsedCostUSD), b.MaxCostUSD)).
+								Font("JetBrains Mono").FontSize(12).TextColor(p.Ink)
+							ui.Text(c, fmt.Sprintf("%.0f%%", pct)).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
 						})
-					}
-					if isMagpieTab {
-						peerLimit := min(len(snap.PeerAgents), 4)
-						for idx := 0; idx < peerLimit; idx++ {
-							peer := snap.PeerAgents[idx]
-							ui.Row(c.Key("mp-kv-peer-"+peer.ID)).Height(22).Padding(0, 8).Radius(7).Background(p.Well).
-								AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
-								ui.Text(c, peer.Name).FontSize(11.5).FontWeight(500).TextColor(p.Ink)
-								ui.Text(c, fmt.Sprintf("%.0f%% · %s", peer.CacheHitPct, formatCompactUsageInt(peer.CacheReadTokens))).
-									Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
-							})
-						}
-					}
-					if showImpact {
-						imp := snap.AgentImpact
-						ui.Row(c.Key("sm-kv-impact")).Height(22).Padding(0, 8).Radius(7).Background(p.Well).
-							AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
-							ui.Text(c, "Prefix kept").FontSize(11.5).FontWeight(500).TextColor(p.Ink)
-							ui.Text(c, fmt.Sprintf("%.0f%% 0B (%d/%d)", imp.PassthroughPct, imp.ZeroBytePassthroughs, imp.TotalChecks)).
-								Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+						ui.Row(c).FillWidth().Height(6).Radius(3).Background(p.Well).Children(func() {
+							if pct > 0 {
+								ui.Box(c).WidthPercent(float32(max(2.0, pct))).Height(6).Radius(3).
+									Background(meterFillColor(p, pct, b.Tripped && b.TripReason == "max_cost_usd"))
+							}
 						})
-					}
-				})
+					})
+				}
+				if hasStopCap && !hasTokCap && !hasCostCap {
+					pct := min(100.0, b.MaxWindowUsedPct)
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+							lbl := fmt.Sprintf("Subscription stop at %d%%", b.StopAtWindowPct)
+							if b.ActiveWindowLabel != "" {
+								lbl = b.ActiveWindowLabel
+							}
+							ui.Text(c, lbl).FontSize(12).TextColor(p.Ink)
+							ui.Text(c, fmt.Sprintf("%.0f%% / %d%%", pct, b.StopAtWindowPct)).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+						})
+						ui.Row(c).FillWidth().Height(6).Radius(3).Background(p.Well).Children(func() {
+							if pct > 0 {
+								ui.Box(c).WidthPercent(float32(max(2.0, pct))).Height(6).Radius(3).
+									Background(meterFillColor(p, pct, b.Tripped && b.TripReason == "quota_window"))
+							}
+						})
+					})
+				}
 			}
 
-			if isMagpieTab && len(snap.Quotas) > 0 {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Padding(2, 0, 0, 0).Children(func() {
-					ui.Text(c, "Subscriptions").Width(78).FontSize(12).TextColor(p.Muted).Shrink(0)
-					for _, q := range snap.Quotas {
-						for _, win := range q.Windows {
-							ui.Row(c.Key("mp-q-"+q.Provider+"-"+q.Pin+"-"+win.Name)).
-								Height(22).Padding(0, 8).Radius(7).Background(p.Well).
-								AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
-								ui.Text(c, q.Name).FontSize(11.5).FontWeight(500).TextColor(p.Ink)
-								ui.Text(c, fmt.Sprintf("%s %.0f%%", win.Name, win.UsedPct)).
-									Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
-							})
-						}
-					}
-				})
+			if b.Tripped && b.TripMessage != "" {
+				ui.Text(c, b.TripMessage).FontSize(12).TextColor(p.Warn)
 			}
 		})
 
-		// 3. Guardrail controls: orthogonal Periodic Cap + Subscription Stop %
-		ui.Column(c).FillWidth().Padding(14, 18).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Gap(10).Children(func() {
-			curWin := a.llmLimitWindow
-			if curWin == "" {
-				curWin = "off"
+		// Right Card(s): ONLY the active selected model's matched Magpie subscription card (omitted when none matches)
+		if backendIsMagpie && len(snap.Quotas) > 0 {
+			for qi, q := range snap.Quotas {
+				if qi >= 2 {
+					break
+				}
+				q := q
+				ui.Column(c.Key("usage-sub-"+q.Provider+"-"+q.Pin)).MinWidth(270).Grow(1).Basis(0).Radius(12).
+					Background(p.Card).Border(1, p.Border).Padding(14, 16).Gap(10).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+						ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+							ui.Text(c, q.Name).FontSize(13.5).FontWeight(600).TextColor(p.Ink)
+							if q.Plan != "" {
+								softTag(c, p, "neutral", q.Plan)
+							} else if q.Provider != "" {
+								softTag(c, p, "neutral", q.Provider)
+							}
+						})
+						if b.Enabled && b.StopAtWindowPct > 0 {
+							ui.Text(c, fmt.Sprintf("stop %d%%", b.StopAtWindowPct)).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+						}
+					})
+					for _, win := range q.Windows {
+						pct := max(0.0, min(100.0, win.UsedPct))
+						winTripped := b.Enabled && b.StopAtWindowPct > 0 && pct >= float64(b.StopAtWindowPct)
+						ui.Column(c.Key("usage-win-" + q.Provider + "-" + win.Name)).FillWidth().Gap(4).Children(func() {
+							ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, win.Name).FontSize(12).TextColor(p.Muted)
+								meta := fmt.Sprintf("%.0f%% used", pct)
+								if !win.ResetsAt.IsZero() {
+									meta += " · resets " + win.ResetsAt.In(time.Local).Format("15:04")
+								}
+								ui.Text(c, meta).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Ink)
+							})
+							ui.Row(c).FillWidth().Height(6).Radius(3).Background(p.Well).Children(func() {
+								if pct > 0 {
+									ui.Box(c).WidthPercent(float32(max(2.0, pct))).Height(6).Radius(3).
+										Background(meterFillColor(p, pct, winTripped))
+								}
+							})
+						})
+					}
+				})
 			}
+		}
+	})
+
+	// Collapsible Inline Guardrail Editor (unfolds cleanly when "Edit limit" is toggled)
+	if a.llmLimitEditOpen {
+		curWin := a.llmLimitWindow
+		if curWin == "" {
+			curWin = "off"
+		}
+		ui.Column(c.Key("usage-limit-editor")).FillWidth().Radius(12).Background(p.Card).Border(1, p.Border).
+			Padding(14, 16).Gap(10).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(8).Children(func() {
 				ui.Row(c).AlignItems(ui.Center).Wrap().Gap(4).Children(func() {
 					ui.Text(c, "Periodic cap").FontSize(12.5).FontWeight(500).TextColor(p.Ink).Padding(0, 4, 0, 0)
@@ -1735,15 +1849,14 @@ func (a *application) renderLLMUsageAndLimitsCard(c *ui.Context, p deskColors, i
 						})
 					}
 				})
-				dirty := a.llmLimitsDirty(isMagpieTab, pricedAvail)
-				if allowPrimarySave && dirty {
-					primaryButton(c, p, "Save Limits", func() { a.saveLLMLimits(isMagpieTab, pricedAvail) })
+				if a.llmLimitsDirty(backendIsMagpie, pricedAvail) {
+					primaryButton(c, p, "Save Limits", func() { a.saveLLMLimits(backendIsMagpie, pricedAvail) })
 				} else {
-					quietButton(c, p, nil, "Save Limits", func() { a.saveLLMLimits(isMagpieTab, pricedAvail) })
+					quietButton(c, p, nil, "Save Limits", func() { a.saveLLMLimits(backendIsMagpie, pricedAvail) })
 				}
 			})
 
-			if curWin != "off" || isMagpieTab {
+			if curWin != "off" || backendIsMagpie {
 				ui.Row(c).FillWidth().AlignItems(ui.End).Wrap().Gap(12).Children(func() {
 					if curWin != "off" {
 						ui.Column(c).Width(168).Gap(4).Children(func() {
@@ -1764,7 +1877,7 @@ func (a *application) renderLLMUsageAndLimitsCard(c *ui.Context, p deskColors, i
 							})
 						}
 					}
-					if isMagpieTab {
+					if backendIsMagpie {
 						ui.Column(c).Width(168).Gap(4).Children(func() {
 							ui.Text(c, "Subscription stop %").FontSize(12).TextColor(p.Muted)
 							components.TextBox(c, &a.llmLimitStopPctIn, components.TextBoxOptions{}).
@@ -1774,14 +1887,336 @@ func (a *application) renderLLMUsageAndLimitsCard(c *ui.Context, p deskColors, i
 				})
 			}
 
-			switch {
-			case a.llmLimitErr != "":
+			if a.llmLimitErr != "" {
 				ui.Text(c, a.llmLimitErr).FontSize(12).TextColor(p.Danger)
-			case b.Tripped && b.TripMessage != "":
-				ui.Text(c, b.TripMessage).FontSize(12).TextColor(p.Warn)
-			default:
-				ui.Text(c, "Holds background distillation and linking without degrading queued sessions; manual Ask shows a limit notice.").
+			} else {
+				ui.Text(c, "Pauses background distillation and linking without losing queued sessions; manual Ask shows a limit notice.").
 					FontSize(12).TextColor(p.Muted)
+			}
+		})
+	}
+
+	// 3. Magpie-native 4-Cell 1px-Hairline KPI Strip (TOKENS | CACHE READ | REASONING | CALLS)
+	type kpiCell struct {
+		key      string
+		val      string
+		label    string
+		sub      string
+		subColor ui.Color
+	}
+	cacheSub := fmt.Sprintf("hit rate %.1f%%", tot.CacheHitPct)
+	if tot.CacheWriteTokens > 0 {
+		cacheSub += " · " + formatCompactUsageInt(tot.CacheWriteTokens) + " write"
+	}
+	cacheSubCol := p.Tertiary
+	if tot.CacheReadTokens > 0 && tot.CacheHitPct >= 50 {
+		cacheSubCol = p.Ok
+	} else if tot.Calls >= 5 && tot.CacheHitPct < 20 && tot.InputTokens > 0 {
+		cacheSubCol = p.Danger
+	}
+	reasonSub := "inside output"
+	if tot.OutputTokens > 0 && tot.ReasoningTokens > 0 {
+		reasonSub = fmt.Sprintf("inside output (%.0f%%)", min(100.0, 100.0*float64(tot.ReasoningTokens)/float64(tot.OutputTokens)))
+	}
+	callsSub := fmt.Sprintf("%d failed · %d held", tot.Errors, tot.BudgetBlocked)
+	callsSubCol := p.Tertiary
+	if tot.Errors > 0 {
+		callsSubCol = p.Danger
+	} else if tot.BudgetBlocked > 0 {
+		callsSubCol = p.Warn
+	}
+
+	kpis := []kpiCell{
+		{
+			key:      "tokens",
+			val:      formatCompactUsageInt(tot.TotalTokens),
+			label:    "TOKENS",
+			sub:      fmt.Sprintf("%s in · %s out", formatCompactUsageInt(tot.InputTokens), formatCompactUsageInt(tot.OutputTokens)),
+			subColor: p.Tertiary,
+		},
+		{
+			key:      "cache",
+			val:      formatCompactUsageInt(tot.CacheReadTokens),
+			label:    "CACHE READ",
+			sub:      cacheSub,
+			subColor: cacheSubCol,
+		},
+		{
+			key:      "reasoning",
+			val:      formatCompactUsageInt(tot.ReasoningTokens),
+			label:    "REASONING",
+			sub:      reasonSub,
+			subColor: p.Tertiary,
+		},
+		{
+			key:      "calls",
+			val:      formatUsageInt(tot.Calls),
+			label:    "CALLS",
+			sub:      callsSub,
+			subColor: callsSubCol,
+		},
+	}
+
+	ui.Row(c.Key("usage-kpi-strip")).FillWidth().Radius(12).Background(p.Card).Border(1, p.Border).Clip().Children(func() {
+		for idx, k := range kpis {
+			leftB := float32(0)
+			if idx > 0 {
+				leftB = 0.5
+			}
+			ui.Column(c.Key("kpi-"+k.key)).Grow(1).Basis(0).MinWidth(130).Padding(14, 16).Gap(3).
+				BorderWidth(0, 0, 0, leftB).BorderColor(p.Border).Children(func() {
+				ui.Text(c, k.val).Font("JetBrains Mono").FontSize(20).FontWeight(600).TextColor(p.Ink).SingleLine()
+				ui.Text(c, k.label).FontSize(11).FontWeight(600).LetterSpacing(0.5).TextColor(p.Muted).SingleLine()
+				ui.Text(c, k.sub).Font("JetBrains Mono").FontSize(11.5).TextColor(k.subColor).SingleLine().Ellipsis("…")
+			})
+		}
+	})
+
+	// 4. Stacked Vertical Timeline Bar Chart (Prompt + KV Cache base, Output incl. Reasoning top)
+	series := snap.Series
+	if len(series) == 0 {
+		_, series = store.EmptyLLMUsageSeries(curPeriod, time.Now())
+	}
+	var peakTok int64
+	for _, sb := range series {
+		if t := sb.PromptTokens + sb.OutputTokens; t > peakTok {
+			peakTok = t
+		}
+	}
+
+	ui.Column(c.Key("usage-timeline-card")).FillWidth().Radius(12).Background(p.Card).Border(1, p.Border).
+		Padding(14, 16).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(8).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(12).Children(func() {
+				tlTitle := "Token timeline"
+				if snap.SeriesScope == "gateway" {
+					tlTitle = "Gateway timeline"
+				}
+				ui.Text(c, tlTitle).FontSize(12.5).FontWeight(600).TextColor(p.Ink)
+				ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
+					ui.Box(c).Size(8, 8).Radius(2).Background(p.LayerE.Alpha(0.36))
+					ui.Text(c, "Prompt + KV").FontSize(11.5).TextColor(p.Muted)
+				})
+				ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
+					ui.Box(c).Size(8, 8).Radius(2).Background(p.LayerE)
+					ui.Text(c, "Output").FontSize(11.5).TextColor(p.Muted)
+				})
+			})
+			ui.Text(c, "Peak "+formatCompactUsageInt(peakTok)).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+		})
+
+		chartSeries := append([]store.LLMUsageBucket(nil), series...)
+		maxBar := peakTok
+		ui.Box(c.Key("usage-timeline-bars")).FillWidth().Height(72).Draw(func(pt *ui.Painter, r ui.Rect) {
+			pt.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, p.Border, 0)
+			n := len(chartSeries)
+			if n == 0 || r.W <= 0 || r.H <= 4 {
+				return
+			}
+			slotW := r.W / float32(n)
+			gap := max(float32(2), min(float32(6), slotW*0.22))
+			barW := max(float32(3), min(float32(28), slotW-gap))
+			availH := r.H - 4
+			for i, sb := range chartSeries {
+				bx := r.X + float32(i)*slotW + (slotW-barW)/2
+				totB := sb.PromptTokens + sb.OutputTokens
+				if totB <= 0 || maxBar <= 0 {
+					pt.Fill(ui.Rect{X: bx, Y: r.Y + r.H - 3, W: barW, H: 2}, p.Well, 1)
+					continue
+				}
+				totalH := max(float32(3), availH*float32(totB)/float32(maxBar))
+				outH := totalH * float32(sb.OutputTokens) / float32(totB)
+				promptH := totalH - outH
+				if promptH > 0.5 {
+					pt.Fill(ui.Rect{X: bx, Y: r.Y + r.H - 1 - promptH, W: barW, H: promptH}, p.LayerE.Alpha(0.36), 2)
+				}
+				if outH > 0.5 {
+					pt.Fill(ui.Rect{X: bx, Y: r.Y + r.H - 1 - totalH, W: barW, H: outH}, p.LayerE, 2)
+				}
+			}
+		})
+
+		ui.Row(c).FillWidth().Justify(ui.SpaceBetween).Children(func() {
+			n := len(series)
+			if n <= 7 {
+				for _, sb := range series {
+					ui.Text(c, sb.Label).Font("JetBrains Mono").FontSize(11).TextColor(p.Tertiary)
+				}
+				return
+			}
+			ticks := []int{0, n / 4, n / 2, (3 * n) / 4, n - 1}
+			lastIdx := -1
+			for _, ti := range ticks {
+				if ti == lastIdx || ti < 0 || ti >= n {
+					continue
+				}
+				lastIdx = ti
+				ui.Text(c, series[ti].Label).Font("JetBrains Mono").FontSize(11).TextColor(p.Tertiary)
+			}
+		})
+	})
+
+	// 5. Two-Column Magpie .row.stat Breakdown Lists: SmashMem Tasks & Agents / KV Cache
+	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Stretch).Gap(12).Children(func() {
+		// Left Breakdown: SmashMem Tasks (Distill, Links, Brief, Ask)
+		taskRows := snap.ByTask
+		if len(taskRows) == 0 {
+			for _, tk := range store.CanonicalLLMTasks {
+				taskRows = append(taskRows, store.LLMTaskUsage{Task: tk})
+			}
+		}
+		var maxTaskTok int64 = 1
+		for _, r := range taskRows {
+			if r.TotalTokens > maxTaskTok {
+				maxTaskTok = r.TotalTokens
+			}
+		}
+
+		ui.Column(c.Key("usage-tasks-card")).MinWidth(300).Grow(1).Basis(0).Radius(12).
+			Background(p.Card).Border(1, p.Border).Padding(14, 16).Gap(10).Children(func() {
+			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "SmashMem Tasks").FontSize(13).FontWeight(600).TextColor(p.Ink)
+				ui.Text(c, "tokens · KV hit").FontSize(11.5).TextColor(p.Tertiary)
+			})
+			for _, row := range taskRows {
+				share := float32(0)
+				if row.TotalTokens > 0 {
+					share = max(0.04, float32(row.TotalTokens)/float32(maxTaskTok))
+				}
+				hitCol := p.Tertiary
+				if row.Calls >= 5 && row.CacheHitPct < 50 {
+					hitCol = p.Danger
+				} else if row.CacheReadTokens > 0 && row.CacheHitPct >= 50 {
+					hitCol = p.Ok
+				}
+				subMeta := formatCallsCount(row.Calls)
+				if row.AvgLatencyMs > 0 {
+					subMeta += fmt.Sprintf(" · %.0fms", row.AvgLatencyMs)
+				}
+				ui.Row(c.Key("llm-tk-" + row.Task)).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+					ui.Column(c).Width(84).Gap(1).Shrink(0).Children(func() {
+						ui.Text(c, taskDisplayLabel(row.Task)).FontSize(12.5).FontWeight(500).TextColor(p.Ink).SingleLine()
+						ui.Text(c, subMeta).Font("JetBrains Mono").FontSize(11).TextColor(p.Tertiary).SingleLine()
+					})
+					ui.Row(c).Grow(1).MinWidth(36).Height(4).Radius(2).Background(p.Well).Children(func() {
+						if share > 0 {
+							ui.Box(c).WidthPercent(share * 100).Height(4).Radius(2).Background(p.LayerE)
+						}
+					})
+					ui.Column(c).AlignItems(ui.End).Gap(1).Shrink(0).Children(func() {
+						ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+							ui.Text(c, formatCompactUsageInt(row.TotalTokens)).Font("JetBrains Mono").FontSize(12).FontWeight(600).TextColor(p.Ink)
+							if row.Priced && row.CostUSD > 0 {
+								ui.Text(c, formatUSDCompact(row.CostUSD)).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Ok)
+							}
+						})
+						ui.Text(c, fmt.Sprintf("%s · %.0f%% hit", formatCompactUsageInt(row.CacheReadTokens), row.CacheHitPct)).
+							Font("JetBrains Mono").FontSize(11).TextColor(hitCol)
+					})
+				})
+			}
+		})
+
+		// Right Breakdown: Agents & KV Cache (Magpie peer coding agents + SmashMem 0-byte prefix preservation)
+		ui.Column(c.Key("usage-agents-card")).MinWidth(300).Grow(1).Basis(0).Radius(12).
+			Background(p.Card).Border(1, p.Border).Padding(14, 16).Gap(10).Children(func() {
+			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, "Agents & KV Cache").FontSize(13).FontWeight(600).TextColor(p.Ink)
+				if snap.AgentImpact != nil && snap.AgentImpact.TotalChecks > 0 {
+					softTag(c, p, "ok", fmt.Sprintf("Prefix kept %.0f%%", snap.AgentImpact.PassthroughPct))
+				}
+			})
+
+			type agentStatRow struct {
+				key       string
+				name      string
+				calls     int64
+				totalTok  int64
+				cacheRead int64
+				hitPct    float64
+			}
+			var aRows []agentStatRow
+			if backendIsMagpie {
+				limit := min(len(snap.PeerAgents), 4)
+				for i := 0; i < limit; i++ {
+					pa := snap.PeerAgents[i]
+					aRows = append(aRows, agentStatRow{
+						key:       pa.ID,
+						name:      pa.Name,
+						calls:     pa.Calls,
+						totalTok:  pa.InputTokens + pa.CacheReadTokens + pa.CacheWriteTokens + pa.OutputTokens,
+						cacheRead: pa.CacheReadTokens,
+						hitPct:    pa.CacheHitPct,
+					})
+				}
+			}
+			aRows = append(aRows, agentStatRow{
+				key:       "smashmem",
+				name:      "SmashMem",
+				calls:     tot.Calls,
+				totalTok:  tot.TotalTokens,
+				cacheRead: tot.CacheReadTokens,
+				hitPct:    tot.CacheHitPct,
+			})
+
+			var maxAgentTok int64 = 1
+			for _, ar := range aRows {
+				if ar.totalTok > maxAgentTok {
+					maxAgentTok = ar.totalTok
+				}
+			}
+
+			for _, ar := range aRows {
+				share := float32(0)
+				if ar.totalTok > 0 {
+					share = max(0.04, float32(ar.totalTok)/float32(maxAgentTok))
+				}
+				hitCol := p.Tertiary
+				barCol := p.LayerE
+				if ar.calls >= 5 && ar.hitPct < 50 {
+					hitCol = p.Danger
+					barCol = p.Danger
+				} else if ar.cacheRead > 0 && ar.hitPct >= 50 {
+					hitCol = p.Ok
+					barCol = p.Ok
+				}
+				ui.Row(c.Key("usage-ag-" + ar.key)).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+					ui.Column(c).Width(84).Gap(1).Shrink(0).Children(func() {
+						ui.Text(c, ar.name).FontSize(12.5).FontWeight(500).TextColor(p.Ink).SingleLine().Ellipsis("…")
+						ui.Text(c, formatCallsCount(ar.calls)).Font("JetBrains Mono").FontSize(11).TextColor(p.Tertiary).SingleLine()
+					})
+					ui.Row(c).Grow(1).MinWidth(36).Height(4).Radius(2).Background(p.Well).Children(func() {
+						if share > 0 {
+							ui.Box(c).WidthPercent(share * 100).Height(4).Radius(2).Background(barCol)
+						}
+					})
+					ui.Column(c).AlignItems(ui.End).Gap(1).Shrink(0).Children(func() {
+						ui.Text(c, formatCompactUsageInt(ar.totalTok)).Font("JetBrains Mono").FontSize(12).FontWeight(600).TextColor(p.Ink)
+						ui.Text(c, fmt.Sprintf("%s · %.0f%% hit", formatCompactUsageInt(ar.cacheRead), ar.hitPct)).
+							Font("JetBrains Mono").FontSize(11).TextColor(hitCol)
+					})
+				})
+			}
+
+			if snap.AgentImpact != nil && snap.AgentImpact.TotalChecks > 0 {
+				imp := snap.AgentImpact
+				ui.Row(c).FillWidth().Padding(6, 0, 0, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).
+					Justify(ui.SpaceBetween).AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+					ui.Text(c, fmt.Sprintf("0-byte passthrough · %d/%d checks", imp.ZeroBytePassthroughs, imp.TotalChecks)).
+						Font("JetBrains Mono").FontSize(11).TextColor(p.Muted)
+					if imp.StickyInjections > 0 {
+						ui.Text(c, fmt.Sprintf("%d sticky (avg %d B)", imp.StickyInjections, imp.AvgInjectedBytes)).
+							Font("JetBrains Mono").FontSize(11).TextColor(p.Tertiary)
+					}
+				})
+			} else if backendIsMagpie && snap.GatewayCache != nil {
+				gw := snap.GatewayCache
+				ui.Row(c).FillWidth().Padding(6, 0, 0, 0).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).
+					Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "Gateway KV total").FontSize(11.5).TextColor(p.Muted)
+					ui.Text(c, fmt.Sprintf("%s read · %.1f%% hit", formatCompactUsageInt(gw.CacheReadTokens), gw.CacheHitPct)).
+						Font("JetBrains Mono").FontSize(11).TextColor(p.Muted)
+				})
 			}
 		})
 	})

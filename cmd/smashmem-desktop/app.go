@@ -46,6 +46,7 @@ const (
 	settingsGeneral    = "General"
 	settingsConnectors = "Connectors"
 	settingsAIModels   = "AI Models"
+	settingsUsage      = "Usage & Limits"
 	settingsExtensions = "Graph Extensions"
 	settingsSync       = "Sync"
 	settingsData       = "Data"
@@ -295,6 +296,7 @@ type application struct {
 	llmEnabled        bool
 	llmUsage          llm.UsageSnapshot
 	llmUsagePeriod    string // "5h" | "today" | "7d" | "30d"
+	llmLimitEditOpen  bool
 	llmLimitWindow    string // "off" | "5h" | "day" | "week" | "month"
 	llmLimitTokensIn  string
 	llmLimitCostIn    string

@@ -222,6 +222,7 @@ func (a *application) settingsNavigation(c *ui.Context, p deskColors) {
 		{settingsGeneral, "General", lucide.SlidersHorizontal},
 		{settingsConnectors, "Connectors", lucide.Plug},
 		{settingsAIModels, "AI Models", lucide.Cpu},
+		{settingsUsage, "Usage & Limits", lucide.Activity},
 		{settingsSync, "Sync", lucide.RefreshCw},
 		{settingsExtensions, "Graph Extensions", lucide.Layers},
 		{settingsData, "Data", lucide.Database},
@@ -240,7 +241,12 @@ func (a *application) settingsNavigation(c *ui.Context, p deskColors) {
 			bg = p.Selected
 		}
 		ui.Row(c.Key("set-"+it.tab)).FillWidth().Padding(8, 10).Radius(8).Background(bg).
-			AlignItems(ui.Center).Gap(10).Cursor(ui.CursorPointer).OnClick(func() { a.settingsTab = it.tab }).Children(func() {
+			AlignItems(ui.Center).Gap(10).Cursor(ui.CursorPointer).OnClick(func() {
+			a.settingsTab = it.tab
+			if it.tab == settingsUsage {
+				a.fetchLLMUsage(a.llmUsagePeriod, false)
+			}
+		}).Children(func() {
 			components.Icon(c, it.icon()).Size(18, 18).TextColor(p.Muted)
 			ui.Text(c, it.label).FontSize(14).FontWeight(weightIf(active, 500, 400)).TextColor(p.Ink)
 		})

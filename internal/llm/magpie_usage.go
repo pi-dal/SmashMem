@@ -271,12 +271,14 @@ type MagpiePeerCache struct {
 }
 
 type cachedMagpieUsage struct {
-	data      MagpieAgentUsage
-	found     bool
-	gateway   MagpieCacheSummary
-	hasGW     bool
-	peers     []MagpiePeerCache
-	fetchedAt time.Time
+	data       MagpieAgentUsage
+	found      bool
+	gateway    MagpieCacheSummary
+	hasGW      bool
+	peers      []MagpiePeerCache
+	bucketKind string
+	series     []store.LLMUsageBucket
+	fetchedAt  time.Time
 }
 
 type cachedMagpieQuotas struct {
@@ -428,13 +430,25 @@ func (m *MagpieMonitor) FetchUsage(ctx context.Context, baseURL, apiKey, period 
 	var payload struct {
 		Period     string `json:"period"`
 		Since      string `json:"since"`
+		Bucket     string `json:"bucket"`
 		Calls      int64  `json:"calls"`
 		Input      int64  `json:"input"`
 		Output     int64  `json:"output"`
 		CacheRead  int64  `json:"cache_read"`
 		CacheWrite int64  `json:"cache_write"`
 		Reasoning  int64  `json:"reasoning"`
-		Agents     []struct {
+		Series     []struct {
+			Label      string  `json:"label"`
+			Time       string  `json:"time"`
+			Calls      int64   `json:"calls"`
+			Input      int64   `json:"input"`
+			Output     int64   `json:"output"`
+			CacheRead  int64   `json:"cache_read"`
+			CacheWrite int64   `json:"cache_write"`
+			Reasoning  int64   `json:"reasoning"`
+			Cost       float64 `json:"cost"`
+		} `json:"series"`
+		Agents []struct {
 			ID         string  `json:"id"`
 			Name       string  `json:"name"`
 			Last       string  `json:"last"`
@@ -531,6 +545,25 @@ func (m *MagpieMonitor) FetchUsage(ctx context.Context, baseURL, apiKey, period 
 		}
 	}
 
+	bucketKind := strings.TrimSpace(payload.Bucket)
+	series := make([]store.LLMUsageBucket, 0, len(payload.Series))
+	for _, sb := range payload.Series {
+		inTok := max(int64(0), sb.Input)
+		crTok := max(int64(0), sb.CacheRead)
+		cwTok := max(int64(0), sb.CacheWrite)
+		series = append(series, store.LLMUsageBucket{
+			Label:           strings.TrimSpace(sb.Label),
+			Time:            parseOptionalTime(sb.Time),
+			Calls:           max(int64(0), sb.Calls),
+			InputTokens:     inTok,
+			PromptTokens:    inTok + crTok + cwTok,
+			OutputTokens:    max(int64(0), sb.Output),
+			CacheReadTokens: crTok,
+			ReasoningTokens: max(int64(0), sb.Reasoning),
+			CostUSD:         max(0.0, sb.Cost),
+		})
+	}
+
 	out.TotalTokens = out.InputTokens + out.OutputTokens
 	if staleToday {
 		out = MagpieAgentUsage{Period: mpPeriod}
@@ -538,19 +571,52 @@ func (m *MagpieMonitor) FetchUsage(ctx context.Context, baseURL, apiKey, period 
 		gw = MagpieCacheSummary{}
 		hasGW = false
 		peers = nil
+		bucketKind = ""
+		series = nil
 	}
 
 	m.mu.Lock()
 	m.usage[cacheKey] = cachedMagpieUsage{
-		data:      out,
-		found:     found,
-		gateway:   gw,
-		hasGW:     hasGW,
-		peers:     peers,
-		fetchedAt: now,
+		data:       out,
+		found:      found,
+		gateway:    gw,
+		hasGW:      hasGW,
+		peers:      peers,
+		bucketKind: bucketKind,
+		series:     series,
+		fetchedAt:  now,
 	}
 	m.mu.Unlock()
 	return out, found, nil
+}
+
+// FetchUsageSeries returns the cached timeline buckets from /v1/magpie/usage (making zero extra HTTP calls when FetchUsage already ran).
+func (m *MagpieMonitor) FetchUsageSeries(ctx context.Context, baseURL, apiKey, period string, refresh bool) (string, []store.LLMUsageBucket, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return "", nil, fmt.Errorf("empty magpie base_url")
+	}
+	mpPeriod := normalizeMagpieUsagePeriod(period)
+	cacheKey := base + "|" + mpPeriod
+	now := time.Now()
+
+	if !refresh {
+		m.mu.Lock()
+		if entry, ok := m.usage[cacheKey]; ok && now.Sub(entry.fetchedAt) < magpieUsageCacheTTL && startOfLocalDay(entry.fetchedAt).Equal(startOfLocalDay(now)) {
+			cp := append([]store.LLMUsageBucket(nil), entry.series...)
+			m.mu.Unlock()
+			return entry.bucketKind, cp, nil
+		}
+		m.mu.Unlock()
+	}
+	if _, _, err := m.FetchUsage(ctx, baseURL, apiKey, period, refresh); err != nil {
+		return "", nil, err
+	}
+	m.mu.Lock()
+	entry := m.usage[cacheKey]
+	cp := append([]store.LLMUsageBucket(nil), entry.series...)
+	m.mu.Unlock()
+	return entry.bucketKind, cp, nil
 }
 
 // FetchUsageOverview returns the gateway-wide KV cache summary and external coding agents' KV cache hit rates

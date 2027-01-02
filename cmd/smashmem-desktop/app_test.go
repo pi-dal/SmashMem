@@ -733,7 +733,7 @@ func TestDesktopAppAllPagesAndDiaryGraph(t *testing.T) {
 	})
 	a.selectPage(pageSettings)
 	waitCondition(t, tt, func() bool { return a.syncMode != "" })
-	for _, tab := range []string{settingsGeneral, settingsConnectors, settingsData, settingsExtensions, settingsAPIDocs, settingsSync, settingsAIModels} {
+	for _, tab := range []string{settingsGeneral, settingsConnectors, settingsData, settingsExtensions, settingsAPIDocs, settingsSync, settingsAIModels, settingsUsage} {
 		click(tab)
 		tt.SetDark(false)
 		tt.SetSize(1040, 680)
@@ -2164,6 +2164,14 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 							{"name": "5 hours", "used": 64, "remaining": 36, "resetsAt": "2027-01-01T21:00:00Z"},
 						},
 					},
+					{
+						"provider": "qoder",
+						"name":     "Qoder",
+						"kind":     "plan",
+						"windows": []map[string]any{
+							{"name": "Credits", "used": 100, "remaining": 0},
+						},
+					},
 				},
 			})
 		default:
@@ -2266,37 +2274,56 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 
 	a.settingsTab = settingsAIModels
 	a.selectPage(pageSettings)
+	// AI Models is now clean and uncluttered, offering a 1-click jump into Settings > Usage & Limits.
+	waitCondition(t, tt, func() bool {
+		return tt.HasText("Magpie Gateway") && tt.HasText("Usage & Limits") && !tt.HasText("CACHE READ")
+	})
+	captureDir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+	tt.SetDark(false)
+	tt.SetSize(1280, 800)
+	tt.Frame()
+	savePNG(t, captureDir, "ai-models-slim-light.png", tt)
+
+	if err := tt.Click("Usage & Limits"); err != nil {
+		t.Fatalf("Click Usage & Limits from AI Models: %v", err)
+	}
+	if a.settingsTab != settingsUsage {
+		t.Fatalf("expected navigation to settingsUsage, got %q", a.settingsTab)
+	}
 	waitCondition(t, tt, func() bool {
 		return tt.HasText("Usage & Limits") &&
-			tt.HasText("KV Cache") &&
-			tt.HasText("20.0%") &&
-			tt.HasText("Agent KV") &&
+			tt.HasText("TOKENS") &&
+			tt.HasText("CACHE READ") &&
+			tt.HasText("REASONING") &&
+			tt.HasText("CALLS") &&
+			tt.HasText("ChatGPT") &&
 			tt.HasText("Pi") &&
-			tt.HasText("Distill") &&
-			tt.HasText("ChatGPT")
+			tt.HasText("Distill")
 	})
+	if tt.HasText("Qoder") {
+		t.Fatalf("unrelated subscription Qoder must NOT be displayed when active model owned_by=codex")
+	}
 
-	// Check both light & dark themes at standard 1280x800 and minimum 1040x680 viewports.
-	captureDir := os.Getenv("SMASHMEM_CAPTURE_DIR")
+	// Check both light & dark themes at standard 1280x800 and minimum 1040x680 viewports on dedicated Usage & Limits tab.
 	for _, dark := range []bool{false, true} {
 		tt.SetDark(dark)
 		tt.SetSize(1280, 800)
 		tt.Frame()
-		checkSurface(t, tt, fmt.Sprintf("ai-models-usage-1280-dark-%v", dark), dark)
+		checkSurface(t, tt, fmt.Sprintf("usage-tab-1280-dark-%v", dark), dark)
 		if dark {
-			savePNG(t, captureDir, "ai-models-magpie-dark.png", tt)
+			savePNG(t, captureDir, "usage-tab-magpie-dark.png", tt)
 		} else {
-			savePNG(t, captureDir, "ai-models-magpie-light.png", tt)
+			savePNG(t, captureDir, "usage-tab-magpie-light.png", tt)
 		}
 		tt.SetSize(1040, 680)
 		tt.Frame()
-		checkSurface(t, tt, fmt.Sprintf("ai-models-usage-dark-%v", dark), dark)
+		checkSurface(t, tt, fmt.Sprintf("usage-tab-1040-dark-%v", dark), dark)
 	}
 	tt.SetDark(false)
 
-	// Switch view period to Last 5h and back to Today.
-	if err := tt.Click("Last 5h"); err != nil {
-		t.Fatalf("Click Last 5h: %v", err)
+	// Switch view period to 5h and back to Today.
+	if err := tt.Click("5h"); err != nil {
+		t.Fatalf("Click 5h: %v", err)
 	}
 	waitCondition(t, tt, func() bool { return a.llmUsagePeriod == "5h" && a.llmUsage.Period == "5h" })
 	if err := tt.Click("Today"); err != nil {
@@ -2304,8 +2331,10 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 	}
 	waitCondition(t, tt, func() bool { return a.llmUsagePeriod == "today" && a.llmUsage.Period == "today" })
 
-	// Configure a daily 100k token limit (below current 165k today usage) + 80% subscription stop-loss and save.
-	tt.Scroll(600, 400, 0, 240)
+	// Open inline budget editor on SmashMem Budget card, set daily 100k token limit + 80% stop-loss, and save.
+	if err := tt.Click("Edit limit"); err != nil {
+		t.Fatalf("Click Edit limit: %v", err)
+	}
 	tt.Frame()
 	if err := tt.Click("Daily"); err != nil {
 		t.Fatalf("Click Daily: %v", err)
@@ -2324,26 +2353,24 @@ func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
 		t.Fatalf("saved limits mismatch: %+v", a.cfgView.LLM.Limits)
 	}
 	tt.Frame()
-	savePNG(t, captureDir, "ai-models-magpie-paused-compact-light.png", tt)
-	tt.Scroll(600, 400, 0, -240)
-	tt.Frame()
+	savePNG(t, captureDir, "usage-tab-paused-compact-light.png", tt)
 
-	// Switch to OpenAI-Compatible with an unpriced endpoint and verify USD limit guidance is shown.
+	// Switch provider to unpriced OpenAI-Compatible: subscription card disappears and inline editor shows Token limit only.
 	a.llmProvider = "openai"
 	a.llmBaseInput = "http://127.0.0.1:11434/v1"
+	a.llmUsage.Quotas = nil
 	a.llmUsage.Budget.PricedAvailable = false
+	a.llmLimitEditOpen = true
 	tt.SetSize(1280, 800)
 	tt.Frame()
-	if err := tt.Click("OpenAI-Compatible"); err != nil {
-		t.Fatalf("Click OpenAI-Compatible: %v", err)
+	if tt.HasText("ChatGPT") {
+		t.Fatalf("subscription card must be hidden when provider has no matched subscription")
 	}
-	tt.Scroll(600, 400, 0, 260)
-	tt.Frame()
 	if !tt.HasText("Token limit only (unpriced endpoint)") {
-		t.Fatalf("expected unpriced USD limit hint on OpenAI-Compatible tab, texts=%v", tt.Texts())
+		t.Fatalf("expected unpriced USD limit hint on Usage & Limits tab, texts=%v", tt.Texts())
 	}
-	checkSurface(t, tt, "ai-models-openai-usage-light", false)
-	savePNG(t, captureDir, "ai-models-openai-unpriced-light.png", tt)
+	checkSurface(t, tt, "usage-tab-openai-unpriced-light", false)
+	savePNG(t, captureDir, "usage-tab-openai-unpriced-light.png", tt)
 }
 
 func TestReviewFix10DesktopOffSkipsHiddenDraftValidationAndTabSync(t *testing.T) {
@@ -2403,10 +2430,11 @@ func TestReviewFix10DesktopOffSkipsHiddenDraftValidationAndTabSync(t *testing.T)
 		return a.aiModelTab == "OpenAI-Compatible" && tt.HasText("Usage & Limits")
 	})
 
-	// 2. Put invalid draft text in Token limit, scroll down into the Periodic cap controls on 1040x680,
+	// 2. Navigate to dedicated Usage & Limits tab, open Edit limit, put invalid draft text in Token limit,
 	// click "Off" and click "Save Limits": hidden draft input must NOT block turning Periodic cap Off!
+	a.settingsTab = settingsUsage
+	a.llmLimitEditOpen = true
 	a.llmLimitTokensIn = "not-a-number"
-	tt.Scroll(600, 400, 0, 240)
 	tt.Frame()
 	if err := tt.Click("Off"); err != nil {
 		t.Fatalf("Click Off: %v", err)

@@ -76,7 +76,7 @@ type BudgetStatus struct {
 	MagpieLimitSynced bool      `json:"magpie_limit_synced"`
 }
 
-// UsageSnapshot is the unified response payload for GET /api/v1/llm/usage, CLI, and Desktop Settings › AI Models.
+// UsageSnapshot is the unified response payload for GET /api/v1/llm/usage, CLI, and Desktop Settings › Usage & Limits.
 type UsageSnapshot struct {
 	Period       string                  `json:"period"` // 5h | today | 7d | 30d
 	Since        time.Time               `json:"since"`
@@ -84,6 +84,9 @@ type UsageSnapshot struct {
 	Model        string                  `json:"model"`
 	Source       string                  `json:"source"` // magpie+local | local
 	Totals       UsageTotals             `json:"totals"`
+	SeriesBucket string                  `json:"series_bucket,omitempty"` // 30m | hour | day
+	SeriesScope  string                  `json:"series_scope,omitempty"`  // smashmem | gateway
+	Series       []store.LLMUsageBucket  `json:"series,omitempty"`
 	ByTask       []store.LLMTaskUsage    `json:"by_task"`
 	GatewayCache *MagpieCacheSummary     `json:"gateway_cache,omitempty"`
 	PeerAgents   []MagpiePeerCache       `json:"peer_agents,omitempty"`
@@ -279,21 +282,31 @@ func parseRetryAfter(h http.Header, now time.Time) time.Time {
 	return now.Add(5 * time.Minute)
 }
 
-func resolveTargetQuotaProvider(cfg config.LLMConfig, catalog map[string]MagpieModel) string {
-	if explicit := strings.ToLower(strings.TrimSpace(cfg.Limits.QuotaProvider)); explicit != "" {
-		return explicit
+func resolveModelQuotaProvider(modelID string, catalog map[string]MagpieModel) string {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return ""
 	}
-	modelID := strings.TrimSpace(cfg.Model)
 	if mm, ok := catalog[modelID]; ok && strings.TrimSpace(mm.OwnedBy) != "" {
-		return strings.ToLower(strings.TrimSpace(mm.OwnedBy))
+		prov := strings.ToLower(strings.TrimSpace(mm.OwnedBy))
+		if prov != "auto" && prov != "group" && prov != "magpie" {
+			return prov
+		}
 	}
 	if idx := strings.IndexByte(modelID, '/'); idx > 0 {
 		prefix := strings.ToLower(strings.TrimSpace(modelID[:idx]))
-		if prefix != "auto" && prefix != "group" {
+		if prefix != "auto" && prefix != "group" && prefix != "magpie" {
 			return prefix
 		}
 	}
 	return ""
+}
+
+func resolveTargetQuotaProvider(cfg config.LLMConfig, catalog map[string]MagpieModel) string {
+	if explicit := strings.ToLower(strings.TrimSpace(cfg.Limits.QuotaProvider)); explicit != "" {
+		return explicit
+	}
+	return resolveModelQuotaProvider(cfg.Model, catalog)
 }
 
 func evaluateQuotaWindowStop(
@@ -470,7 +483,7 @@ func (svc *Service) evaluateBudget(ctx context.Context, cfg config.LLMConfig, ta
 	if lim.PeriodicActive() {
 		if lim.MaxTokens > 0 && st.UsedTokens >= lim.MaxTokens {
 			resetsAt := computeReset()
-			msg := fmt.Sprintf("LLM %s token limit reached (%d / %d tokens) — adjust in Settings › AI Models", lim.Window, st.UsedTokens, lim.MaxTokens)
+			msg := fmt.Sprintf("LLM %s token limit reached (%d / %d tokens) — adjust in Settings › Usage & Limits", lim.Window, st.UsedTokens, lim.MaxTokens)
 			st.Tripped = true
 			st.TripReason = "max_tokens"
 			st.TripMessage = msg
@@ -479,7 +492,7 @@ func (svc *Service) evaluateBudget(ctx context.Context, cfg config.LLMConfig, ta
 		}
 		if lim.MaxCostUSD > 0 && st.UsedCostUSD+1e-12 >= lim.MaxCostUSD {
 			resetsAt := computeReset()
-			msg := fmt.Sprintf("LLM %s spend limit reached ($%.4f / $%.4f) — adjust in Settings › AI Models", lim.Window, st.UsedCostUSD, lim.MaxCostUSD)
+			msg := fmt.Sprintf("LLM %s spend limit reached ($%.4f / $%.4f) — adjust in Settings › Usage & Limits", lim.Window, st.UsedCostUSD, lim.MaxCostUSD)
 			st.Tripped = true
 			st.TripReason = "max_cost_usd"
 			st.TripMessage = msg
@@ -549,10 +562,13 @@ func (svc *Service) Usage(ctx context.Context, period string, refresh bool) (Usa
 		Source:   "local",
 	}
 
-	var mpUsage MagpieAgentUsage
-	mpFound := false
+	var (
+		mpUsage MagpieAgentUsage
+		mpFound bool
+		catalog map[string]MagpieModel
+	)
 	if isMP && strings.TrimSpace(cfg.BaseURL) != "" {
-		_, _ = svc.magpie.FetchCatalog(ctx, cfg.BaseURL, authKey, true, refresh)
+		catalog, _ = svc.magpie.FetchCatalog(ctx, cfg.BaseURL, authKey, true, refresh)
 		if normPeriod != "5h" {
 			if mp, found, err := svc.magpie.FetchUsage(ctx, cfg.BaseURL, authKey, normPeriod, refresh); err == nil && found {
 				mpUsage = mp
@@ -565,11 +581,17 @@ func (svc *Service) Usage(ctx context.Context, period string, refresh bool) (Usa
 		}
 	}
 
+	var (
+		localCalls  int64
+		localBucket string
+		localSeries []store.LLMUsageBucket
+	)
 	if svc.store != nil {
 		local, err := svc.store.QueryLLMUsage(ctx, since)
 		if err != nil {
 			return snap, err
 		}
+		localCalls = local.Calls
 		snap.ByTask = local.ByTask
 		snap.Totals = UsageTotals{
 			Calls:            local.Calls,
@@ -586,10 +608,20 @@ func (svc *Service) Usage(ctx context.Context, period string, refresh bool) (Usa
 			Priced:           local.Priced,
 			LastCallAt:       local.LastCallAt,
 		}
+		if bKind, bSeries, serr := svc.store.QueryLLMUsageSeries(ctx, normPeriod, now); serr == nil {
+			localBucket = bKind
+			localSeries = bSeries
+		}
 		if impact, ierr := svc.store.QueryAgentCacheImpact(ctx, since); ierr == nil && impact.TotalChecks > 0 {
 			snap.AgentImpact = &impact
 		}
 	}
+	if len(localSeries) == 0 {
+		localBucket, localSeries = store.EmptyLLMUsageSeries(normPeriod, now)
+	}
+	snap.SeriesBucket = localBucket
+	snap.SeriesScope = "smashmem"
+	snap.Series = localSeries
 
 	if mpFound {
 		snap.Source = "magpie+local"
@@ -630,11 +662,26 @@ func (svc *Service) Usage(ctx context.Context, period string, refresh bool) (Usa
 					snap.PeerAgents = peers
 				}
 			}
+			if localCalls == 0 {
+				if mpBucket, mpSeries, serr := svc.magpie.FetchUsageSeries(ctx, cfg.BaseURL, authKey, normPeriod, false); serr == nil && len(mpSeries) > 0 && (mpFound || snap.GatewayCache != nil) {
+					if mpBucket != "" {
+						snap.SeriesBucket = mpBucket
+					}
+					snap.SeriesScope = "gateway"
+					snap.Series = mpSeries
+				}
+			}
 		}
-		if cards, err := svc.magpie.FetchQuotas(ctx, cfg.BaseURL, authKey, refresh); err == nil {
-			for _, c := range cards {
-				if len(c.Windows) > 0 {
-					snap.Quotas = append(snap.Quotas, c)
+		if len(catalog) == 0 {
+			catalog, _ = svc.magpie.CachedCatalog(cfg.BaseURL)
+		}
+		matchedProv := resolveModelQuotaProvider(cfg.Model, catalog)
+		if matchedProv != "" {
+			if cards, err := svc.magpie.FetchQuotas(ctx, cfg.BaseURL, authKey, refresh); err == nil {
+				for _, c := range cards {
+					if len(c.Windows) > 0 && !c.Disabled && c.Error == "" && strings.EqualFold(c.Provider, matchedProv) {
+						snap.Quotas = append(snap.Quotas, c)
+					}
 				}
 			}
 		}

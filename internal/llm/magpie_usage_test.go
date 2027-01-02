@@ -284,6 +284,88 @@ exit 1
 	}
 }
 
+func TestUsageFiltersQuotasToSelectedModelAndBuildsTimelineSeries(t *testing.T) {
+	ctx := context.Background()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "auto/gpt-5.4-mini", "display_name": "GPT-5.4 mini", "owned_by": "jiezi"},
+					{"id": "auto/gpt-6-luna", "display_name": "GPT-6 Luna", "owned_by": "codex"},
+				},
+			})
+		case "/v1/magpie/usage":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"period": r.URL.Query().Get("period"),
+				"bucket": "hour",
+				"series": []map[string]any{
+					{"label": "10", "time": "2027-01-01T10:00:00-08:00", "calls": 5, "input": 4000, "output": 2000, "cache_read": 8000},
+					{"label": "11", "time": "2027-01-01T11:00:00-08:00", "calls": 8, "input": 6000, "output": 3000, "cache_read": 12000},
+				},
+				"agents": []map[string]any{
+					{"id": "SmashMem", "name": "SmashMem", "calls": 13, "input": 10000, "output": 5000, "cache_read": 2000},
+				},
+			})
+		case "/v1/magpie/quotas":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{
+						"provider": "codex",
+						"name":     "ChatGPT",
+						"kind":     "subscription",
+						"windows":  []map[string]any{{"name": "5 hours", "used": 25, "remaining": 75}},
+					},
+					{
+						"provider": "qoder",
+						"name":     "Qoder",
+						"kind":     "plan",
+						"windows":  []map[string]any{{"name": "Credits", "used": 100, "remaining": 0}},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	// 1. Model auto/gpt-5.4-mini resolves owned_by="jiezi" (no subscription card) -> Quotas MUST be empty, Series populated!
+	svc := llm.New(nil, config.LLMConfig{
+		Enabled:  true,
+		Provider: "magpie",
+		BaseURL:  ts.URL + "/v1",
+		APIKey:   "magpie",
+		Model:    "auto/gpt-5.4-mini",
+	})
+	snapUnsub, err := svc.Usage(ctx, "today", true)
+	if err != nil {
+		t.Fatalf("Usage unsub: %v", err)
+	}
+	if len(snapUnsub.Quotas) != 0 {
+		t.Fatalf("expected 0 quotas when selected model owned_by=jiezi has no subscription, got %+v", snapUnsub.Quotas)
+	}
+	if len(snapUnsub.Series) == 0 {
+		t.Fatalf("expected non-empty timeline Series on UsageSnapshot")
+	}
+
+	// 2. Switching model to auto/gpt-6-luna (owned_by="codex") surfaces ONLY ChatGPT (codex), never Qoder!
+	svc.UpdateConfig(config.LLMConfig{
+		Enabled:  true,
+		Provider: "magpie",
+		BaseURL:  ts.URL + "/v1",
+		APIKey:   "magpie",
+		Model:    "auto/gpt-6-luna",
+	})
+	snapCodex, err := svc.Usage(ctx, "today", true)
+	if err != nil {
+		t.Fatalf("Usage codex: %v", err)
+	}
+	if len(snapCodex.Quotas) != 1 || snapCodex.Quotas[0].Provider != "codex" {
+		t.Fatalf("expected strictly 1 matched quota card (codex), got %+v", snapCodex.Quotas)
+	}
+}
+
 func TestReviewFix11GatewayKeyRejectsGarbageStdoutAndClearsDeletedKeyID(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
