@@ -274,25 +274,32 @@ type application struct {
 	closureSQLRequest uint64
 
 	// Settings & Connectors & Cross-Device Sync
-	cfgView        config.Config
-	magpieStatus   llm.MagpieStatus
-	syncStatus     syncer.Status
-	syncEnabled    bool
-	syncMode       string // folder | remote | both
-	syncFolderIn   string
-	syncRemoteIn   string
-	syncTokenIn    string
-	syncReportMsg  string
-	connectorQuery string
-	aiModelTab     string // "Magpie" | "OpenAI-Compatible" | "Offline"
-	modelSearch    string
-	modelGroup     string // "Recommended" | "Auto" | "Claude" | "GPT" | "Gemini" | "Kimi" | "All"
-	llmTestMsg     string
-	llmProvider    string
-	llmBaseInput   string
-	llmModelInput  string
-	llmKeyInput    string
-	llmEnabled     bool
+	cfgView           config.Config
+	magpieStatus      llm.MagpieStatus
+	syncStatus        syncer.Status
+	syncEnabled       bool
+	syncMode          string // folder | remote | both
+	syncFolderIn      string
+	syncRemoteIn      string
+	syncTokenIn       string
+	syncReportMsg     string
+	connectorQuery    string
+	aiModelTab        string // "Magpie" | "OpenAI-Compatible" | "Offline"
+	modelSearch       string
+	modelGroup        string // "Recommended" | "Auto" | "Claude" | "GPT" | "Gemini" | "Kimi" | "All"
+	llmTestMsg        string
+	llmProvider       string
+	llmBaseInput      string
+	llmModelInput     string
+	llmKeyInput       string
+	llmEnabled        bool
+	llmUsage          llm.UsageSnapshot
+	llmUsagePeriod    string // "5h" | "today" | "7d" | "30d"
+	llmLimitWindow    string // "off" | "5h" | "day" | "week" | "month"
+	llmLimitTokensIn  string
+	llmLimitCostIn    string
+	llmLimitStopPctIn string
+	llmLimitErr       string
 }
 
 func newApplication(apiURL string) *application {
@@ -315,6 +322,8 @@ func newApplication(apiURL string) *application {
 		connectorTab:      "AI Tools",
 		aiModelTab:        "Magpie",
 		modelGroup:        "Recommended",
+		llmUsagePeriod:    "today",
+		llmLimitWindow:    "off",
 		threadShowTools:   true,
 		threadSelectedRow: -1,
 		agentHitDays:      7,
@@ -988,7 +997,7 @@ func (a *application) loadPageData(p string, request uint64) {
 		})
 	case pageSettings:
 		var wg sync.WaitGroup
-		wg.Add(4)
+		wg.Add(5)
 		go func() {
 			defer wg.Done()
 			var cfg config.Config
@@ -1001,7 +1010,19 @@ func (a *application) loadPageData(p string, request uint64) {
 					a.llmModelInput = cfg.LLM.Model
 					a.llmKeyInput = cfg.LLM.APIKey
 					a.syncTokenIn = cfg.Sync.RemoteToken
+					a.syncLLMLimitInputs(cfg.LLM.Limits)
 				})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			period := a.llmUsagePeriod
+			if period == "" {
+				period = "today"
+			}
+			var snap llm.UsageSnapshot
+			if err := a.getJSON("/api/v1/llm/usage?period="+url.QueryEscape(period), &snap); err == nil {
+				post(func() { a.llmUsage = snap })
 			}
 		}()
 		go func() {

@@ -2079,3 +2079,192 @@ func TestShutdownLoadingScreenLifecycle(t *testing.T) {
 		t.Fatal("expected isShutdownDone() == true after engine teardown completes")
 	}
 }
+
+func TestDesktopAIModelsUsageAndLimits(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SMASHMEM_HOME", home)
+	t.Setenv("SMASHMEM_MAGPIE_BIN", "/nonexistent-magpie-bin")
+
+	if v, err := parseTokenLimitShorthand("500k"); err != nil || v != 500_000 {
+		t.Fatalf("parseTokenLimitShorthand(500k) = (%d, %v), want 500000", v, err)
+	}
+	if v, err := parseTokenLimitShorthand("1.5m"); err != nil || v != 1_500_000 {
+		t.Fatalf("parseTokenLimitShorthand(1.5m) = (%d, %v), want 1500000", v, err)
+	}
+
+	mockMP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{
+						"id":             "auto/gpt-5.4-mini",
+						"display_name":   "GPT-5.4 mini",
+						"owned_by":       "codex",
+						"context_window": 272000,
+						"pricing": map[string]any{
+							"prompt":     "0.000001",
+							"completion": "0.000004",
+						},
+					},
+				},
+			})
+		case "/v1/magpie/usage":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"period": r.URL.Query().Get("period"),
+				"since":  "2027-01-01T00:00:00-08:00",
+				"agents": []map[string]any{
+					{
+						"id":     "SmashMem",
+						"name":   "SmashMem",
+						"calls":  42,
+						"input":  120000,
+						"output": 45000,
+						"cost":   0.30,
+					},
+				},
+			})
+		case "/v1/magpie/quotas":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object": "list",
+				"data": []map[string]any{
+					{
+						"provider":     "codex",
+						"name":         "ChatGPT",
+						"kind":         "subscription",
+						"plan":         "plus",
+						"lastServedAt": "2027-01-01T16:30:00Z",
+						"windows": []map[string]any{
+							{"name": "5 hours", "used": 64, "remaining": 36, "resetsAt": "2027-01-01T21:00:00Z"},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mockMP.Close)
+
+	port := strings.TrimPrefix(mockMP.URL, "http://127.0.0.1:")
+	gwPath := filepath.Join(home, "gateway.json")
+	if err := os.WriteFile(gwPath, []byte(`{"addr":"[::]:`+port+`","version":"0.1.6649"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SMASHMEM_MAGPIE_GATEWAY", gwPath)
+
+	srvPG, err := pgtest.Start()
+	if err != nil {
+		t.Fatalf("pgtest.Start: %v", err)
+	}
+	t.Cleanup(srvPG.Stop)
+	ctx := context.Background()
+	pool, cleanup, err := srvPG.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+
+	s := store.New(pool, "desktop-usage-test")
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.RecordLLMUsage(ctx, store.LLMUsageEntry{
+		TaskKind:     "distill",
+		Provider:     "magpie",
+		Model:        "auto/gpt-5.4-mini",
+		Status:       "ok",
+		InputTokens:  90000,
+		OutputTokens: 30000,
+		CostUSD:      0.21,
+		Priced:       true,
+	})
+	_ = s.RecordLLMUsage(ctx, store.LLMUsageEntry{
+		TaskKind:     "links",
+		Provider:     "magpie",
+		Model:        "auto/gpt-5.4-mini",
+		Status:       "ok",
+		InputTokens:  30000,
+		OutputTokens: 15000,
+		CostUSD:      0.09,
+		Priced:       true,
+	})
+
+	cfg := config.Default()
+	cfg.HomeDir = home
+	cfg.LLM = config.LLMConfig{
+		Enabled:  true,
+		Provider: "magpie",
+		BaseURL:  mockMP.URL + "/v1",
+		APIKey:   "magpie",
+		Model:    "auto/gpt-5.4-mini",
+	}
+	imp := importers.NewManager(s, cfg.Sources)
+	llmSvc := llm.New(s, cfg.LLM)
+	httpSrv := api.New(cfg, s, imp, llmSvc, "16.16")
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	a := newApplication(ts.URL)
+	a.skillRoot = t.TempDir()
+	tt := ui.NewTester(a.view, 1040, 680)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	a.refreshAll()
+	waitCondition(t, tt, func() bool { return a.online })
+
+	a.settingsTab = settingsAIModels
+	a.selectPage(pageSettings)
+	waitCondition(t, tt, func() bool {
+		return tt.HasText("Usage & Limits") && tt.HasText("Distill") && tt.HasText("ChatGPT")
+	})
+
+	// Check both light & dark themes at minimum 1040x680 viewport.
+	for _, dark := range []bool{false, true} {
+		tt.SetDark(dark)
+		tt.SetSize(1040, 680)
+		tt.Frame()
+		checkSurface(t, tt, fmt.Sprintf("ai-models-usage-dark-%v", dark), dark)
+	}
+	tt.SetDark(false)
+
+	// Switch view period to Last 5h and back to Today.
+	if err := tt.Click("Last 5h"); err != nil {
+		t.Fatalf("Click Last 5h: %v", err)
+	}
+	waitCondition(t, tt, func() bool { return a.llmUsagePeriod == "5h" && a.llmUsage.Period == "5h" })
+	if err := tt.Click("Today"); err != nil {
+		t.Fatalf("Click Today: %v", err)
+	}
+	waitCondition(t, tt, func() bool { return a.llmUsagePeriod == "today" && a.llmUsage.Period == "today" })
+
+	// Configure a daily 100k token limit (below current 165k today usage) + 80% subscription stop-loss and save.
+	if err := tt.Click("Daily"); err != nil {
+		t.Fatalf("Click Daily: %v", err)
+	}
+	a.llmLimitTokensIn = "100k"
+	a.llmLimitCostIn = "1.50"
+	a.llmLimitStopPctIn = "80"
+	tt.Frame()
+	if err := tt.Click("Save Limits"); err != nil {
+		t.Fatalf("Click Save Limits: %v", err)
+	}
+	waitCondition(t, tt, func() bool {
+		return a.llmUsage.Budget.Tripped && tt.HasText("Auto-memory paused")
+	})
+	if a.cfgView.LLM.Limits.MaxTokens != 100_000 || a.cfgView.LLM.Limits.StopAtWindowPct != 80 {
+		t.Fatalf("saved limits mismatch: %+v", a.cfgView.LLM.Limits)
+	}
+
+	// Switch to OpenAI-Compatible with an unpriced endpoint and verify USD limit guidance is shown.
+	a.llmProvider = "openai"
+	a.llmBaseInput = "http://127.0.0.1:11434/v1"
+	a.llmUsage.Budget.PricedAvailable = false
+	if err := tt.Click("OpenAI-Compatible"); err != nil {
+		t.Fatalf("Click OpenAI-Compatible: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Token limit only (unpriced endpoint)") {
+		t.Fatalf("expected unpriced USD limit hint on OpenAI-Compatible tab, texts=%v", tt.Texts())
+	}
+	checkSurface(t, tt, "ai-models-openai-usage-light", false)
+}

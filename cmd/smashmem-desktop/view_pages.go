@@ -2,9 +2,11 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1176,6 +1178,7 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p deskColors) {
 				})
 			})
 		})
+		a.renderLLMUsageAndLimitsCard(c, p, false, false)
 		return
 	}
 
@@ -1237,6 +1240,8 @@ func (a *application) renderSettingsAIModels(c *ui.Context, p deskColors) {
 			}
 		})
 	})
+
+	a.renderLLMUsageAndLimitsCard(c, p, true, activeMagpie)
 
 	// 2. Searchable Grouped Model Picker (clean list rows with 0.5px dividers & checkmarks)
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
@@ -1311,6 +1316,412 @@ func (a *application) selectMagpieModel(modelID string) {
 		a.llmBaseInput = a.magpieStatus.BaseURL
 		a.noticeMsg = "Model saved · " + modelID
 		a.refreshAll()
+	})
+}
+
+func parseTokenLimitShorthand(raw string) (int64, error) {
+	s := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(raw, ",", "")))
+	if s == "" || s == "0" || s == "off" || s == "none" {
+		return 0, nil
+	}
+	mult := 1.0
+	switch {
+	case strings.HasSuffix(s, "k"):
+		mult = 1_000
+		s = strings.TrimSpace(strings.TrimSuffix(s, "k"))
+	case strings.HasSuffix(s, "m"):
+		mult = 1_000_000
+		s = strings.TrimSpace(strings.TrimSuffix(s, "m"))
+	}
+	val, err := strconv.ParseFloat(s, 64)
+	if err != nil || val < 0 {
+		return 0, fmt.Errorf("enter a positive token count such as 500k or 2000000")
+	}
+	return int64(val * mult), nil
+}
+
+func (a *application) syncLLMLimitInputs(lim config.LLMLimitsConfig) {
+	norm := lim.Normalize()
+	if !norm.PeriodicActive() {
+		a.llmLimitWindow = "off"
+	} else {
+		a.llmLimitWindow = norm.Window
+	}
+	if norm.MaxTokens > 0 {
+		a.llmLimitTokensIn = strconv.FormatInt(norm.MaxTokens, 10)
+	} else {
+		a.llmLimitTokensIn = ""
+	}
+	if norm.MaxCostUSD > 0 {
+		a.llmLimitCostIn = strconv.FormatFloat(norm.MaxCostUSD, 'f', -1, 64)
+	} else {
+		a.llmLimitCostIn = ""
+	}
+	if norm.StopAtWindowPct > 0 {
+		a.llmLimitStopPctIn = strconv.Itoa(norm.StopAtWindowPct)
+	} else {
+		a.llmLimitStopPctIn = ""
+	}
+	a.llmLimitErr = ""
+}
+
+func (a *application) fetchLLMUsage(period string, refresh bool) {
+	if period == "" {
+		period = "today"
+	}
+	a.llmUsagePeriod = period
+	q := url.Values{}
+	q.Set("period", period)
+	if refresh {
+		q.Set("refresh", "1")
+	}
+	path := "/api/v1/llm/usage?" + q.Encode()
+	go func() {
+		var snap llm.UsageSnapshot
+		if err := a.getJSON(path, &snap); err == nil {
+			a.post(func() { a.llmUsage = snap })
+		}
+	}()
+}
+
+func (a *application) buildCandidateLLMLimits(isMagpieTab, pricedAvail bool) (config.LLMLimitsConfig, error) {
+	win := a.llmLimitWindow
+	if win == "" {
+		win = "off"
+	}
+	tok, err := parseTokenLimitShorthand(a.llmLimitTokensIn)
+	if err != nil {
+		return config.LLMLimitsConfig{}, err
+	}
+	var usd float64
+	if (isMagpieTab || pricedAvail) && strings.TrimSpace(a.llmLimitCostIn) != "" {
+		cleanCost := strings.TrimPrefix(strings.TrimSpace(a.llmLimitCostIn), "$")
+		v, cerr := strconv.ParseFloat(cleanCost, 64)
+		if cerr != nil || v < 0 {
+			return config.LLMLimitsConfig{}, fmt.Errorf("enter a non-negative USD amount such as 2.50")
+		}
+		usd = v
+	}
+	stopPct := a.cfgView.LLM.Limits.StopAtWindowPct
+	if isMagpieTab {
+		rawPct := strings.TrimSuffix(strings.TrimSpace(a.llmLimitStopPctIn), "%")
+		if rawPct == "" || rawPct == "0" {
+			stopPct = 0
+		} else {
+			v, perr := strconv.Atoi(rawPct)
+			if perr != nil || v < 0 || v > 100 {
+				return config.LLMLimitsConfig{}, fmt.Errorf("enter a subscription stop percentage between 1 and 100")
+			}
+			stopPct = v
+		}
+	}
+	lim := config.LLMLimitsConfig{
+		Window:          win,
+		MaxTokens:       tok,
+		MaxCostUSD:      usd,
+		StopAtWindowPct: stopPct,
+		QuotaProvider:   a.cfgView.LLM.Limits.QuotaProvider,
+	}.Normalize()
+	lim.Enabled = (lim.Window != "off" && (lim.MaxTokens > 0 || lim.MaxCostUSD > 0)) || lim.StopAtWindowPct > 0
+	return lim, nil
+}
+
+func (a *application) llmLimitsDirty(isMagpieTab, pricedAvail bool) bool {
+	cand, err := a.buildCandidateLLMLimits(isMagpieTab, pricedAvail)
+	if err != nil {
+		return true
+	}
+	cur := a.cfgView.LLM.Limits.Normalize()
+	curWin := cur.Window
+	if !cur.PeriodicActive() {
+		curWin = "off"
+	}
+	candWin := cand.Window
+	if !cand.PeriodicActive() {
+		candWin = "off"
+	}
+	return cand.Enabled != cur.Enabled ||
+		candWin != curWin ||
+		(candWin != "off" && (cand.MaxTokens != cur.MaxTokens || cand.MaxCostUSD != cur.MaxCostUSD)) ||
+		cand.StopAtWindowPct != cur.StopAtWindowPct
+}
+
+func (a *application) saveLLMLimits(isMagpieTab, pricedAvail bool) {
+	lim, err := a.buildCandidateLLMLimits(isMagpieTab, pricedAvail)
+	if err != nil {
+		a.llmLimitErr = err.Error()
+		return
+	}
+	a.llmLimitErr = ""
+	var out llm.UsageSnapshot
+	a.submitAction("PUT", "/api/v1/config/llm/limits", lim, &out, func() {
+		a.cfgView.LLM.Limits = lim
+		a.llmUsage = out
+		a.syncLLMLimitInputs(lim)
+		a.noticeMsg = "LLM budget limits saved"
+		a.fetchLLMUsage(a.llmUsagePeriod, true)
+	})
+}
+
+func formatUsageInt(n int64) string {
+	s := strconv.FormatInt(max(int64(0), n), 10)
+	if len(s) <= 3 {
+		return s
+	}
+	var out []byte
+	rem := len(s) % 3
+	if rem > 0 {
+		out = append(out, s[:rem]...)
+		if len(s) > rem {
+			out = append(out, ',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		out = append(out, s[i:i+3]...)
+		if i+3 < len(s) {
+			out = append(out, ',')
+		}
+	}
+	return string(out)
+}
+
+func formatCompactUsageInt(n int64) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return strconv.FormatInt(max(int64(0), n), 10)
+	}
+}
+
+func pausedGuardrailTag(b llm.BudgetStatus) string {
+	if !b.ResetsAt.IsZero() {
+		return "Auto-memory paused · resets " + b.ResetsAt.In(time.Local).Format("15:04")
+	}
+	return "Auto-memory paused"
+}
+
+func taskDisplayLabel(task string) string {
+	switch task {
+	case "distill":
+		return "Distill"
+	case "links":
+		return "Links"
+	case "brief":
+		return "Brief"
+	case "ask":
+		return "Ask"
+	default:
+		return task
+	}
+}
+
+func (a *application) renderLLMUsageAndLimitsCard(c *ui.Context, p deskColors, isMagpieTab bool, allowPrimarySave bool) {
+	snap := a.llmUsage
+	tot := snap.Totals
+	b := snap.Budget
+	pricedAvail := isMagpieTab || b.PricedAvailable
+	curPeriod := a.llmUsagePeriod
+	if curPeriod == "" {
+		curPeriod = "today"
+	}
+
+	ui.Column(c).FillWidth().Radius(14).Background(p.Card).Border(1, p.Border).Children(func() {
+		// 1. Header: Usage & Limits + live guardrail tag + period pills
+		ui.Row(c).FillWidth().Padding(14, 18).AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(10).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Wrap().Gap(8).Children(func() {
+				ui.Text(c, "Usage & Limits").FontSize(14).FontWeight(600).TextColor(p.Ink)
+				switch {
+				case b.Tripped:
+					softTag(c, p, "warn", pausedGuardrailTag(b))
+				case b.Enabled:
+					softTag(c, p, "ok", "Within limit")
+				default:
+					softTag(c, p, "neutral", "No cap")
+				}
+				if isMagpieTab && b.MagpieKeyID != "" {
+					softTag(c, p, "neutral", "Dedicated key")
+				}
+			})
+			ui.Row(c).AlignItems(ui.Center).Wrap().Gap(4).Children(func() {
+				for _, opt := range []struct{ id, label string }{
+					{"5h", "Last 5h"},
+					{"today", "Today"},
+					{"7d", "7 days"},
+					{"30d", "30 days"},
+				} {
+					opt := opt
+					pillTab(c, p, opt.label, curPeriod == opt.id, func() {
+						a.fetchLLMUsage(opt.id, false)
+					})
+				}
+				quietButton(c, p, lucide.RefreshCw(), "Refresh", func() {
+					a.fetchLLMUsage(curPeriod, true)
+				})
+			})
+		})
+
+		// 2. Metrics, 4-task breakdown, and Magpie subscription windows
+		ui.Column(c).FillWidth().Padding(14, 18).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Gap(12).Children(func() {
+			ui.Row(c).FillWidth().Wrap().Gap(24).Children(func() {
+				ui.Column(c).Gap(3).MinWidth(150).Children(func() {
+					ui.Text(c, "Tokens").FontSize(12).TextColor(p.Muted)
+					ui.Text(c, formatUsageInt(tot.TotalTokens)).Font("JetBrains Mono").FontSize(16).FontWeight(600).TextColor(p.Ink)
+					ui.Text(c, fmt.Sprintf("%s in · %s out · %s cache",
+						formatCompactUsageInt(tot.InputTokens),
+						formatCompactUsageInt(tot.OutputTokens),
+						formatCompactUsageInt(tot.CacheReadTokens))).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+				})
+				ui.Column(c).Gap(3).MinWidth(120).Children(func() {
+					ui.Text(c, "Spend").FontSize(12).TextColor(p.Muted)
+					spendVal := "—"
+					spendSub := "unpriced"
+					if tot.Priced {
+						spendVal = fmt.Sprintf("$%.4f", tot.CostUSD)
+						if tot.CostUSD >= 0.10 {
+							spendVal = fmt.Sprintf("$%.2f", tot.CostUSD)
+						}
+						spendSub = snap.Source
+						if spendSub == "" {
+							spendSub = "metered"
+						}
+					}
+					ui.Text(c, spendVal).Font("JetBrains Mono").FontSize(16).FontWeight(600).TextColor(p.Ink)
+					ui.Text(c, spendSub).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+				})
+				ui.Column(c).Gap(3).MinWidth(130).Children(func() {
+					ui.Text(c, "Requests").FontSize(12).TextColor(p.Muted)
+					ui.Text(c, formatUsageInt(tot.Calls)).Font("JetBrains Mono").FontSize(16).FontWeight(600).TextColor(p.Ink)
+					reqSub := "0 errors · 0 held"
+					if tot.Errors > 0 || tot.BudgetBlocked > 0 {
+						reqSub = fmt.Sprintf("%d errors · %d held", tot.Errors, tot.BudgetBlocked)
+					}
+					ui.Text(c, reqSub).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+				})
+			})
+
+			rows := snap.ByTask
+			if len(rows) == 0 {
+				for _, tk := range store.CanonicalLLMTasks {
+					rows = append(rows, store.LLMTaskUsage{Task: tk})
+				}
+			}
+			var maxTaskTok int64 = 1
+			for _, r := range rows {
+				if r.TotalTokens > maxTaskTok {
+					maxTaskTok = r.TotalTokens
+				}
+			}
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				for _, row := range rows {
+					pct := float32(0)
+					if row.TotalTokens > 0 {
+						pct = max(0.03, float32(row.TotalTokens)/float32(maxTaskTok))
+					}
+					ui.Row(c.Key("llm-tk-" + row.Task)).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+						ui.Text(c, taskDisplayLabel(row.Task)).Width(58).FontSize(12.5).TextColor(p.Ink).Shrink(0)
+						ui.Row(c).Grow(1).MinWidth(60).Height(6).Radius(3).Background(p.Well).Children(func() {
+							if pct > 0 {
+								ui.Box(c).WidthPercent(pct * 100).Height(6).Radius(3).Background(p.LayerE)
+							}
+						})
+						ui.Text(c, fmt.Sprintf("%s tok · %d", formatCompactUsageInt(row.TotalTokens), row.Calls)).
+							Width(116).Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted).Shrink(0)
+					})
+				}
+			})
+
+			if isMagpieTab && len(snap.Quotas) > 0 {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Padding(2, 0, 0, 0).Children(func() {
+					ui.Text(c, "Subscriptions").FontSize(12).TextColor(p.Muted).Shrink(0)
+					for _, q := range snap.Quotas {
+						for _, win := range q.Windows {
+							ui.Row(c.Key("mp-q-"+q.Provider+"-"+q.Pin+"-"+win.Name)).
+								Height(22).Padding(0, 8).Radius(7).Background(p.Well).
+								AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+								ui.Text(c, q.Name).FontSize(11.5).FontWeight(500).TextColor(p.Ink)
+								ui.Text(c, fmt.Sprintf("%s %.0f%%", win.Name, win.UsedPct)).
+									Font("JetBrains Mono").FontSize(11.5).TextColor(p.Muted)
+							})
+						}
+					}
+				})
+			}
+		})
+
+		// 3. Guardrail controls: orthogonal Periodic Cap + Subscription Stop %
+		ui.Column(c).FillWidth().Padding(14, 18).BorderWidth(0.5, 0, 0, 0).BorderColor(p.Border).Gap(10).Children(func() {
+			curWin := a.llmLimitWindow
+			if curWin == "" {
+				curWin = "off"
+			}
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(8).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Wrap().Gap(4).Children(func() {
+					ui.Text(c, "Periodic cap").FontSize(12.5).FontWeight(500).TextColor(p.Ink).Padding(0, 4, 0, 0)
+					for _, wopt := range []struct{ id, label string }{
+						{"off", "Off"},
+						{"5h", "5h cap"},
+						{"day", "Daily"},
+						{"week", "Weekly"},
+						{"month", "Monthly"},
+					} {
+						wopt := wopt
+						pillTab(c, p, wopt.label, curWin == wopt.id, func() {
+							a.llmLimitWindow = wopt.id
+						})
+					}
+				})
+				dirty := a.llmLimitsDirty(isMagpieTab, pricedAvail)
+				if allowPrimarySave && dirty {
+					primaryButton(c, p, "Save Limits", func() { a.saveLLMLimits(isMagpieTab, pricedAvail) })
+				} else {
+					quietButton(c, p, nil, "Save Limits", func() { a.saveLLMLimits(isMagpieTab, pricedAvail) })
+				}
+			})
+
+			if curWin != "off" || isMagpieTab {
+				ui.Row(c).FillWidth().AlignItems(ui.End).Wrap().Gap(12).Children(func() {
+					if curWin != "off" {
+						ui.Column(c).Width(168).Gap(4).Children(func() {
+							ui.Text(c, "Token limit").FontSize(12).TextColor(p.Muted)
+							components.TextBox(c, &a.llmLimitTokensIn, components.TextBoxOptions{}).
+								Placeholder("e.g. 500k or 2m").FillWidth()
+						})
+						if pricedAvail {
+							ui.Column(c).Width(152).Gap(4).Children(func() {
+								ui.Text(c, "USD limit").FontSize(12).TextColor(p.Muted)
+								components.TextBox(c, &a.llmLimitCostIn, components.TextBoxOptions{}).
+									Placeholder("e.g. 2.50").FillWidth()
+							})
+						} else {
+							ui.Column(c).Gap(4).Padding(0, 0, 6, 0).Children(func() {
+								ui.Text(c, "USD limit").FontSize(12).TextColor(p.Muted)
+								ui.Text(c, "Token limit only (unpriced endpoint)").FontSize(12).TextColor(p.Muted)
+							})
+						}
+					}
+					if isMagpieTab {
+						ui.Column(c).Width(168).Gap(4).Children(func() {
+							ui.Text(c, "Subscription stop %").FontSize(12).TextColor(p.Muted)
+							components.TextBox(c, &a.llmLimitStopPctIn, components.TextBoxOptions{}).
+								Placeholder("e.g. 80 (0 = off)").FillWidth()
+						})
+					}
+				})
+			}
+
+			switch {
+			case a.llmLimitErr != "":
+				ui.Text(c, a.llmLimitErr).FontSize(12).TextColor(p.Danger)
+			case b.Tripped && b.TripMessage != "":
+				ui.Text(c, b.TripMessage).FontSize(12).TextColor(p.Warn)
+			default:
+				ui.Text(c, "Holds background distillation and linking without degrading queued sessions; manual Ask shows a limit notice.").
+					FontSize(12).TextColor(p.Muted)
+			}
+		})
 	})
 }
 
